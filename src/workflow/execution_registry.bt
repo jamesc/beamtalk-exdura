@@ -1,0 +1,209 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Maps workflow ids to execution processes, and holds the execution records
+/// (SPEC.md §5.3, §7).
+///
+/// It starts executions and answers for them, and never waits on one: an
+/// execution process reports by message, and `start:id:args:` answers its
+/// caller when that report comes. The records are a view of the histories,
+/// read from disk when the registry starts.
+///
+/// Reading them does not resume anything. An execution that was running
+/// when the node stopped has a `#running` record and no process.
+///
+/// ## Examples
+/// ```beamtalk
+/// registry start: OrderWorkflow id: "order-123" args: #(order)   // => "order-123"
+/// (registry getExecution: "order-123") status                    // => #running
+/// ```
+typed Actor subclass: ExecutionRegistry
+  state: store :: HistoryStore
+  // The names of the registry itself, the pool and the supervisor.
+  state: registry :: Symbol
+  state: pool :: Symbol
+  state: executions :: Symbol
+  // Keyed by `WorkflowId caseKey:`, because ids are unique regardless of case.
+  state: entries :: Dictionary(String, RegistryEntry) = #{}
+
+  /// Crashes within `crashWindow` milliseconds that suspend an execution.
+  ///
+  ///   ExecutionRegistry crashLimit   // => 3
+  class crashLimit -> Integer => 3
+
+  /// See `crashLimit`.
+  ///
+  ///   ExecutionRegistry crashWindow   // => 60000
+  class crashWindow -> Integer => 60000
+
+  initialize -> Nil =>
+    self continueWith: #loadRecords
+    nil
+
+  /// Read the record of every execution on disk. It runs before the first
+  /// message is handled, and changes no file.
+  ///
+  ///   self continueWith: #loadRecords
+  loadRecords -> Nil =>
+    self.store workflowIds do: [:id |
+      record := self readRecord: id
+      record match: [
+        found :: ExecutionRecord ->
+          self.entries := self.entries at: (WorkflowId caseKey: id) put: (self entryFor: found);
+        _ -> nil
+      ]
+    ]
+    nil
+
+  /// Start an execution, and answer its id once `WorkflowStarted` is on
+  /// stable storage.
+  ///
+  /// Raises an `EventStoreError` if the id is not allowed or already has an
+  /// execution, running or closed (SPEC.md §4.7, §8), or if the history
+  /// cannot be written.
+  ///
+  ///   registry start: OrderWorkflow id: "order-123" args: #(order)
+  start: workflowClass :: Workflow class id: workflowId :: String args: args :: List -> String =>
+    key := WorkflowId caseKey: (WorkflowId requireCallerId: workflowId)
+    self.entries
+      at: key
+      ifPresent: [:entry |
+        EventStoreError
+          signal: "Workflow id {workflowId} already has an execution ({entry record workflowId})"
+          reason: {#executionExists, entry record workflowId}
+      ]
+    workflowType := workflowClass name asString
+    record := ExecutionRecord new: #{
+      #workflowId => workflowId,
+      #workflowType => workflowType,
+      #args => args
+    }
+    starter := self deferReply
+    self.entries := self.entries at: key put: ((self entryFor: record) withStarter: starter)
+    supervisor := (ExecutionSupervisor named: self.executions) unwrap
+    child := supervisor startChild: #{
+      #workflowId => workflowId,
+      #workflowType => workflowType,
+      #args => args,
+      #store => self.store,
+      #registry => self.registry,
+      #pool => self.pool
+    }
+    child match: [
+      Result ok: _ -> nil;
+      Result error: e -> [
+        self.entries := self.entries removeKey: key
+        starter replyError: e
+      ] value
+    ]
+    workflowId
+
+  /// The record of an execution. Raises an `EventStoreError` if there is
+  /// none.
+  ///
+  ///   (registry getExecution: "order-123") status   // => #completed
+  getExecution: workflowId :: String -> ExecutionRecord =>
+    (self entryOf: workflowId) record
+
+  /// The process of an execution, or nil if it is closed, suspended or not
+  /// resumed. Raises an `EventStoreError` if there is no such execution.
+  ///
+  ///   registry processOf: "order-123"
+  processOf: workflowId :: String -> ExecutionProcess | Nil =>
+    (self entryOf: workflowId) process
+
+  // === From execution processes ===
+
+  /// An execution's process asks to run. False means it must stop, because
+  /// it has crashed too often; its execution is then suspended.
+  ///
+  /// A process that ends an execution or suspends it reports that first. One
+  /// that asks again without such a report has crashed.
+  ///
+  ///   registry admit: "order-123" process: self   // => true
+  admit: workflowId :: String process: process :: ExecutionProcess -> Boolean =>
+    key := WorkflowId caseKey: workflowId
+    entry := self.entries
+      at: key
+      ifAbsent: [self entryFor: (ExecutionRecord new: #{#workflowId => workflowId})]
+    now := Time monotonic: #millisecond
+    recent := entry crashes select: [:at | now - at < self class crashWindow]
+    crashes := entry process isNil ifTrue: [recent] ifFalse: [recent addFirst: now]
+    admitted := crashes size < self class crashLimit
+    self.entries := self.entries at: key put: (entry withCrashes: crashes |> withProcess: process)
+    admitted ifFalse: [
+      self suspended: workflowId reason: "Its process crashed {crashes size} times within a minute"
+    ]
+    admitted
+
+  /// An execution's record changed. Sent with `!`, after the change is
+  /// stored.
+  ///
+  ///   registry update: record!
+  update: record :: ExecutionRecord -> Nil =>
+    key := WorkflowId caseKey: record workflowId
+    entry := self.entries at: key ifAbsent: [self entryFor: record]
+    starter := entry starter
+    starter isNil ifFalse: [starter reply: record workflowId]
+    process := record isClosed ifTrue: [nil] ifFalse: [entry process]
+    self.entries := self.entries
+      at: key
+      put: (entry withRecord: record |> withStarter: nil |> withProcess: process)
+    nil
+
+  /// An execution's process stops, and the execution stays open
+  /// (SPEC.md §6.3). Sent with `!`. The crashes so far no longer count, so
+  /// that it can be resumed at once.
+  ///
+  ///   registry suspended: "order-123" reason: "..."!
+  suspended: workflowId :: String reason: reason :: String -> Nil =>
+    Logger error: "exdura: suspended {workflowId}: {reason}" metadata: #{#workflowId => workflowId}
+    key := WorkflowId caseKey: workflowId
+    entry := self.entries
+      at: key
+      ifAbsent: [self entryFor: (ExecutionRecord new: #{#workflowId => workflowId})]
+    starter := entry starter
+    starter isNil ifFalse: [
+      failure := Result tryDo: [
+        EventStoreError
+          signal: "Workflow {workflowId} was suspended while it started: {reason}"
+          reason: {#suspended, workflowId}
+      ]
+      error :: Error := failure error
+      starter replyError: error
+    ]
+    self.entries := self.entries
+      at: key
+      put: (entry withRecord: (entry record withSuspended: reason)
+        |> withStarter: nil
+        |> withProcess: nil
+        |> withCrashes: #()
+      )
+    nil
+
+  // --- Private ---
+  entryFor: record :: ExecutionRecord -> RegistryEntry =>
+    RegistryEntry new: #{#record => record}
+
+  entryOf: workflowId :: String -> RegistryEntry =>
+    entry := self.entries at: (WorkflowId caseKey: workflowId) ifAbsent: [nil]
+    (entry notNil and: [entry record workflowId =:= workflowId]) ifFalse: [
+      EventStoreError
+        signal: "There is no execution with workflow id {workflowId printString}"
+        reason: {#unknownExecution, workflowId}
+    ]
+    entry
+
+  /// A history that cannot be read suspends its execution (SPEC.md §6.2).
+  readRecord: workflowId :: String -> ExecutionRecord | Nil =>
+    (Result tryDo: [self.store recordFor: workflowId]) match: [
+      Result ok: record -> record;
+      Result error: e -> [
+        Logger
+          error: "exdura: suspended {workflowId}: {e message}"
+          metadata: #{#workflowId => workflowId}
+        partial := Result tryDo: [self.store partialRecordFor: workflowId]
+        (partial valueOr: (ExecutionRecord new: #{#workflowId => workflowId}))
+          withSuspended: e message
+      ] value
+    ]

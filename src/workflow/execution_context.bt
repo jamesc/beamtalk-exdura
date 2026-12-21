@@ -1,0 +1,48 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The `ctx` a workflow body uses for its steps (SPEC.md §4).
+///
+/// It holds no state: each step is a call to the execution process, which
+/// answers when the step's outcome is known, however long that takes. The
+/// methods run in the body's process.
+///
+/// Only activities are built so far.
+///
+/// ## Examples
+/// ```beamtalk
+/// Workflow subclass: OrderWorkflow
+///   class run: order :: Object ctx: ctx :: WorkflowContext -> Object =>
+///     ctx runActivity: OrderActivities method: #reserveInventory: with: #(order)
+/// ```
+typed Value subclass: ExecutionContext
+  field: execution :: ExecutionProcess
+
+  /// Run an activity once and answer its result. Raises an `Error` with the
+  /// reason if it fails.
+  ///
+  ///   ctx runActivity: OrderActivities method: #chargePayment: with: #(order)
+  runActivity: activityClass :: Class method: selector :: Symbol with: args :: List -> Dynamic =>
+    self runActivity: activityClass method: selector with: args options: #{}
+
+  /// Run an activity with a timeout or a retry policy, and answer its
+  /// result. Raises an `Error` with the reason if its last attempt fails or
+  /// times out, or, before anything is recorded, if an option is not valid.
+  ///
+  ///   ctx
+  ///     runActivity: OrderActivities
+  ///     method: #chargePayment:
+  ///     with: #(order)
+  ///     options: #{#retryPolicy => #{#maximumAttempts => 3}}
+  runActivity: activityClass :: Class
+      method: selector :: Symbol
+      with: args :: List
+      options: options :: Dictionary -> Dynamic =>
+    ActivityOptions fromDictionary: options
+    outcome :: ActivityOutcome := self.execution
+      perform: #runActivity:selector:args:options:
+      withArguments: #(activityClass name asString, selector, args, options)
+      timeout: #infinity
+    outcome isCompleted ifTrue: [^outcome result]
+    outcome isTimedOut ifTrue: [self error: "Activity timed out"]
+    self error: "Activity failed: {outcome error}"

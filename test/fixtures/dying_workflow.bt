@@ -1,0 +1,18 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A workflow whose body process is killed until its counter reaches a limit.
+///
+/// ## Examples
+/// ```beamtalk
+/// core start: DyingWorkflow id: "wf-1" args: #(#(#my_table, 1))
+/// ```
+Workflow subclass: DyingWorkflow
+
+  /// Run one activity, then die for the first `deaths` runs of the body.
+  class run: input :: Object ctx: ctx :: WorkflowContext -> Object =>
+    #[tableName, deaths] := input
+    result := ctx runActivity: GateActivity method: #flaky: with: #(tableName, "step", 0)
+    bodies := GateActivity count: #bodies in: tableName by: 1
+    bodies <= deaths ifTrue: [GateActivity die: #()]
+    result

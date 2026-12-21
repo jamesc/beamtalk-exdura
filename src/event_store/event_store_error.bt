@@ -14,6 +14,9 @@
 ///   no file.
 /// - `{#invalidWorkflowId, id}`: the id breaks the rules of SPEC.md §4.7.
 /// - `{#executionExists, existingId}`: the id already has an execution.
+/// - `{#suspended, workflowId}`: the execution was suspended before its start
+///   was acknowledged. It may or may not be in the history.
+/// - `{#unknownExecution, workflowId}`: there is no execution with that id.
 /// - `{#wrongFormat, dataDir, found}`: the directory was not written by
 ///   v0.3.0. `found` is the value in `FORMAT`, or nil if there is none.
 /// - `{#eventTooLarge, bytes}`: an event does not fit in a frame.

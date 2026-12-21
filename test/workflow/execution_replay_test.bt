@@ -1,0 +1,329 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Replay, crashes and suspension on the v0.3.0 engine (SPEC.md §6, §7).
+///
+/// A test that needs a history from an earlier run writes it to disk, and
+/// then has the engine run the execution from it.
+typed TestCase subclass: ExecutionReplayTest
+  field: core :: ExduraCore | Nil = nil
+  field: table :: Symbol = #none
+
+  setUp -> Self =>
+    self.table := "gate_{System uniqueId}" asAtom
+    Ets new: self.table type: #set
+    self.core := ScratchCore start: "executionReplayTest" limit: 10
+    self
+
+  tearDown -> Nil =>
+    self.core stop
+    (Ets named: self.table) delete
+    nil
+
+  store -> HistoryStore => ScratchCore storeOf: "executionReplayTest"
+
+  /// Start a workflow of one activity.
+  run: id :: String
+      activity: activity :: Class
+      method: selector :: Symbol
+      with: args :: List
+      options: options :: Dictionary -> String =>
+    self.core
+      start: OneActivityWorkflow
+      id: id
+      args: #(#{#activity => activity, #method => selector, #with => args, #options => options})
+
+  await: id :: String -> ExecutionRecord =>
+    ScratchCore await: id in: self engine
+
+  engine -> ExduraCore =>
+    core :: ExduraCore := self.core
+    core
+
+  typesOf: id :: String -> List(Symbol) =>
+    (self store read: id) collect: [:e | e eventType]
+
+  attemptsOf: key :: String -> Integer =>
+    (Ets named: self.table) at: {#started, key} ifAbsent: [0]
+
+  waitForAttempt: number :: Integer of: key :: String -> Nil =>
+    ScratchCore waitFor: "attempt {number} of {key}" until: [(self attemptsOf: key) >= number]
+
+  open -> Nil => (Ets named: self.table) at: #open put: true
+
+  resume: id :: String -> ExecutionRecord =>
+    ScratchCore resume: id in: self engine named: "executionReplayTest"
+    self await: id
+
+  started: workflowClass :: Class input: input :: Object -> ExduraEvent =>
+    ScratchStore
+      event: #WorkflowStarted
+      payload: #{
+        #workflowId => "wf-1",
+        #workflowType => workflowClass name asString,
+        #args => #(input),
+        #runToken => WorkflowId newRunToken
+      }
+
+  scheduled: activityClass :: String
+      selector: selector :: Symbol
+      args: args :: List
+      options: options :: Dictionary -> ExduraEvent =>
+    ScratchStore
+      event: #ActivityScheduled
+      payload: #{
+        #activityClass => activityClass,
+        #selector => selector,
+        #args => args,
+        #options => options
+      }
+
+  /// Write a history for "wf-1", and answer it as stored.
+  given: events :: List(ExduraEvent) -> List(ExduraEvent) =>
+    self store append: "wf-1" after: 0 events: events
+
+  // === Replaying recorded steps ===
+  counter -> Ets =>
+    table := Ets named: self.table
+    table at: #callCount put: 0
+    table
+
+  twoSteps -> Dictionary =>
+    #{#input => "hello", #counterTableName => self.table}
+
+  testCompletedActivitiesAreNotRunAgain -> Nil =>
+    counter := self counter
+    self.core start: TwoStepWorkflow id: "wf-0" args: #(self twoSteps)
+    original := self await: "wf-0"
+    self assert: (counter at: #callCount) equals: 2
+    history := self store read: "wf-0"
+
+    // Everything but the closing event is there.
+    self given: (history take: 5)
+    replayed := self resume: "wf-1"
+    self assert: (counter at: #callCount) equals: 2
+    self assert: replayed status equals: #completed
+    self assert: replayed result equals: original result
+    self assert: (self typesOf: "wf-1") equals: (history collect: [:e | e eventType])
+
+  testAReplayGoesOnWhereTheHistoryEnds -> Nil =>
+    counter := self counter
+    self.core start: TwoStepWorkflow id: "wf-0" args: #(self twoSteps)
+    original := self await: "wf-0"
+    history := self store read: "wf-0"
+    self given: (history take: 3)
+    replayed := self resume: "wf-1"
+    // Two calls by the first run, and one by the second.
+    self assert: (counter at: #callCount) equals: 3
+    self assert: replayed result equals: original result
+
+  testARecordedFailureIsRaisedAgain -> Nil =>
+    self given: #(
+      self started: CatchingWorkflow input: "new",
+      self scheduled: "PoolTestActivities" selector: #crashIt: args: #("old") options: #{},
+      ScratchStore event: #ActivityFailed payload: #{#commandId => 2, #error => "old"}
+    )
+    self assert: (self resume: "wf-1") result equals: "caught: Activity failed: old"
+
+  testARecordedTimeoutIsRaisedAgain -> Nil =>
+    self given: #(
+      self started: CatchingWorkflow input: "new",
+      self scheduled: "PoolTestActivities" selector: #crashIt: args: #("old") options: #{},
+      ScratchStore event: #ActivityTimedOut payload: #{#commandId => 2}
+    )
+    self assert: (self resume: "wf-1") result equals: "caught: Activity timed out"
+
+  testReplayingAClosedHistoryChangesNothing -> Nil =>
+    self given: #(
+      self started: FailingWorkflow input: "would fail",
+      ScratchStore event: #WorkflowCompleted payload: #{#result => "done"}
+    )
+    before := ScratchStore contentsUnder: self store dataDir
+    process := ScratchCore resume: "wf-1" in: self engine named: "executionReplayTest"
+    ScratchCore waitFor: "the process to stop" until: [process isAlive not]
+    record := self.core getExecution: "wf-1"
+    self assert: record status equals: #completed
+    self assert: record result equals: "done"
+    self assert: (ScratchStore contentsUnder: self store dataDir) equals: before
+
+  // === Attempts ===
+  flakyStep: failures :: Integer maximum: maximum :: Integer -> Dictionary =>
+    #{
+      #activity => GateActivity,
+      #method => #flaky:,
+      #with => #(self.table, "a", failures),
+      #options => #{#retryPolicy => #{#initialInterval => 1, #maximumAttempts => maximum}}
+    }
+
+  attemptFailed: attempt :: Integer -> ExduraEvent =>
+    ScratchStore
+      event: #ActivityAttemptFailed
+      payload: #{#commandId => 2, #attempt => attempt, #error => "earlier"}
+
+  testMaximumAttemptsCountsAttemptsBeforeARestart -> Nil =>
+    step := self flakyStep: 9 maximum: 4
+    self given: #(
+      self started: OneActivityWorkflow input: step,
+      self
+        scheduled: "GateActivity"
+        selector: #flaky:
+        args: (step at: #with)
+        options: (step at: #options),
+      self attemptFailed: 1,
+      self attemptFailed: 2
+    )
+    self assert: (self resume: "wf-1") status equals: #failed
+    self assert: (self attemptsOf: "a") equals: 2
+    events := self store read: "wf-1"
+    self
+      assert: (events collect: [:e | e eventType])
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #ActivityAttemptFailed, #ActivityAttemptFailed,
+        #ActivityAttemptFailed, #ActivityFailed, #WorkflowFailed
+      )
+    self
+      assert: ((events at: 5) payload at: #attempt)
+      equals: 3
+
+  // === Crashes ===
+  testACrashInAnActivityLeavesOneOutcome -> Nil =>
+    self run: "wf-1" activity: GateActivity method: #pass: with: #(self.table, "a") options: #{}
+    self waitForAttempt: 1 of: "a"
+    crashed := self.core registry processOf: "wf-1"
+    crashed kill
+    self waitForAttempt: 2 of: "a"
+    // The first attempt died with the process that dispatched it.
+    tasks := (ActivityTaskSupervisor named: #executionReplayTestTasks) unwrap
+    ScratchCore waitFor: "one task" until: [tasks count =:= 1]
+    self open
+    self
+      assert: (self await: "wf-1") result
+      equals: 2
+    self
+      assert: (self typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #WorkflowCompleted)
+
+  testAnOutcomeWithAnotherTokenIsDiscarded -> Nil =>
+    self run: "wf-1" activity: GateActivity method: #pass: with: #(self.table, "a") options: #{}
+    self waitForAttempt: 1 of: "a"
+    process := self.core registry processOf: "wf-1"
+    process activityCompleted: Reference new result: "stale"!
+    process activityFailed: Reference new error: "stale" errorClass: "Error"!
+    process activityStarted: Reference new task: (Erlang erlang) self!
+    self open
+    self assert: (self await: "wf-1") result equals: 1
+    self assert: (self typesOf: "wf-1") size equals: 4
+
+  testABodyWhoseProcessDiesIsReplayed -> Nil =>
+    self.core start: DyingWorkflow id: "wf-1" args: #(#(self.table, 2))
+    record := self await: "wf-1"
+    self
+      assert: record status
+      equals: #completed
+    self
+      assert: ((Ets named: self.table) at: #bodies)
+      equals: 3
+    self
+      assert: (self attemptsOf: "step")
+      equals: 1
+    self
+      assert: (self typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #WorkflowCompleted)
+
+  testThreeCrashesWithinAMinuteSuspend -> Nil =>
+    self.core start: DyingWorkflow id: "wf-1" args: #(#(self.table, 3))
+    record := self await: "wf-1"
+    self assert: record status equals: #running
+    self assert: record suspended equals: "Its process crashed 3 times within a minute"
+    self assert: ((Ets named: self.table) at: #bodies) equals: 3
+    self assert: (self.core registry processOf: "wf-1") isNil
+    self
+      assert: (self typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityCompleted)
+    self.core start: PassthroughWorkflow id: "wf-2" args: #("fine")
+    self assert: (self await: "wf-2") result equals: "fine"
+
+  testASuspendedExecutionStartsOverWithItsCrashes -> Nil =>
+    self.core start: DyingWorkflow id: "wf-1" args: #(#(self.table, 3))
+    self assert: (self await: "wf-1") suspended notNil
+    ScratchCore resume: "wf-1" in: self engine named: "executionReplayTest"
+    ScratchCore waitFor: "wf-1 to complete" until: [(self.core getExecution: "wf-1") isClosed]
+    record := self.core getExecution: "wf-1"
+    self assert: record status equals: #completed
+    self assert: record suspended isNil
+
+  // === Code that does not match the history ===
+  suspends: events :: List(ExduraEvent)
+      at: eventId :: Integer
+      recorded: recorded :: String -> Nil =>
+    self given: events
+    before := ScratchStore contentsUnder: self store dataDir
+    record := self resume: "wf-1"
+    self assert: record status equals: #running
+    self assert: (record suspended includesSubstring: "NonDeterminismError")
+    self assert: (record suspended includesSubstring: "wf-1")
+    self assert: (record suspended includesSubstring: "event {eventId}: recorded {recorded},")
+    self assert: (ScratchStore contentsUnder: self store dataDir) equals: before
+    self assert: (self.core registry processOf: "wf-1") isNil
+
+  completed: commandId :: Integer -> ExduraEvent =>
+    ScratchStore event: #ActivityCompleted payload: #{#commandId => commandId, #result => "other"}
+
+  // CatchingWorkflow catches every error, so it would hide one that was
+  // raised in the body.
+  testAnotherActivityClassSuspends -> Nil =>
+    self
+      suspends: #(
+        self started: CatchingWorkflow input: "x",
+        self scheduled: "TestActivities" selector: #crashIt: args: #("x") options: #{},
+        self completed: 2
+      )
+      at: 2
+      recorded: "TestActivities>>crashIt:"
+
+  testAnotherSelectorSuspends -> Nil =>
+    self
+      suspends: #(
+        self started: CatchingWorkflow input: "x",
+        self scheduled: "PoolTestActivities" selector: #doubleIt: args: #("x") options: #{},
+        self completed: 2
+      )
+      at: 2
+      recorded: "PoolTestActivities>>doubleIt:"
+
+  testABodyThatEndsBeforeItsHistorySuspends -> Nil =>
+    self
+      suspends: #(
+        self started: PassthroughWorkflow input: "x",
+        self scheduled: "TestActivities" selector: #doubleIt: args: #(1) options: #{},
+        self completed: 2
+      )
+      at: 2
+      recorded: "TestActivities>>doubleIt:"
+
+  testABodyThatFailsBeforeItsHistoryEndsSuspends -> Nil =>
+    self
+      suspends: #(
+        self started: FailingWorkflow input: "x",
+        self scheduled: "TestActivities" selector: #doubleIt: args: #(1) options: #{}
+      )
+      at: 2
+      recorded: "TestActivities>>doubleIt:"
+
+  testAnotherKindOfCommandSuspends -> Nil =>
+    self
+      suspends: #(
+        self started: CatchingWorkflow input: "x",
+        ScratchStore event: #TimerStarted payload: #{#duration => 5, #fireAt => 5}
+      )
+      at: 2
+      recorded: "TimerStarted"
+
+  testAMissingWorkflowClassSuspends -> Nil =>
+    self given: #(
+      ScratchStore
+        event: #WorkflowStarted
+        payload: #{#workflowType => "NoSuchWorkflow", #args => #()}
+    )
+    self assert: (self resume: "wf-1") suspended equals: "Workflow class NoSuchWorkflow not found"
+    self assert: (self typesOf: "wf-1") equals: #(#WorkflowStarted)

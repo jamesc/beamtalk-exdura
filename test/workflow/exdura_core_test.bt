@@ -1,0 +1,291 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Running workflows and activities on the v0.3.0 engine (SPEC.md §4, §7).
+typed TestCase subclass: ExduraCoreTest
+  field: core :: ExduraCore | Nil = nil
+  field: table :: Symbol = #none
+
+  setUp -> Self =>
+    self.table := "gate_{System uniqueId}" asAtom
+    Ets new: self.table type: #set
+    self.core := ScratchCore start: "exduraCoreTest" limit: 10
+    self
+
+  tearDown -> Nil =>
+    self.core stop
+    (Ets named: self.table) delete
+    nil
+
+  store -> HistoryStore => ScratchCore storeOf: "exduraCoreTest"
+
+  /// Start a workflow of one activity.
+  run: id :: String
+      activity: activity :: Class
+      method: selector :: Symbol
+      with: args :: List
+      options: options :: Dictionary -> String =>
+    self.core
+      start: OneActivityWorkflow
+      id: id
+      args: #(#{#activity => activity, #method => selector, #with => args, #options => options})
+
+  await: id :: String -> ExecutionRecord =>
+    ScratchCore await: id in: self engine
+
+  engine -> ExduraCore =>
+    core :: ExduraCore := self.core
+    core
+
+  typesOf: id :: String -> List(Symbol) =>
+    (self store read: id) collect: [:e | e eventType]
+
+  attemptsOf: key :: String -> Integer =>
+    (Ets named: self.table) at: {#started, key} ifAbsent: [0]
+
+  waitForAttempt: number :: Integer of: key :: String -> Nil =>
+    ScratchCore waitFor: "attempt {number} of {key}" until: [(self attemptsOf: key) >= number]
+
+  open -> Nil => (Ets named: self.table) at: #open put: true
+
+  // === Running a workflow ===
+  testAWorkflowRunsItsActivitiesAndCompletes -> Nil =>
+    self assert: (self.core start: TwoActivityWorkflow id: "wf-1" args: #(5)) equals: "wf-1"
+    record := self await: "wf-1"
+    self assert: record status equals: #completed
+    self assert: record result equals: 20
+    events := self store read: "wf-1"
+    self
+      assert: (events collect: [:e | e eventType])
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #ActivityScheduled,
+        #ActivityCompleted, #WorkflowCompleted
+      )
+    self
+      assert: (events collect: [:e | e eventId])
+      equals: #(1, 2, 3, 4, 5, 6)
+    self
+      assert: (events at: 2) payload
+      equals: #{
+        #activityClass => "TestActivities",
+        #selector => #doubleIt:,
+        #args => #(5),
+        #options => #{}
+      }
+    self
+      assert: (events at: 3) payload
+      equals: #{#commandId => 2, #result => 10}
+    self
+      assert: (events at: 5) payload
+      equals: #{#commandId => 4, #result => 20}
+    // The record in memory is the one the history tells.
+    self
+      assert: (self store recordFor: "wf-1")
+      equals: record
+
+  testStartAnswersOnceTheStartIsStored -> Nil =>
+    self run: "wf-1" activity: GateActivity method: #pass: with: #(self.table, "a") options: #{}
+    started := (self store read: "wf-1") first
+    self assert: started eventType equals: #WorkflowStarted
+    self assert: (started payload at: #workflowType) equals: "OneActivityWorkflow"
+    token :: String := started payload at: #runToken
+    self assert: token size equals: 32
+    self assert: (self.core getExecution: "wf-1") status equals: #running
+
+  testAWorkflowWithoutArgumentsGetsNil -> Nil =>
+    self.core start: PassthroughWorkflow id: "wf-1" args: #()
+    record := self await: "wf-1"
+    self assert: record status equals: #completed
+    self assert: record result isNil
+
+  testAnErrorInTheBodyFailsTheWorkflow -> Nil =>
+    self.core start: FailingWorkflow id: "wf-1" args: #("boom")
+    record := self await: "wf-1"
+    self assert: record status equals: #failed
+    self assert: record error equals: "boom"
+    self assert: (self typesOf: "wf-1") equals: #(#WorkflowStarted, #WorkflowFailed)
+
+  // === Activities do not hold anything up ===
+
+  // The default timeout of a call between processes is 5 seconds.
+  testAnActivityMayRunForLongerThanFiveSeconds -> Nil =>
+    self run: "wf-1" activity: PoolTestActivities method: #slowIt: with: #(5500) options: #{}
+    record := self await: "wf-1"
+    self assert: record result equals: #done
+
+  testActivitiesOfTwoWorkflowsRunAtTheSameTime -> Nil =>
+    began := Time nowMs
+    #("wf-1", "wf-2") do: [:id |
+      self run: id activity: PoolTestActivities method: #slowIt: with: #(2000) options: #{}
+    ]
+    #("wf-1", "wf-2") do: [:id | self assert: (self await: id) result equals: #done]
+    self assert: Time nowMs - began < 3500
+
+  testARunningActivityDoesNotHoldUpStartsAndLookups -> Nil =>
+    self run: "wf-1" activity: GateActivity method: #pass: with: #(self.table, "a") options: #{}
+    self waitForAttempt: 1 of: "a"
+    self.core start: PassthroughWorkflow id: "wf-2" args: #("hello")
+    self assert: (self await: "wf-2") result equals: "hello"
+    self assert: (self.core getExecution: "wf-1") status equals: #running
+    self open
+    self assert: (self await: "wf-1") result equals: 1
+
+  testEachHistoryHoldsOnlyItsOwnEvents -> Nil =>
+    ids := (1 to: 10) asList collect: [:n | "wf-{n}"]
+    ids do: [:id | self.core start: CatchingWorkflow id: id args: #("error of {id}")]
+    ids do: [:id |
+      self assert: (self await: id) result equals: "caught: Activity failed: error of {id}"
+      events := self store read: id
+      self
+        assert: (events collect: [:e | e eventId])
+        equals: #(1, 2, 3, 4)
+      self
+        assert: (events collect: [:e | e eventType])
+        equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityFailed, #WorkflowCompleted)
+      self
+        assert: ((events at: 1) payload at: #workflowId)
+        equals: id
+      self
+        assert: ((events at: 2) payload at: #args)
+        equals: #("error of {id}")
+      self
+        assert: (events at: 3) payload
+        equals: #{#commandId => 2, #error => "error of {id}"}
+    ]
+
+  // === Failure and retry ===
+  testWithoutAPolicyAnActivityIsTriedOnce -> Nil =>
+    self run: "wf-1" activity: GateActivity method: #flaky: with: #(self.table, "a", 1) options: #{}
+    record := self await: "wf-1"
+    self assert: record status equals: #failed
+    self assert: record error equals: "Activity failed: attempt 1 failed"
+    self assert: (self attemptsOf: "a") equals: 1
+
+  testEachRetriedAttemptIsRecorded -> Nil =>
+    self retry: "wf-1" failures: 2 policy: #{#initialInterval => 1, #maximumAttempts => 5}
+    self assert: (self await: "wf-1") result equals: 3
+    events := self store read: "wf-1"
+    self
+      assert: (events collect: [:e | e eventType])
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #ActivityAttemptFailed, #ActivityAttemptFailed,
+        #ActivityCompleted, #WorkflowCompleted
+      )
+    self
+      assert: (events at: 4) payload
+      equals: #{#commandId => 2, #attempt => 2, #error => "attempt 2 failed"}
+
+  retry: id :: String failures: failures :: Integer policy: policy :: Dictionary -> String =>
+    self
+      run: id
+      activity: GateActivity
+      method: #flaky:
+      with: #(self.table, "a", failures)
+      options: #{#retryPolicy => policy}
+
+  testTheLastAttemptIsTheOutcome -> Nil =>
+    self retry: "wf-1" failures: 9 policy: #{#initialInterval => 1, #maximumAttempts => 2}
+    self
+      assert: (self await: "wf-1") error
+      equals: "Activity failed: attempt 2 failed"
+    self
+      assert: (self typesOf: "wf-1")
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #ActivityAttemptFailed, #ActivityFailed,
+        #WorkflowFailed
+      )
+
+  testAPolicyWithoutMaximumAttemptsRetriesUntilItSucceeds -> Nil =>
+    self retry: "wf-1" failures: 20 policy: #{#initialInterval => 1, #backoffCoefficient => 1.0}
+    self assert: (self await: "wf-1") result equals: 21
+
+  testANonRetryableErrorEndsRetrying -> Nil =>
+    self
+      run: "wf-1"
+      activity: NonRetryableActivity
+      method: #doWork:
+      with: #(#{#input => "bad"})
+      options: #{
+        #retryPolicy => #{#initialInterval => 1, #nonRetryableErrors => #("NonRetryableError")}
+      }
+    self
+      assert: (self await: "wf-1") error
+      equals: "Activity failed: Invalid input: bad"
+    self
+      assert: (self typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityFailed, #WorkflowFailed)
+
+  testTheBackoffIsWaitedOut -> Nil =>
+    self retry: "wf-1" failures: 2 policy: #{#initialInterval => 100, #maximumAttempts => 3}
+    self await: "wf-1"
+    table := Ets named: self.table
+    #[first, second, third] := (1 to: 3) asArray collect: [:n | table at: {#at, n}]
+    self assert: second - first >= 100
+    self assert: third - second >= 200
+
+  testAnActivityThatCannotRunFails -> Nil =>
+    self run: "wf-1" activity: TestActivities method: #missing: with: #() options: #{}
+    self assert: (self await: "wf-1") status equals: #failed
+    self assert: (self typesOf: "wf-1") last equals: #WorkflowFailed
+
+  testAnActivityWhoseProcessIsKilledFails -> Nil =>
+    self run: "wf-1" activity: GateActivity method: #die: with: #() options: #{}
+    self
+      assert: ((self await: "wf-1") error includesSubstring: "The activity's process died: #killed")
+    self
+      assert: (self typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityFailed, #WorkflowFailed)
+
+  testAnOptionThatIsNotAllowedFailsTheWorkflowAndRunsNothing -> Nil =>
+    self
+      run: "wf-1"
+      activity: GateActivity
+      method: #flaky:
+      with: #(self.table, "a", 0)
+      options: #{#startToCloseTimeOut => 5}
+    self assert: ((self await: "wf-1") error includesSubstring: "#startToCloseTimeOut")
+    self assert: (self typesOf: "wf-1") equals: #(#WorkflowStarted, #WorkflowFailed)
+    self assert: (self attemptsOf: "a") equals: 0
+
+  // === Timeouts ===
+  tasks -> ActivityTaskSupervisor =>
+    (ActivityTaskSupervisor named: #exduraCoreTestTasks) unwrap
+
+  testATimeoutKillsTheActivityAndIsRecorded -> Nil =>
+    self
+      run: "wf-1"
+      activity: PoolTestActivities
+      method: #slowIt:
+      with: #(60000)
+      options: #{#startToCloseTimeout => 50}
+    self assert: (self await: "wf-1") error equals: "Activity timed out"
+    events := self store read: "wf-1"
+    self
+      assert: (events collect: [:e | e eventType])
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityTimedOut, #WorkflowFailed)
+    self
+      assert: (events at: 3) payload
+      equals: #{#commandId => 2}
+    ScratchCore waitFor: "the task to be gone" until: [self tasks count =:= 0]
+
+  testAnAttemptThatTimesOutIsRetried -> Nil =>
+    self
+      run: "wf-1"
+      activity: PoolTestActivities
+      method: #slowIt:
+      with: #(60000)
+      options: #{
+        #startToCloseTimeout => 20,
+        #retryPolicy => #{#initialInterval => 1, #maximumAttempts => 2}
+      }
+    self await: "wf-1"
+    events := self store read: "wf-1"
+    self
+      assert: (events collect: [:e | e eventType])
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #ActivityAttemptFailed, #ActivityTimedOut,
+        #WorkflowFailed
+      )
+    self
+      assert: ((events at: 3) payload at: #error)
+      equals: "Timed out after 20 ms"

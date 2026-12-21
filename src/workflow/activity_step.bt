@@ -1,0 +1,29 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The `runActivity:` step an execution is parked in: the recorded command,
+/// and the attempt that is running or due.
+///
+/// `token` names the current attempt, or the wait before the next one.
+/// `task` is the attempt's process once it has started.
+///
+/// ## Examples
+/// ```beamtalk
+/// ActivityStep new: #{#commandId => 2, #attempt => 1, ...}
+/// ```
+typed Value subclass: ActivityStep
+  field: commandId :: Integer
+  field: activityClass :: String
+  field: selector :: Symbol
+  field: args :: List
+  field: options :: ActivityOptions
+  field: caller :: ReplyTo
+  field: attempt :: Integer
+  field: token :: Reference
+  field: task :: Pid | Nil = nil
+
+  /// This step, with a new token for its attempt number `attempt`.
+  ///
+  ///   step forAttempt: 2
+  forAttempt: attempt :: Integer -> ActivityStep =>
+    self withAttempt: attempt |> withToken: Reference new |> withTask: nil

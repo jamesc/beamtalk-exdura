@@ -1,0 +1,457 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The process of one execution (SPEC.md §5.2, §6, §7).
+///
+/// It owns the execution's history, and is the only process that appends to
+/// it. The workflow body runs in a second process linked to this one. Each
+/// step of the body is a call here, answered when the step's outcome is
+/// known. Activities, timers and the end of the body arrive as messages, so
+/// nothing here waits.
+///
+/// The process always begins by reading the history. With no history it
+/// starts the first run. Otherwise it runs the body from the top and hands
+/// each step its recorded outcome until the history ends.
+///
+/// It ends in one of three ways:
+///
+/// - The execution closes: the closing event is stored, and it stops.
+/// - The execution is suspended, because the code does not match the
+///   history or a file operation failed (§6.3, §9): it stops the body and
+///   the activity, appends nothing, and stops.
+/// - It crashes, or the body's process dies without a report: the supervisor
+///   starts it again and it replays.
+///
+/// ## Examples
+/// ```beamtalk
+/// executions startChild: #{
+///   #workflowId => "order-123",
+///   #workflowType => "OrderWorkflow",
+///   #args => #(order),
+///   #store => store,
+///   #registry => #exduraCoreRegistry,
+///   #pool => #exduraCorePool
+/// }
+/// ```
+typed Server subclass: ExecutionProcess
+  state: workflowId :: String
+  // The run to start if there is no history yet. Unused on a replay.
+  state: workflowType :: String | Nil = nil
+  state: args :: List = #()
+  state: store :: HistoryStore
+  // The registered names of the ExecutionRegistry and the ActivityPool.
+  state: registry :: Symbol
+  state: pool :: Symbol
+  late state: record :: ExecutionRecord
+  state: lastEventId :: Integer = 0
+  // The recorded events that the replay has not reached yet.
+  state: unread :: List(ExduraEvent) = #()
+  state: body :: Pid | Nil = nil
+  state: step :: ActivityStep | Nil = nil
+
+  /// A crash is followed by a replay. A stop is final.
+  ///
+  ///   ExecutionProcess supervisionPolicy   // => #transient
+  class supervisionPolicy -> RestartStrategy => #transient
+
+  initialize -> Nil =>
+    self processLabel: {#exdura, self.workflowId}
+    self continueWith: #begin
+    nil
+
+  /// Ask the registry to run, then start or replay the execution.
+  ///
+  ///   self continueWith: #begin
+  begin -> Nil =>
+    registry := (ExecutionRegistry named: self.registry) unwrap
+    admitted :: Boolean := registry
+      perform: #admit:process:
+      withArguments: #(self.workflowId, self)
+      timeout: #infinity
+    admitted ifFalse: [
+      self stopWith: #normal
+      ^nil
+    ]
+    (Result tryDo: [self.store repair: self.workflowId]) match: [
+      Result ok: events -> events isEmpty ifTrue: [self startRun] ifFalse: [self replay: events];
+      Result error: e -> self suspend: e message
+    ]
+    nil
+
+  // === From the body ===
+
+  /// Run an activity step. The caller is answered with an `ActivityOutcome`
+  /// when the activity has a final outcome, or never if this process stops
+  /// first, in which case the body is stopped with it.
+  ///
+  ///   self.execution runActivity: "OrderActivities" selector: #pay: args: #(1) options: #{}
+  runActivity: activityClass :: String
+      selector: selector :: Symbol
+      args: args :: List
+      options: options :: Dictionary -> ActivityOutcome =>
+    caller := self deferReply
+    self.step isNil ifFalse: [
+      caller reply: (ActivityOutcome failed: "The workflow is already in another step")
+      ^nil
+    ]
+    self.unread isEmpty ifFalse: [
+      self replayActivity: activityClass selector: selector caller: caller
+      ^nil
+    ]
+    scheduled := self
+      record: #ActivityScheduled
+      payload: #{
+        #activityClass => activityClass,
+        #selector => selector,
+        #args => args,
+        #options => options
+      }
+    scheduled ifTrue: [
+      self dispatch: (ActivityStep new: #{
+        #commandId => self.lastEventId,
+        #activityClass => activityClass,
+        #selector => selector,
+        #args => args,
+        #options => (ActivityOptions fromDictionary: options),
+        #caller => caller,
+        #attempt => 1,
+        #token => Reference new
+      }
+      )
+    ]
+    nil
+
+  /// The body returned. Sent with `!`.
+  ///
+  ///   execution bodyReturned: 42!
+  bodyReturned: result :: Object -> Nil =>
+    self
+      closeWith: #WorkflowCompleted
+      payload: #{#result => result}
+      asked: "the end of the workflow"
+
+  /// An error left the body. Sent with `!`.
+  ///
+  ///   execution bodyFailed: "boom"!
+  bodyFailed: message :: String -> Nil =>
+    self
+      closeWith: #WorkflowFailed
+      payload: #{#error => message}
+      asked: "the end of the workflow, with the error {message printString}"
+
+  // === From activity tasks ===
+  //
+  // Each carries the token of its attempt. One whose attempt is no longer
+  // the current one is discarded.
+
+  /// An attempt began, so its timeout starts now. Sent with `!`.
+  ///
+  ///   execution activityStarted: token task: self pid!
+  activityStarted: token :: Reference task: task :: Pid -> Nil =>
+    (self currentStep: token) match: [
+      step :: ActivityStep -> [
+        self.step := step withTask: task
+        timeout := step options startToCloseTimeout
+        timeout isNil ifFalse: [self send: {#attemptTimedOut, token} after: timeout]
+        nil
+      ] value;
+      _ -> nil
+    ]
+
+  /// An attempt succeeded. Sent with `!`.
+  ///
+  ///   execution activityCompleted: token result: 42!
+  activityCompleted: token :: Reference result: result :: Object -> Nil =>
+    (self currentStep: token) match: [
+      step :: ActivityStep ->
+        self
+          finish: step
+          event: #ActivityCompleted
+          payload: #{#commandId => step commandId, #result => result}
+          outcome: (ActivityOutcome completed: result);
+      _ -> nil
+    ]
+
+  /// An attempt failed. Sent with `!`.
+  ///
+  ///   execution activityFailed: token error: "boom" errorClass: "Error"!
+  activityFailed: token :: Reference
+      error: error :: String
+      errorClass: errorClass :: String -> Nil =>
+    (self currentStep: token) match: [
+      step :: ActivityStep ->
+        (step options retriesAfter: step attempt errorClass: errorClass)
+          ifTrue: [self retry: step error: error]
+          ifFalse: [
+            self
+              finish: step
+              event: #ActivityFailed
+              payload: #{#commandId => step commandId, #error => error}
+              outcome: (ActivityOutcome failed: error)
+          ];
+      _ -> nil
+    ]
+
+  // === Timers and exits ===
+  handleInfo: message :: Object -> Nil =>
+    message match: [
+      {#later, 0, {#attemptTimedOut, token}} -> self attemptTimedOut: token;
+      {#later, 0, {#backoffOver, token}} -> self backoffOver: token;
+      {#later, remaining :: Integer, later} -> self send: later after: remaining;
+      _ -> nil
+    ]
+
+  /// A linked process ended: the body, or an activity task. One that has
+  /// reported its end is no longer known here, and is ignored.
+  onLinkedExit: source :: Pid | Port reason: reason :: Object -> Nil =>
+    source =:= self.body ifTrue: [
+      // It is dead without a report, so replay (SPEC.md §7).
+      self stopWith: {#bodyDied, reason}
+      ^nil
+    ]
+    self.step match: [
+      step :: ActivityStep ->
+        (step task notNil and: [step task =:= source]) ifTrue: [
+          self
+            activityFailed: step token
+            error: "The activity's process died: {reason printString}"
+            errorClass: "ExitError"
+        ];
+      _ -> nil
+    ]
+    nil
+
+  // --- Private: starting and closing a run ---
+  startRun -> Nil =>
+    self.workflowType isNil ifTrue: [^self suspend: "It has no history"]
+    // A first append that was cut short leaves an empty file.
+    (Result tryDo: [self.store deleteEmpty: self.workflowId]) match: [
+      Result ok: _ -> nil;
+      Result error: e -> ^self suspend: e message
+    ]
+    self.record := ExecutionRecord new: #{#workflowId => self.workflowId}
+    started := self
+      record: #WorkflowStarted
+      payload: #{
+        #workflowId => self.workflowId,
+        #workflowType => self.workflowType,
+        #args => self.args,
+        #runToken => WorkflowId newRunToken,
+        #parentWorkflowId => nil,
+        #parentClosePolicy => nil
+      }
+    started ifTrue: [
+      self report
+      self startBody
+    ]
+    nil
+
+  replay: events :: List(ExduraEvent) -> Nil =>
+    (Result tryDo: [ExecutionRecord fromHistory: self.workflowId events: events]) match: [
+      Result error: e -> ^self suspend: e message;
+      Result ok: record -> self.record := record
+    ]
+    self.lastEventId := events last eventId
+    self.unread := events rest
+    self report
+    // The last process may have died between the closing event and its report.
+    self.record isClosed ifTrue: [self stopWith: #normal] ifFalse: [self startBody]
+    nil
+
+  startBody -> Nil =>
+    workflowType := self.record workflowType
+    workflowClass := workflowType isNil ifTrue: [nil] ifFalse: [Beamtalk classNamed: workflowType]
+    workflowClass isNil ifTrue: [^self suspend: "Workflow class {workflowType} not found"]
+    args := self.record args
+    input := (args isNil or: [args isEmpty]) ifTrue: [nil] ifFalse: [args first]
+    execution := self
+    self.body := (Erlang erlang)
+      spawn_link: [WorkflowBody run: workflowClass input: input for: execution]
+    nil
+
+  closeWith: type :: Symbol payload: payload :: Dictionary asked: asked :: String -> Nil =>
+    self.body := nil
+    self.unread isEmpty ifFalse: [^self mismatch: asked]
+    (self record: type payload: payload) ifTrue: [
+      self stopActivity
+      self report
+      self stopWith: #normal
+    ]
+    nil
+
+  /// Stop for good without closing the execution. Appends nothing.
+  suspend: reason :: String -> Nil =>
+    self.body isNil ifFalse: [self.body kill]
+    self stopActivity
+    self registryProcess suspended: self.workflowId reason: reason!
+    self stopWith: #normal
+    nil
+
+  mismatch: asked :: String -> Nil =>
+    next := self.unread first
+    self suspend: (NonDeterminismError
+      describe: self.workflowId
+      eventId: next eventId
+      recorded: (self describe: next)
+      asked: asked
+    )
+
+  describe: event :: ExduraEvent -> String =>
+    event eventType =:= #ActivityScheduled
+      ifTrue: ["{event payload at: #activityClass}>>{event payload at: #selector}"]
+      ifFalse: [event eventType asString]
+
+  report -> Nil => self registryProcess update: self.record!
+
+  registryProcess -> ExecutionRegistry =>
+    (ExecutionRegistry named: self.registry) unwrap
+
+  /// Append one event. Answers false, and suspends the execution, if that
+  /// fails; the caller must then do nothing more (SPEC.md §9).
+  record: type :: Symbol payload: payload :: Dictionary -> Boolean =>
+    event := ExduraEvent new: #{#eventType => type, #payload => payload}
+    appended := Result
+      tryDo: [self.store append: self.workflowId after: self.lastEventId events: #(event)]
+    appended match: [
+      Result ok: stored -> [
+        last := stored last
+        self.lastEventId := last eventId
+        self.record := type =:= #WorkflowStarted
+          ifTrue: [ExecutionRecord fromHistory: self.workflowId events: stored]
+          ifFalse: [self.record closedBy: last]
+        true
+      ] value;
+      Result error: e -> [
+        self suspend: e message
+        false
+      ] value
+    ]
+
+  // --- Private: activities ---
+
+  /// Hand the body the recorded outcome of an activity, or, if the history
+  /// ends before that, run its next attempt (SPEC.md §6.1, §6.2).
+  replayActivity: activityClass :: String
+      selector: selector :: Symbol
+      caller: caller :: ReplyTo -> Nil =>
+    scheduled := self.unread first
+    recorded :: Dictionary(Dynamic, Dynamic) := scheduled payload
+    matches := scheduled eventType =:= #ActivityScheduled and: [
+      (recorded at: #activityClass) =:= activityClass and: [(recorded at: #selector) =:= selector]
+    ]
+    matches ifFalse: [^self mismatch: "{activityClass}>>{selector}"]
+    commandId := scheduled eventId
+    self.unread := self.unread rest
+    failedAttempts := 0
+    [self.unread isEmpty] whileFalse: [
+      event := self.unread first
+      payload :: Dictionary(Dynamic, Dynamic) := event payload
+      (payload at: #commandId ifAbsent: [nil]) =:= commandId
+        ifFalse: [^self mismatch: "the outcome of {activityClass}>>{selector}"]
+      self.unread := self.unread rest
+      event eventType match: [
+        #ActivityAttemptFailed -> failedAttempts := failedAttempts + 1;
+        #ActivityCompleted ->
+          ^self answer: caller with: (ActivityOutcome completed: (payload at: #result));
+        #ActivityFailed ->
+          ^self answer: caller with: (ActivityOutcome failed: (payload at: #error));
+        #ActivityTimedOut -> ^self answer: caller with: ActivityOutcome timedOut;
+        _ -> ^self mismatch: "the outcome of {activityClass}>>{selector}"
+      ]
+    ]
+    self dispatch: (ActivityStep new: #{
+      #commandId => commandId,
+      #activityClass => activityClass,
+      #selector => selector,
+      #args => (recorded at: #args),
+      #options => (ActivityOptions fromDictionary: (recorded at: #options)),
+      #caller => caller,
+      #attempt => failedAttempts + 1,
+      #token => Reference new
+    }
+    )
+
+  answer: caller :: ReplyTo with: outcome :: ActivityOutcome -> Nil =>
+    caller reply: outcome
+    nil
+
+  dispatch: step :: ActivityStep -> Nil =>
+    self.step := step
+    pool := (ActivityPool named: self.pool) unwrap
+    pool dispatch: (ActivityDispatch
+      token: step token
+      owner: self
+      activityClass: step activityClass
+      selector: step selector
+      args: step args
+    )!
+    nil
+
+  /// The step, if `token` is that of its current attempt.
+  currentStep: token :: Reference -> ActivityStep | Nil =>
+    self.step match: [
+      step :: ActivityStep -> step token =:= token ifTrue: [step] ifFalse: [nil];
+      _ -> nil
+    ]
+
+  attemptTimedOut: token :: Reference -> Nil =>
+    (self currentStep: token) match: [
+      step :: ActivityStep -> [
+        self stopActivity
+        (step options retriesAfter: step attempt errorClass: nil)
+          ifTrue: [self retry: step error: "Timed out after {step options startToCloseTimeout} ms"]
+          ifFalse: [
+            self
+              finish: step
+              event: #ActivityTimedOut
+              payload: #{#commandId => step commandId}
+              outcome: ActivityOutcome timedOut
+          ]
+      ] value;
+      _ -> nil
+    ]
+
+  /// Record a failed attempt, and wait for the next.
+  retry: step :: ActivityStep error: error :: String -> Nil =>
+    recorded := self
+      record: #ActivityAttemptFailed
+      payload: #{#commandId => step commandId, #attempt => step attempt, #error => error}
+    recorded ifFalse: [^nil]
+    next := step forAttempt: step attempt + 1
+    self.step := next
+    self send: {#backoffOver, next token} after: (step options backoffAfter: step attempt)
+
+  backoffOver: token :: Reference -> Nil =>
+    (self currentStep: token) match: [
+      step :: ActivityStep -> self dispatch: step;
+      _ -> nil
+    ]
+
+  finish: step :: ActivityStep
+      event: type :: Symbol
+      payload: payload :: Dictionary
+      outcome: outcome :: ActivityOutcome -> Nil =>
+    (self record: type payload: payload) ifTrue: [
+      self.step := nil
+      step caller reply: outcome
+    ]
+    nil
+
+  /// Kill the running attempt, if there is one.
+  stopActivity -> Nil =>
+    self.step match: [
+      step :: ActivityStep -> [
+        task := step task
+        task isNil ifFalse: [task kill]
+        nil
+      ] value;
+      _ -> nil
+    ]
+
+  /// Deliver `message` to `handleInfo:` after `delay` milliseconds, as
+  /// `{#later, 0, message}`. One timer holds at most 2^32 - 1 ms, so a longer
+  /// delay is made of several.
+  send: message :: Object after: delay :: Integer -> Nil =>
+    part := delay > 4294967295 ifTrue: [4294967295] ifFalse: [delay]
+    Timer send: {#later, delay - part, message} to: self after: part
+    nil
