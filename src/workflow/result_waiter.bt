@@ -1,0 +1,17 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A caller that is parked in the `ExecutionRegistry` until an execution
+/// closes.
+///
+/// `deadline` is a monotonic time in milliseconds, or nil if it waits for
+/// ever. `token` tells the message for its deadline from that of others.
+///
+/// ## Examples
+/// ```beamtalk
+/// ResultWaiter caller: self deferReply token: Reference new deadline: nil
+/// ```
+typed Value subclass: ResultWaiter
+  field: caller :: ReplyTo
+  field: token :: Reference
+  field: deadline :: Integer | Nil = nil

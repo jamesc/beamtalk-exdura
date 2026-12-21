@@ -1,0 +1,169 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Waiting for the result of an execution on the v0.3.0 engine (SPEC.md §8).
+typed TestCase subclass: ExecutionResultTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "executionResultTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  signal: name :: String payload: payload :: Object -> Nil =>
+    self engine core signal: "wf-1" name: name payload: payload
+
+  /// The class and the message of the error that a block raises, or nil.
+  errorFrom: block :: Block(Object) -> Tuple | Nil =>
+    [
+      block value
+      nil
+    ] on: Error do: [:e | {e class name, e message}]
+
+  /// The callers that the registry has parked for "wf-1".
+  parked -> List(ResultWaiter) =>
+    entries :: Dictionary := self engine core registry fieldAt: #entries
+    entry :: RegistryEntry := entries at: "wf-1"
+    entry waiters
+
+  waiting -> Integer => self parked size
+
+  /// Do something once `count` callers are parked.
+  onceParked: count :: Integer do: block :: Block(Object) -> Nil =>
+    test := self
+    (Erlang erlang) spawn_link: [
+      ScratchCore waitFor: "the callers to park" until: [test waiting =:= count]
+      block value
+    ]
+    nil
+
+  // === Answers ===
+  testACallerIsParkedUntilTheExecutionCloses -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    self onceParked: 1 do: [self signal: "go" payload: 7]
+    self assert: (self engine core resultOf: "wf-1") equals: #(7)
+    self assert: self waiting equals: 0
+
+  testEveryParkedCallerIsAnswered -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    core := self engine core
+    table := Ets named: self engine table
+    (1 to: 3) do: [:n |
+      (Erlang erlang)
+        spawn_link: [table at: {#answer, n} put: (core resultOf: "wf-1" timeout: 60000)]
+    ]
+    self onceParked: 4 do: [self signal: "go" payload: 7]
+    self assert: (core resultOf: "wf-1") equals: #(7)
+    (1 to: 3) do: [:n |
+      ScratchCore waitFor: "answer {n}" until: [table includesKey: {#answer, n}]
+      self assert: (table at: {#answer, n}) equals: #(7)
+    ]
+
+  testAClosedExecutionAnswersAtOnce -> Nil =>
+    self engine run: "wf-1" steps: #({#set, #x, 1})
+    self engine await: "wf-1"
+    self assert: (self engine core resultOf: "wf-1" timeout: 0) equals: #(nil)
+
+  testAFailedExecutionRaises -> Nil =>
+    self engine run: "wf-1" steps: #({#fail, "boom"})
+    self
+      assert: (self errorFrom: [self engine core resultOf: "wf-1"])
+      equals: {#Error, "Workflow failed: boom"}
+
+  testACancelledExecutionRaises -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    self onceParked: 1 do: [self engine core cancel: "wf-1"]
+    self
+      assert: (self errorFrom: [self engine core resultOf: "wf-1"])
+      equals: {#Error, "Workflow cancelled: wf-1"}
+
+  // === Time limits ===
+  testATimeLimitThatPassesRaisesAndUnparks -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    self
+      assert: (self errorFrom: [self engine core resultOf: "wf-1" timeout: 20])
+      equals: {#WaitTimeoutError, "Timed out waiting for workflow wf-1 to close"}
+    self
+      assert: self waiting
+      equals: 0
+    self signal: "go" payload: 7
+    self assert: (self engine core resultOf: "wf-1") equals: #(7)
+
+  // One time limit ends only its own wait.
+  testATimeLimitLeavesOtherCallersParked -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    core := self engine core
+    table := Ets named: self engine table
+    (Erlang erlang) spawn_link: [table at: #answer put: (core resultOf: "wf-1")]
+    ScratchCore waitFor: "the first caller" until: [self waiting =:= 1]
+    self assert: (self errorFrom: [core resultOf: "wf-1" timeout: 0]) notNil
+    self assert: self waiting equals: 1
+    self signal: "go" payload: 7
+    ScratchCore waitFor: "the answer" until: [table includesKey: #answer]
+    self assert: (table at: #answer) equals: #(7)
+
+  // One message can wait for about 49.7 days at most, so a longer wait gets
+  // one before its time has come.
+  testATimeLimitMayBeVeryLong -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    registry := self engine core registry
+    self
+      onceParked: 1
+      do: [
+        registry pid send: {#waiterDue, "wf-1", self parked first token}
+        self signal: "go" payload: 7
+      ]
+    self assert: (self engine core resultOf: "wf-1" timeout: 10000000000) equals: #(7)
+
+  testATimeLimitThatIsNoTimeRaises -> Nil =>
+    self engine run: "wf-1" steps: #()
+    #(-1, 1.5, nil, #soon) do: [:timeout :: Dynamic |
+      {_, message} := self errorFrom: [self engine core resultOf: "wf-1" timeout: timeout]
+      self assert: (message includesSubstring: "A timeout must be")
+    ]
+
+  // === Executions that do not run on ===
+  testAnUnknownExecutionIsAnError -> Nil =>
+    self
+      assert: (ScratchStore reasonFrom: [self engine core resultOf: "wf-1"])
+      equals: {#unknownExecution, "wf-1"}
+
+  testASuspendedExecutionKeepsItsCallersWaiting -> Nil =>
+    fired := ScratchStore event: #TimerFired payload: #{#commandId => 9, #duration => 1}
+    self engine resume: "wf-1" steps: #({#sleep, 1}) after: #(fired)
+    self
+      assert: (self errorFrom: [self engine core resultOf: "wf-1" timeout: 20])
+      equals: {#WaitTimeoutError, "Timed out waiting for workflow wf-1 to close"}
+
+  testACrashKeepsTheCallersWaiting -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    crashed := self engine processOf: "wf-1"
+    self
+      onceParked: 1
+      do: [
+        crashed kill
+        ScratchCore
+          waitFor: "the execution to start again"
+          until: [(self engine processOf: "wf-1") =/= crashed]
+        self signal: "go" payload: 7
+      ]
+    self assert: (self engine core resultOf: "wf-1") equals: #(7)
+
+  testAClosedExecutionAnswersAfterARestart -> Nil =>
+    self engine run: "wf-1" steps: #({#set, #x, 1})
+    self engine await: "wf-1"
+    self engine restart
+    self assert: (self engine core resultOf: "wf-1") equals: #(nil)
+
+  // A caller is parked, or comes after the end. Either way it is answered.
+  testCallersThatRaceWithTheEndAreAllAnswered -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    ids do: [:id | self engine run: id steps: #({#set, #x, 1})]
+    ids do: [:id | self assert: (self engine core resultOf: id timeout: 10000) equals: #(nil)]

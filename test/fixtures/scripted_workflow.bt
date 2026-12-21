@@ -14,10 +14,15 @@
 ///   `var`. The payload `#bad` makes the handler raise, and `#junk` makes it
 ///   answer no dictionary.
 /// - `{#set, var, value}`, `{#get, var}`: the variables.
+/// - `{#state, field, value}`: set a field of the query state.
+/// - `{#query, name, field}`: register a query that answers the field.
 /// - `{#activity, key}`: run `GateActivity pass:`.
 /// - `{#hold, key}`: compute, outside any step, until the test releases it.
 /// - `{#fail, message}`: raise, uncaught.
 /// - `{#uncaught, step}`: take a step, and let its error leave the body.
+///
+/// `registerQueries:` sets the field `#status` to "new", and registers the
+/// queries "status", which answers it, and "broken", which raises.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -26,6 +31,12 @@
 /// )
 /// ```
 Workflow subclass: ScriptedWorkflow
+
+  /// Register the queries "status" and "broken".
+  class registerQueries: ctx :: WorkflowContext -> Nil =>
+    ctx setState: #status to: "new";
+      onQuery: "status" do: [:snap | snap status];
+      onQuery: "broken" do: [:_snap | self error: "bad query"]
 
   /// Run the steps in order.
   class run: input :: Object ctx: ctx :: WorkflowContext -> List =>
@@ -53,6 +64,8 @@ Workflow subclass: ScriptedWorkflow
         ctx onSignal: name do: [:payload :vars | self add: payload to: var in: vars];
       {#set, var, value} -> ctx setVar: var to: value;
       {#get, var} -> ctx getVar: var;
+      {#state, field, value} -> ctx setState: field to: value;
+      {#query, name, field} -> ctx onQuery: name do: [:snap | snap perform: field];
       {#activity, key} -> ctx runActivity: GateActivity method: #pass: with: #(table, key);
       {#hold, key} -> self hold: key in: table
     ]
