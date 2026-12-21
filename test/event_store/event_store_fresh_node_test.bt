@@ -1,0 +1,90 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// BT-6722: a node that has just restarted has not yet created every atom an
+/// event file holds, and must still read the file whole. These tests write
+/// with this node and read with a second, fresh one.
+TestCase subclass: EventStoreFreshNodeTest
+  field: dataDir = "_build/bt-test-tmp/es-fresh-node"
+  field: store = nil
+  field: peerNode = nil
+
+  setUp =>
+    (File isDirectory: self.dataDir) ifTrue: [File deleteAll: self.dataDir]
+    self.store := EventStore spawnWith: #{#dataDir => self.dataDir}
+    self
+
+  tearDown =>
+    self.peerNode isNil ifFalse: [(Erlang peer) stop: self.peerNode]
+    self.peerNode := nil
+    self.store isNil ifFalse: [
+      self.store destroyWithFiles
+      self.store stop
+    ]
+    self.store := nil
+
+  testUnknownAtomDoesNotCutTheHistory =>
+    atom := self atomOnlyThisNodeHas
+    self writeHistory: atom
+    written := (File readBinary: self eventFile) unwrap
+
+    events := self readOnFreshNode
+
+    self assert: (File readBinary: self eventFile) unwrap equals: written
+    self assert: self corruptCopies equals: #()
+    self assert: events size equals: 3
+    self assert: ((events at: 2) payload at: #choice) equals: atom
+
+  testTornTailIsStillRepaired =>
+    self writeHistory: self atomOnlyThisNodeHas
+    whole := (File readBinary: self eventFile) unwrap
+    // The first half of another event, as a write cut short leaves it.
+    next := EventStore encodeEvents: #((self event: #ActivityScheduled payload: #{}))
+    torn := Binary fromIolist: #(whole, (next part: 0 size: (next size div: 2)))
+    File writeBinary: self eventFile contents: torn
+
+    events := self readOnFreshNode
+
+    self assert: events size equals: 3
+    self assert: (File readBinary: self eventFile) unwrap equals: whole
+    copies := self corruptCopies
+    self assert: copies size equals: 1
+    self assert: (File readBinary: self dataDir ++ "/events/" ++ copies first) unwrap equals: torn
+
+  // --- Helpers ---
+  atomOnlyThisNodeHas => "exdura_only_the_writer_{System uniqueId}" asAtom
+
+  event: type payload: payload =>
+    ExduraEvent new: #{#eventType => type, #timestamp => 100, #payload => payload}
+
+  writeHistory: atom =>
+    self.store
+      appendEvents: "wf-1"
+      events: #(
+        (self event: #WorkflowStarted payload: #{}),
+        (self event: #ActivityCompleted payload: #{#choice => atom}),
+        (self event: #WorkflowCompleted payload: #{})
+      )
+
+  eventFile => self.dataDir ++ "/events/wf-1.etf"
+
+  corruptCopies =>
+    (File listDirectory: self.dataDir ++ "/events") unwrap
+      select: [:name | name endsWith: ".corrupt"]
+
+  /// Read the history back on a node started now, with exdura's modules
+  /// loaded as a booted application has them and nothing else.
+  readOnFreshNode =>
+    {_, peer, _} := (Erlang peer) start: #{#connection => #standard_io}
+    self.peerNode := peer
+    self onPeer: #code function: #add_paths args: #((Erlang code) get_path)
+    self onPeer: #application function: #ensure_all_started args: #(#beamtalk_stdlib)
+    self onPeer: #application function: #load args: #(#exdura)
+    found :: Result := (Erlang application) get_key: #exdura with: #modules
+    modules := found unwrap
+    self onPeer: #code function: #ensure_modules_loaded args: #(modules)
+    reader := #'bt@fresh_node_reader'
+    self onPeer: reader function: #class_read:workflowId: args: #(nil, self.dataDir, "wf-1")
+
+  onPeer: aModule function: aFunction args: arguments =>
+    (Erlang peer) call: self.peerNode with: aModule with: aFunction with: arguments

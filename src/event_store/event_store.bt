@@ -58,6 +58,10 @@ typed Actor subclass: EventStore
   /// `{events, bytesUsed}`. `bytesUsed` is the length of the prefix that
   /// decoded; it is less than `binary size` when the tail is damaged.
   ///
+  /// Terms are decoded without `safe` mode. The files are the store's own,
+  /// and right after a restart the atoms of a payload may not exist yet;
+  /// `safe` would then call a good file damaged and have it cut short.
+  ///
   /// ## Examples
   /// ```beamtalk
   /// {events, used} := EventStore parseEtfPrefix: content
@@ -70,7 +74,7 @@ typed Actor subclass: EventStore
     [offset < totalSize] whileTrue: [
       remaining := binary part: offset size: totalSize - offset
       parsed := [
-        {dict, used} := Binary deserializeWithUsed: remaining
+        {dict, used} := (Erlang erlang) binary_to_term: remaining with: #(#used)
         {ExduraEvent new: dict, used}
       ] on: Error do: [:e | nil]
       parsed isNil ifTrue: [^{events, offset}]
