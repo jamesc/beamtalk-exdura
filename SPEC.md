@@ -53,16 +53,23 @@ Temporal's protocol or SDKs, task queues, scheduling. §13 has the full list.
    attempt stopped.
 3. **Replay is exact or it fails.** Replaying a history with the code that wrote it reaches
    the same position with the same local state and writes nothing. Replaying with code that
-   issues a different command fails the workflow with `NonDeterminismError` (§6.3). It never
-   hands one step the recorded result of another.
+   issues a different kind of command, a different activity class or selector, or a different
+   child class fails the workflow with `NonDeterminismError` (§6.3); such a step is never
+   handed another step's recorded result. The check stops at those identity fields: see the
+   limits below.
 4. **An acknowledged signal is recorded.** `signal:name:payload:` answers only after
    `SignalReceived` is in the history.
 5. **One slow workflow does not slow another.** No call that serves one execution waits on
    another execution's activity, timer or body.
 
-The engine does not check that a body is deterministic. Direct I/O, wall-clock reads and
-random numbers inside a body break guarantee 3 without being detected; use activities,
-`ctx now` and `ctx random`.
+Two ways of breaking guarantee 3 are not detected:
+
+- **A body that is not deterministic.** Direct I/O, wall-clock reads and random numbers
+  inside a body make a replay diverge; use activities, `ctx now` and `ctx random`.
+- **A code change that keeps the identity fields.** Arguments are not compared (§6.3). If
+  changed code reorders or drops one of two calls to the same activity class and selector,
+  replay hands each remaining call the result recorded at its position, which may belong to
+  a call with different arguments. Guard such a change with a version point (§4.10).
 
 ## 4. Programming model
 
@@ -117,6 +124,10 @@ Options:
 | `#startToCloseTimeout` | Milliseconds one attempt may run before its worker is killed | none: no limit |
 | `#heartbeatTimeout` | Longest gap in milliseconds between heartbeats before the attempt is killed (§4.3) | none |
 | `#retryPolicy` | Dictionary, below | no retry |
+
+**Giving a retry policy without `#maximumAttempts` means retry without limit.** With no
+`#retryPolicy` an activity is tried once; `#retryPolicy => #{#initialInterval => 500}` retries
+it forever. Set `#maximumAttempts` unless unlimited retry is intended.
 
 Retry policy keys: `#maximumAttempts` (absent means unlimited), `#initialInterval` (ms,
 default 1000), `#backoffCoefficient` (default 2.0), `#maximumInterval` (ms, absent means no
@@ -224,6 +235,12 @@ parent's `ChildWorkflowStarted`. A child has its own history and its own process
 | `#requestCancel` | The child receives a cancel request (§4.8) and runs its cleanup. |
 | `#abandon` | The child is left running. |
 
+The parent never writes to a child's history. When it closes, the parent's process sends each
+running `#terminate` or `#requestCancel` child a message. On a terminate message the child's
+own execution process kills its body process, so no cleanup code runs, stops any activity
+worker it was waiting for, and appends the child's closing event itself. A child that has
+already closed ignores the message.
+
 ### 4.8 Cancellation
 
 `ExduraClient cancel: workflowId` sends a cancel request. It is an input like a signal. When
@@ -310,7 +327,9 @@ An event has `eventId` (1-based position in its history), `eventType`, `timestam
 command when other events lie between them.
 
 A history ends with exactly one closing event: `WorkflowCompleted`, `WorkflowFailed`,
-`WorkflowCancelled` or `WorkflowContinuedAsNew`. Nothing is appended after it.
+`WorkflowCancelled` or `WorkflowContinuedAsNew`. Nothing is appended after it: an input that
+reaches an execution's process after it has closed, such as a late activity result or a
+terminate message, is discarded.
 
 ### 5.2 Who writes, and when
 
@@ -384,7 +403,8 @@ writes and the identity fields agree:
 | `now`, `random` | `kind` |
 | a wait with a deadline | `kind`, `name` |
 
-Arguments are not compared. A mismatch, or a body that ends while unconsumed command events
+Arguments are not compared, so a change that only reorders calls to the same activity is
+not detected (§3). A mismatch, or a body that ends while unconsumed command events
 remain, raises `NonDeterminismError` naming the workflow id, the event id, what was recorded
 and what the code asked for. The execution closes `failed`.
 

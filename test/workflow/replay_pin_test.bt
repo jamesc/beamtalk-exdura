@@ -65,8 +65,11 @@ TestCase subclass: ReplayPinTest
   /// engine between `TimerStarted` and `TimerFired`. Replay pairs a command
   /// with the event directly after it, so the timer looks unfired and every
   /// later command is replayed out of step.
+  ///
+  /// The timer is 1500 ms so that a slow runner still sends the signal while
+  /// the timer is pending; the pinned values do not depend on its length.
   testSignalDuringTimerBreaksReplay =>
-    inputDict := #{#input => "hello", #counterTableName => self.counterTableName, #sleepMs => 400}
+    inputDict := #{#input => "hello", #counterTableName => self.counterTableName, #sleepMs => 1500}
     self.engine startWorkflow: SignalledSleepWorkflow id: "wf-pin-1" args: #(inputDict)
     self awaitEvent: #TimerStarted in: "wf-pin-1" timeout: 5000
     self.engine bufferSignal: "wf-pin-1" name: "note" payload: "hi"
