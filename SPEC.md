@@ -224,8 +224,24 @@ execution and answer a `ChildWorkflowHandle` without waiting. `handle result` pa
 child closes and answers its result, or raises if it failed or was cancelled.
 `handle result: ms` does the same with a deadline, under the rules of §4.5.
 
-The child's workflow id is `"<parent id>-child-<n>"`, where `n` is the event id of the
-parent's `ChildWorkflowStarted`. A child has its own history and its own process.
+The child's workflow id is `"<parent id>-child-<n>"` in the parent's first run and
+`"<parent id>-run<r>-child-<n>"` in its run `r` after a continue-as-new (§4.9), where `n` is the
+event id of the parent's `ChildWorkflowStarted`. Event ids restart at 1 in every run, so the run
+number is what keeps the ids of children started in different runs apart. A child has its own
+history and its own process.
+
+Starting a child is idempotent by id. The parent appends `ChildWorkflowStarted`, then starts the
+child with the recorded type and arguments. If an execution with that id already exists, it is
+taken to be that child and is not started again. The parent never raises "already running" for
+its own child.
+
+A child reports its close to its parent by message. That message is lost if the parent's
+process is down, so the message is never the only route to the result. Before the parent waits
+on a child, at its start and on every resume (§6.2), it registers with the registry as the
+child's parent and then reads the child's execution record. If the record says the child has
+closed, the parent delivers the child's closing event as an input, as if the message had
+arrived. A child that closes after that read notifies the parent by message. The parent
+discards a second closing input for a child that already has one in its history.
 
 `#parentClosePolicy` says what happens to a child still running when its parent closes:
 
@@ -265,6 +281,16 @@ the same class under the same workflow id, with `args` and an empty history. Thi
 mechanism for bounding history length. Signals recorded but not consumed in the old run are
 not carried over.
 
+Each run has a run number: 1 for the run that `start:` begins, one more for each
+continue-as-new. It is recorded in the run's `WorkflowStarted` as `runNumber`, and a run reads
+it from there on replay. A `WorkflowStarted` without `runNumber`, as v0.2.0 writes it, means
+run 1. Child workflow ids include it (§4.7).
+
+A continue-as-new closes the old run, so the old run's children that are still running are
+handled under their `#parentClosePolicy` exactly as at any other close (§4.7). A `#terminate`
+child fails with "Parent workflow closed". An `#abandon`ed child keeps running, and the new run
+gets no result from it.
+
 ### 4.10 Versioning
 
 A version point lets changed code keep replaying histories written by the old code.
@@ -301,7 +327,7 @@ An event has `eventId` (1-based position in its history), `eventType`, `timestam
 
 | Event | Payload | Written when |
 |---|---|---|
-| `WorkflowStarted` | `workflowId`, `workflowType`, `args` | an execution or a new run starts |
+| `WorkflowStarted` | `workflowId`, `workflowType`, `args`, `runNumber` | an execution or a new run starts |
 | `WorkflowCompleted` | `result` | the body returns |
 | `WorkflowFailed` | `error` | an error leaves the body, or a `#terminate` child's parent closed |
 | `WorkflowCancelled` | `workflowId` | the body ends after a cancel request, or a `#terminate` child's parent was cancelled |
@@ -382,7 +408,7 @@ Replay appends nothing. Replaying a closed history leaves it unchanged.
 | `TimerStarted` | the timer is armed for `fireAt`, or fires at once if that has passed |
 | `WaitStarted` | the wait continues until `deadline` |
 | a wait with no deadline | the wait continues |
-| `ChildWorkflowStarted` | nothing is started; the child resumes from its own history |
+| `ChildWorkflowStarted` | the parent reconciles with the child (§4.7): if the child has no execution record, the parent starts it with the recorded type and arguments; if the child has closed, its closing event is delivered as an input; otherwise the parent waits for the child's message, and the child resumes from its own history |
 
 At node start every execution whose record is `#running` is resumed this way
 ([BT-6647](https://linear.app/beamtalk/issue/BT-6647)). An execution whose class cannot be
@@ -528,6 +554,8 @@ Each row is behaviour that v0.2.0 has and this document replaces.
 | Execution records | held in memory only; `list:` is empty after a restart | persisted (§5.3) | BT-6648 |
 | Start-up | nothing resumes | §6.2 | BT-6647 |
 | Continue-as-new | clears the in-memory history; the file keeps the old run's events | §9 | BT-6650 |
+| Child workflow ids | `"<parent id>-child-<n>"` in every run | the run number is part of the id after a continue-as-new (§4.7) | BT-6650 |
+| Child in flight at a restart | not handled: nothing resumes | the parent starts a child that was never created, or collects a child that closed meanwhile (§4.7, §6.2) | BT-6647 |
 | Heartbeats | absent | §4.3 | BT-6653 |
 
 The rows for the history writer, replay snapshots, execution records, start-up and
