@@ -52,11 +52,12 @@ typed Actor subclass: ExduraClient
   ///   args: #("data") taskQueue: "orders" options: #{}
   /// result := handle result
   /// ```
-  start: workflowClass :: Workflow class id: workflowId :: String args: args :: List taskQueue: _queueName :: String options: _options :: Dictionary -> WorkflowHandle =>
-    self currentEngine
-      startWorkflow: workflowClass
-      id: workflowId
-      args: args
+  start: workflowClass :: Workflow class
+      id: workflowId :: String
+      args: args :: List
+      taskQueue: _queueName :: String
+      options: _options :: Dictionary -> WorkflowHandle =>
+    self currentEngine startWorkflow: workflowClass id: workflowId args: args
     WorkflowHandle for: workflowId client: self
 
   /// Send a signal to a running workflow.
@@ -70,10 +71,7 @@ typed Actor subclass: ExduraClient
   /// client signal: "wf-1" name: "approve" payload: #{#user => "alice"}
   /// ```
   signal: workflowId :: String name: signalName :: String payload: data :: Object -> Nil =>
-    self currentEngine
-      bufferSignal: workflowId
-      name: signalName
-      payload: data
+    self currentEngine bufferSignal: workflowId name: signalName payload: data
 
   /// Query a running workflow's state via a registered query handler.
   ///

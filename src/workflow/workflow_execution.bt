@@ -41,9 +41,7 @@ typed Value subclass: WorkflowExecution
       |> mapField: #runId
       |> mapField: #workflowType
       |> mapField: #taskQueue
-      |> mapField: #status
-         to: "status"
-         using: [:s :: Symbol | s asString]
+      |> mapField: #status to: "status" using: [:s :: Symbol | s asString]
       |> mapField: #result
       |> mapField: #error
       |> mapField: #startedAt

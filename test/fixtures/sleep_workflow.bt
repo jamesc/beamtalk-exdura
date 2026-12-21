@@ -15,10 +15,7 @@ Workflow subclass: SleepWorkflow
       d :: Dictionary -> d;
       _ -> #{#input => input}
     ]
-    a :: Dictionary := ctx
-      runActivity: CountingActivity
-      method: #doWork:
-      with: #(args)
+    a :: Dictionary := ctx runActivity: CountingActivity method: #doWork: with: #(args)
     ctx sleep: 50
     b := ctx
       runActivity: CountingActivity

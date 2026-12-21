@@ -15,17 +15,12 @@ Workflow subclass: SlowOrderWorkflow
     ctx setState: #status to: "pending";
       setState: #orderId to: "";
       onQuery: "getStatus" do: [:snap | snap status]
-    ctx onQuery: "getOrder" do: [:snap |
-      #{#orderId => snap orderId, #status => snap status}
-    ]
+    ctx onQuery: "getOrder" do: [:snap | #{#orderId => snap orderId, #status => snap status}]
 
   /// Process an order with a sleep between activity calls.
-  class run: orderId :: String ctx: ctx :: WorkflowContext -> Dictionary =>
+  class run: orderId :: Object ctx: ctx :: WorkflowContext -> Dictionary =>
     ctx setState: #orderId to: orderId; setState: #status to: "processing"
-    ctx
-      runActivity: TestActivities
-      method: #doubleIt:
-      with: #(42)
+    ctx runActivity: TestActivities method: #doubleIt: with: #(42)
     // Sleep to provide a window for mid-execution queries
     ctx sleep: 3000; setState: #status to: "completed"
     #{#orderId => orderId, #status => "completed"}

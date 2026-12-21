@@ -13,11 +13,10 @@ TestCase subclass: SignalTest
     self
 
   tearDown =>
-    self.client isNil
-      ifFalse: [
-        [self.client destroy] on: Error do: [:e | nil]
-        [self.client stop] on: Error do: [:e | nil]
-      ]
+    self.client isNil ifFalse: [
+      [self.client destroy] on: Error do: [:e | nil]
+      [self.client stop] on: Error do: [:e | nil]
+    ]
     self.client := nil
 
   // === onSignal:do: registers handler ===
@@ -26,21 +25,17 @@ TestCase subclass: SignalTest
     store := self.client eventStore
     now := Time nowS
 
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-handler-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => now
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-handler-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => now
+    }
     store createExecution: exec
 
     ctx := WorkflowContext spawnWith: #{#engine => engine}
-    ctx
-      initWith: engine
-      workflowId: "wf-handler-1"
-      history: #()
+    ctx initWith: engine workflowId: "wf-handler-1" history: #()
     ctx onSignal: "approve" do: [:payload :vars | vars at: #approved put: true]
     ctx setVar: #approved to: false
     self assert: (ctx getVar: #approved) equals: false
@@ -51,21 +46,17 @@ TestCase subclass: SignalTest
     store := self.client eventStore
     now := Time nowS
 
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-handler-2",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => now
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-handler-2",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => now
+    }
     store createExecution: exec
 
     ctx := WorkflowContext spawnWith: #{#engine => engine}
-    ctx
-      initWith: engine
-      workflowId: "wf-handler-2"
-      history: #()
+    ctx initWith: engine workflowId: "wf-handler-2" history: #()
     ctx setVar: #approved to: false
     ctx setVar: #approver to: nil
     ctx
@@ -77,10 +68,7 @@ TestCase subclass: SignalTest
       ]
 
     // Buffer a signal
-    engine
-      bufferSignal: "wf-handler-2"
-      name: "approve"
-      payload: #{#name => "alice"}
+    engine bufferSignal: "wf-handler-2" name: "approve" payload: #{#name => "alice"}
 
     // waitForCondition drains signals and runs handlers
     ctx waitForCondition: [:vars | vars at: #approved] timeout: 5000
@@ -93,27 +81,20 @@ TestCase subclass: SignalTest
     store := self.client eventStore
     now := Time nowS
 
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-wait-sig-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => now
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-wait-sig-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => now
+    }
     store createExecution: exec
 
     ctx := WorkflowContext spawnWith: #{#engine => engine}
-    ctx
-      initWith: engine
-      workflowId: "wf-wait-sig-1"
-      history: #()
+    ctx initWith: engine workflowId: "wf-wait-sig-1" history: #()
 
     // Buffer a signal before waiting
-    engine
-      bufferSignal: "wf-wait-sig-1"
-      name: "approve"
-      payload: #{#user => "alice"}
+    engine bufferSignal: "wf-wait-sig-1" name: "approve" payload: #{#user => "alice"}
 
     // waitForSignal should find it immediately
     payload := (ctx waitForSignal: "approve" timeout: 5000) match: [
@@ -128,26 +109,20 @@ TestCase subclass: SignalTest
     store := self.client eventStore
     now := Time nowS
 
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-wait-sig-timeout",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => now
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-wait-sig-timeout",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => now
+    }
     store createExecution: exec
 
     ctx := WorkflowContext spawnWith: #{#engine => engine}
-    ctx
-      initWith: engine
-      workflowId: "wf-wait-sig-timeout"
-      history: #()
+    ctx initWith: engine workflowId: "wf-wait-sig-timeout" history: #()
 
     // No signals buffered — should time out
-    result := [
-      ctx waitForSignal: "approve" timeout: 200
-    ] on: Error do: [:e | #timedOut]
+    result := [ctx waitForSignal: "approve" timeout: 200] on: Error do: [:e | #timedOut]
     self assert: result equals: #timedOut
 
   // === waitForCondition:timeout: returns when condition true ===
@@ -156,29 +131,22 @@ TestCase subclass: SignalTest
     store := self.client eventStore
     now := Time nowS
 
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-wait-cond-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => now
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-wait-cond-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => now
+    }
     store createExecution: exec
 
     ctx := WorkflowContext spawnWith: #{#engine => engine}
-    ctx
-      initWith: engine
-      workflowId: "wf-wait-cond-1"
-      history: #()
+    ctx initWith: engine workflowId: "wf-wait-cond-1" history: #()
     ctx setVar: #approved to: false
     ctx onSignal: "approve" do: [:payload :vars | vars at: #approved put: true]
 
     // Buffer the signal before calling waitForCondition
-    engine
-      bufferSignal: "wf-wait-cond-1"
-      name: "approve"
-      payload: #{#user => "bob"}
+    engine bufferSignal: "wf-wait-cond-1" name: "approve" payload: #{#user => "bob"}
 
     // waitForCondition should drain signal, run handler, and see condition true
     ctx waitForCondition: [:vars | vars at: #approved] timeout: 5000
@@ -190,28 +158,24 @@ TestCase subclass: SignalTest
     store := self.client eventStore
     now := Time nowS
 
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-wait-cond-timeout",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => now
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-wait-cond-timeout",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => now
+    }
     store createExecution: exec
 
     ctx := WorkflowContext spawnWith: #{#engine => engine}
-    ctx
-      initWith: engine
-      workflowId: "wf-wait-cond-timeout"
-      history: #()
+    ctx initWith: engine workflowId: "wf-wait-cond-timeout" history: #()
     ctx setVar: #approved to: false
     ctx onSignal: "approve" do: [:payload :vars | vars at: #approved put: true]
 
     // No signals buffered — condition stays false
-    result := [
-      ctx waitForCondition: [:vars | vars at: #approved] timeout: 200
-    ] on: Error do: [:e | #timedOut]
+    result := [ctx waitForCondition: [:vars | vars at: #approved] timeout: 200]
+      on: Error
+      do: [:e | #timedOut]
     self assert: result equals: #timedOut
 
   // === Replay: signal handlers replay from history events ===
@@ -220,20 +184,19 @@ TestCase subclass: SignalTest
     store := self.client eventStore
     now := Time nowS
 
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-replay-handler",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => now
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-replay-handler",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => now
+    }
     store createExecution: exec
 
     // Build history: WorkflowStarted, ActivityScheduled, ActivityCompleted,
     // SignalReceived (approve signal at safe point)
-    events := #((ExduraEvent
-      new: #{
+    events := #(
+      (ExduraEvent new: #{
         #eventType => #WorkflowStarted,
         #timestamp => now,
         #payload => #{
@@ -241,8 +204,9 @@ TestCase subclass: SignalTest
           #workflowType => "TestWorkflow",
           #args => #(5)
         }
-      }), (ExduraEvent
-      new: #{
+      }
+      ),
+      (ExduraEvent new: #{
         #eventType => #ActivityScheduled,
         #timestamp => now,
         #payload => #{
@@ -251,33 +215,31 @@ TestCase subclass: SignalTest
           #args => #(5),
           #options => #{}
         }
-      }), (ExduraEvent
-      new: #{
+      }
+      ),
+      (ExduraEvent new: #{
         #eventType => #ActivityCompleted,
         #timestamp => now,
         #payload => #{#result => 10}
-      }), (ExduraEvent
-      new: #{
+      }
+      ),
+      (ExduraEvent new: #{
         #eventType => #SignalReceived,
         #timestamp => now,
         #payload => #{#signalName => "approve", #payload => #{#user => "alice"}}
-      }))
+      }
+      )
+    )
     store appendEvents: "wf-replay-handler" events: events
 
     history := store readEvents: "wf-replay-handler" fromSeq: 1
     ctx := WorkflowContext spawnWith: #{#engine => engine}
-    ctx
-      initWith: engine
-      workflowId: "wf-replay-handler"
-      history: history
+    ctx initWith: engine workflowId: "wf-replay-handler" history: history
     ctx setVar: #approved to: false
     ctx onSignal: "approve" do: [:payload :vars | vars at: #approved put: true]
 
     // Replay the activity — should return cached result and consume signal
-    result := ctx
-      runActivity: TestActivities
-      method: #doubleIt:
-      with: #(5)
+    result := ctx runActivity: TestActivities method: #doubleIt: with: #(5)
     self assert: result equals: 10
 
     // Signal should be in delivered signals from replay
@@ -306,10 +268,7 @@ TestCase subclass: SignalTest
     Erlang timer sleep: 500
 
     // Send the approval signal
-    self.client
-      signal: "wf-approval-1"
-      name: "approve"
-      payload: #{#approver => "alice"}
+    self.client signal: "wf-approval-1" name: "approve" payload: #{#approver => "alice"}
 
     // Wait for workflow to complete
     result := handle result: 10000

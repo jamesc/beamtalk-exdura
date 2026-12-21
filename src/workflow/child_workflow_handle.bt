@@ -28,13 +28,10 @@ typed Value subclass: ChildWorkflowHandle
   /// ```beamtalk
   /// ChildWorkflowHandle for: "child-1" engine: eng eventStore: store
   /// ```
-  class for: childWorkflowId :: String engine: anEngine :: WorkflowEngine eventStore: aStore :: EventStore -> ChildWorkflowHandle =>
-    self
-      new: #{
-        #childWorkflowId => childWorkflowId,
-        #engine => anEngine,
-        #eventStore => aStore
-      }
+  class for: childWorkflowId :: String
+      engine: anEngine :: WorkflowEngine
+      eventStore: aStore :: EventStore -> ChildWorkflowHandle =>
+    self new: #{#childWorkflowId => childWorkflowId, #engine => anEngine, #eventStore => aStore}
 
   /// Create a handle with a pre-cached result (used during replay).
   ///
@@ -43,12 +40,11 @@ typed Value subclass: ChildWorkflowHandle
   /// ChildWorkflowHandle forReplay: "child-1" result: 42
   /// ```
   class forReplay: childWorkflowId :: String result: aResult :: Object -> ChildWorkflowHandle =>
-    self
-      new: #{
-        #childWorkflowId => childWorkflowId,
-        #cachedResult => aResult,
-        #hasCachedResult => true
-      }
+    self new: #{
+      #childWorkflowId => childWorkflowId,
+      #cachedResult => aResult,
+      #hasCachedResult => true
+    }
 
   /// Block until the child workflow completes and return the result.
   ///
@@ -59,21 +55,19 @@ typed Value subclass: ChildWorkflowHandle
   result -> Object =>
     self hasCachedResult ifTrue: [^self cachedResult]
 
-    [true]
-      whileTrue: [
-        exec := self eventStore getExecution: self childWorkflowId
-        exec isNil
-          ifFalse: [
-            exec status matchExhaustive: [
-              #running -> nil;
-              #completed -> [^exec result] value;
-              #failed -> self error: "Child workflow failed: {exec result}";
-              #cancelled -> self error: "Child workflow cancelled: {self childWorkflowId}";
-              #continued_as_new -> nil
-            ]
-          ]
-        Timer sleep: 100
+    [true] whileTrue: [
+      exec := self eventStore getExecution: self childWorkflowId
+      exec isNil ifFalse: [
+        exec status matchExhaustive: [
+          #running -> nil;
+          #completed -> [^exec result] value;
+          #failed -> self error: "Child workflow failed: {exec result}";
+          #cancelled -> self error: "Child workflow cancelled: {self childWorkflowId}";
+          #continued_as_new -> nil
+        ]
       ]
+      Timer sleep: 100
+    ]
 
   /// Block until the child workflow completes or the timeout (ms) expires.
   ///
@@ -85,21 +79,18 @@ typed Value subclass: ChildWorkflowHandle
     self hasCachedResult ifTrue: [^self cachedResult]
     deadline := (Time nowMs) + timeout
 
-    [true]
-      whileTrue: [
-        exec := self eventStore getExecution: self childWorkflowId
-        exec isNil
-          ifFalse: [
-            exec status matchExhaustive: [
-              #running -> nil;
-              #completed -> [^exec result] value;
-              #failed -> self error: "Child workflow failed: {exec result}";
-              #cancelled -> self error: "Child workflow cancelled: {self childWorkflowId}";
-              #continued_as_new -> nil
-            ]
-          ]
-        (Time nowMs) >= deadline ifTrue: [
-          self error: "Child workflow result timed out after {timeout}ms"
+    [true] whileTrue: [
+      exec := self eventStore getExecution: self childWorkflowId
+      exec isNil ifFalse: [
+        exec status matchExhaustive: [
+          #running -> nil;
+          #completed -> [^exec result] value;
+          #failed -> self error: "Child workflow failed: {exec result}";
+          #cancelled -> self error: "Child workflow cancelled: {self childWorkflowId}";
+          #continued_as_new -> nil
         ]
-        Timer sleep: 100
       ]
+      (Time nowMs) >= deadline
+        ifTrue: [self error: "Child workflow result timed out after {timeout}ms"]
+      Timer sleep: 100
+    ]

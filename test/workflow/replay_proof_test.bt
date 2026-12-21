@@ -16,9 +16,8 @@ TestCase subclass: ReplayProofTest
 
   setUp =>
     // Clean data dir if needed
-    (File isDirectory: self.testDir) ifTrue: [
-      [File deleteAll: self.testDir] on: Error do: [:e | nil]
-    ]
+    (File isDirectory: self.testDir)
+      ifTrue: [[File deleteAll: self.testDir] on: Error do: [:e | nil]]
     // Create fresh actors
     self.store := EventStore spawnWith: #{#dataDir => self.testDir}
     self.engine := WorkflowEngine withStore: self.store
@@ -32,11 +31,10 @@ TestCase subclass: ReplayProofTest
 
   tearDown =>
     self.engine isNil ifFalse: [[self.engine stop] on: Error do: [:e | nil]]
-    self.store isNil
-      ifFalse: [
-        [self.store destroy] on: Error do: [:e | nil]
-        [self.store stop] on: Error do: [:e | nil]
-      ]
+    self.store isNil ifFalse: [
+      [self.store destroy] on: Error do: [:e | nil]
+      [self.store stop] on: Error do: [:e | nil]
+    ]
     [self.counterTable delete] on: Error do: [:e | nil]
 
   // ── Helpers ──
@@ -51,20 +49,16 @@ TestCase subclass: ReplayProofTest
   /// Polls every 50ms up to the given timeout in milliseconds.
   awaitWorkflow: workflowId timeout: timeoutMs :: Integer =>
     deadline := Time nowMs + timeoutMs
-    [true]
-      whileTrue: [
-        exec := self.store getExecution: workflowId
-        (exec isNil not
-          and: [
-            exec status =:= #completed or: [
-              exec status =:= #failed or: [exec status =:= #cancelled]
-            ]
-          ]) ifTrue: [^exec]
-        Time nowMs >= deadline ifTrue: [
-          self error: "Timed out waiting for {workflowId}"
-        ]
-        Timer sleep: 50
+    [true] whileTrue: [
+      exec := self.store getExecution: workflowId
+      (exec isNil not and: [
+        exec status =:= #completed or: [exec status =:= #failed or: [exec status =:= #cancelled]]
       ]
+      )
+        ifTrue: [^exec]
+      Time nowMs >= deadline ifTrue: [self error: "Timed out waiting for {workflowId}"]
+      Timer sleep: 50
+    ]
 
   // ── Tests ──
 
@@ -100,17 +94,13 @@ TestCase subclass: ReplayProofTest
 
     // Step 3: Replay — new WorkflowRunner with the SAME workflow ID's history
     replayHistory := self.store readEvents: "wf-proof-2" fromSeq: 1
-    #[runner, semName] := WorkflowRunner
-      spawnForAwait: #{
-        #workflow => TwoStepWorkflow,
-        #engine => self.engine,
-        #workflowId => "wf-proof-2",
-        #input => #{
-          #input => "world",
-          #counterTableName => self.counterTableName
-        },
-        #history => replayHistory
-      }
+    #[runner, semName] := WorkflowRunner spawnForAwait: #{
+      #workflow => TwoStepWorkflow,
+      #engine => self.engine,
+      #workflowId => "wf-proof-2",
+      #input => #{#input => "world", #counterTableName => self.counterTableName},
+      #history => replayHistory
+    }
     runner go!
     WorkflowRunner await: semName timeout: 10000
 
@@ -130,17 +120,13 @@ TestCase subclass: ReplayProofTest
 
     // Replay
     replayHistory := self.store readEvents: "wf-proof-3" fromSeq: 1
-    #[runner, semName] := WorkflowRunner
-      spawnForAwait: #{
-        #workflow => TwoStepWorkflow,
-        #engine => self.engine,
-        #workflowId => "wf-proof-3",
-        #input => #{
-          #input => "test",
-          #counterTableName => self.counterTableName
-        },
-        #history => replayHistory
-      }
+    #[runner, semName] := WorkflowRunner spawnForAwait: #{
+      #workflow => TwoStepWorkflow,
+      #engine => self.engine,
+      #workflowId => "wf-proof-3",
+      #input => #{#input => "test", #counterTableName => self.counterTableName},
+      #history => replayHistory
+    }
     runner go!
     WorkflowRunner await: semName timeout: 10000
 
@@ -159,10 +145,7 @@ TestCase subclass: ReplayProofTest
     self.engine
       startWorkflow: TwoStepWorkflow
       id: "wf-proof-4"
-      args: #(#{
-        #input => "partial",
-        #counterTableName => self.counterTableName
-      })
+      args: #(#{#input => "partial", #counterTableName => self.counterTableName})
     self awaitWorkflow: "wf-proof-4" timeout: 10000
     self assert: (self callCount - countBefore) equals: 2
 
@@ -181,17 +164,13 @@ TestCase subclass: ReplayProofTest
     // Step 3: Capture count before replay and replay with partial history
     countBeforeReplay := self callCount
 
-    #[runner, semName] := WorkflowRunner
-      spawnForAwait: #{
-        #workflow => TwoStepWorkflow,
-        #engine => self.engine,
-        #workflowId => "wf-proof-4",
-        #input => #{
-          #input => "partial",
-          #counterTableName => self.counterTableName
-        },
-        #history => partialHistory
-      }
+    #[runner, semName] := WorkflowRunner spawnForAwait: #{
+      #workflow => TwoStepWorkflow,
+      #engine => self.engine,
+      #workflowId => "wf-proof-4",
+      #input => #{#input => "partial", #counterTableName => self.counterTableName},
+      #history => partialHistory
+    }
     runner go!
     WorkflowRunner await: semName timeout: 10000
 

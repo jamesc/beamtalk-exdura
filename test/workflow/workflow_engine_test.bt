@@ -10,9 +10,8 @@ TestCase subclass: WorkflowEngineTest
 
   setUp =>
     // Clean data dir if needed
-    (File isDirectory: self.testDir) ifTrue: [
-      [File deleteAll: self.testDir] on: Error do: [:e | nil]
-    ]
+    (File isDirectory: self.testDir)
+      ifTrue: [[File deleteAll: self.testDir] on: Error do: [:e | nil]]
     // Create fresh actors
     self.store := EventStore spawnWith: #{#dataDir => self.testDir}
     self.engine := WorkflowEngine withStore: self.store
@@ -20,11 +19,10 @@ TestCase subclass: WorkflowEngineTest
 
   tearDown =>
     self.engine isNil ifFalse: [[self.engine stop] on: Error do: [:e | nil]]
-    self.store isNil
-      ifFalse: [
-        [self.store destroy] on: Error do: [:e | nil]
-        [self.store stop] on: Error do: [:e | nil]
-      ]
+    self.store isNil ifFalse: [
+      [self.store destroy] on: Error do: [:e | nil]
+      [self.store stop] on: Error do: [:e | nil]
+    ]
 
   // ── Helpers ──
 
@@ -33,23 +31,18 @@ TestCase subclass: WorkflowEngineTest
   awaitWorkflow: workflowId timeout: timeoutMs :: Integer -> WorkflowExecution =>
     deadline := Time nowMs + timeoutMs
     found :: WorkflowExecution | Nil := nil
-    [found isNil]
-      whileTrue: [
-        exec := self.store getExecution: workflowId
-        (exec isNil not
-          and: [
-            exec status =:= #completed or: [
-              exec status =:= #failed or: [exec status =:= #cancelled]
-            ]
-          ]) ifTrue: [found := exec]
-        found isNil
-          ifTrue: [
-            Time nowMs >= deadline ifTrue: [
-              self error: "Timed out waiting for {workflowId}"
-            ]
-            Timer sleep: 50
-          ]
+    [found isNil] whileTrue: [
+      exec := self.store getExecution: workflowId
+      (exec isNil not and: [
+        exec status =:= #completed or: [exec status =:= #failed or: [exec status =:= #cancelled]]
       ]
+      )
+        ifTrue: [found := exec]
+      found isNil ifTrue: [
+        Time nowMs >= deadline ifTrue: [self error: "Timed out waiting for {workflowId}"]
+        Timer sleep: 50
+      ]
+    ]
     found match: [
       e :: WorkflowExecution -> e;
       _ -> self error: "unreachable"
@@ -64,10 +57,7 @@ TestCase subclass: WorkflowEngineTest
 
   // === WorkflowEngine: startWorkflow ===
   testStartWorkflowCreatesExecution =>
-    self.engine
-      startWorkflow: PassthroughWorkflow
-      id: "wf-start-1"
-      args: #("hello")
+    self.engine startWorkflow: PassthroughWorkflow id: "wf-start-1" args: #("hello")
     Erlang timer sleep: 500
     exec := self.store getExecution: "wf-start-1"
     self assert: exec notNil
@@ -75,10 +65,7 @@ TestCase subclass: WorkflowEngineTest
     self assert: exec workflowType equals: "PassthroughWorkflow"
 
   testStartWorkflowRecordsEvents =>
-    self.engine
-      startWorkflow: PassthroughWorkflow
-      id: "wf-start-2"
-      args: #("test")
+    self.engine startWorkflow: PassthroughWorkflow id: "wf-start-2" args: #("test")
     Erlang timer sleep: 500
     events := self.store readEvents: "wf-start-2" fromSeq: 1
     self assert: events size >= 2
@@ -86,14 +73,13 @@ TestCase subclass: WorkflowEngineTest
 
   // === WorkflowEngine: scheduleActivity ===
   testScheduleActivityRecordsEvents =>
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-sched-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-sched-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     self.store createExecution: exec
 
     result := self.engine
@@ -111,11 +97,7 @@ TestCase subclass: WorkflowEngineTest
 
   // === WorkflowEngine: getEventHistory ===
   testGetEventHistory =>
-    evt := ExduraEvent new: #{
-      #eventType => #WorkflowStarted,
-      #timestamp => 100,
-      #payload => #{}
-    }
+    evt := ExduraEvent new: #{#eventType => #WorkflowStarted, #timestamp => 100, #payload => #{}}
     self.store appendEvents: "wf-hist-1" events: #(evt)
     history := self.engine getEventHistory: "wf-hist-1"
     self assert: history size equals: 1
@@ -128,10 +110,7 @@ TestCase subclass: WorkflowEngineTest
 
   // === Full workflow run with 2 activities ===
   testTwoActivityWorkflowRunsAndRecordsEvents =>
-    self.engine
-      startWorkflow: TwoActivityWorkflow
-      id: "wf-two-1"
-      args: #(5)
+    self.engine startWorkflow: TwoActivityWorkflow id: "wf-two-1" args: #(5)
     self awaitWorkflow: "wf-two-1" timeout: 10000
     events := self.store readEvents: "wf-two-1" fromSeq: 1
     // Expected: WorkflowStarted, ActivityScheduled, ActivityCompleted,
@@ -156,10 +135,7 @@ TestCase subclass: WorkflowEngineTest
   // === Replay: activities NOT re-executed ===
   testReplayReturnsResultsFromHistory =>
     // Step 1: Run the workflow normally to build event history
-    self.engine
-      startWorkflow: TwoActivityWorkflow
-      id: "wf-replay-1"
-      args: #(5)
+    self.engine startWorkflow: TwoActivityWorkflow id: "wf-replay-1" args: #(5)
     self awaitWorkflow: "wf-replay-1" timeout: 10000
 
     // Verify normal run completed
@@ -171,14 +147,13 @@ TestCase subclass: WorkflowEngineTest
 
     // Step 3: Run the workflow again in replay mode with existing history
     replayHistory := self.store readEvents: "wf-replay-1" fromSeq: 1
-    #[runner, semName] := WorkflowRunner
-      spawnForAwait: #{
-        #workflow => TwoActivityWorkflow,
-        #engine => self.engine,
-        #workflowId => "wf-replay-1",
-        #input => 5,
-        #history => replayHistory
-      }
+    #[runner, semName] := WorkflowRunner spawnForAwait: #{
+      #workflow => TwoActivityWorkflow,
+      #engine => self.engine,
+      #workflowId => "wf-replay-1",
+      #input => 5,
+      #history => replayHistory
+    }
     runner go!
     WorkflowRunner await: semName timeout: 10000
 
@@ -190,14 +165,13 @@ TestCase subclass: WorkflowEngineTest
 
   // === WorkflowEngine: completeWorkflow ===
   testCompleteWorkflowRecordsEvent =>
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-complete-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-complete-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     self.store createExecution: exec
     self.engine completeWorkflow: "wf-complete-1" result: "done"
     events := self.store readEvents: "wf-complete-1" fromSeq: 1
@@ -209,14 +183,13 @@ TestCase subclass: WorkflowEngineTest
 
   // === WorkflowEngine: failWorkflow ===
   testFailWorkflowRecordsEvent =>
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-fail-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-fail-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     self.store createExecution: exec
     self.engine failWorkflow: "wf-fail-1" reason: "boom"
     events := self.store readEvents: "wf-fail-1" fromSeq: 1
@@ -226,15 +199,14 @@ TestCase subclass: WorkflowEngineTest
     self assert: updated status equals: #failed
 
   testFailWorkflowKeepsClosedStatus =>
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-fail-2",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #status => #cancelled,
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-fail-2",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #status => #cancelled,
+      #startedAt => 1710000000
+    }
     self.store createExecution: exec
     self.engine failWorkflow: "wf-fail-2" reason: "late raise"
     self assert: (self.store readEvents: "wf-fail-2" fromSeq: 1) size equals: 0
@@ -243,10 +215,7 @@ TestCase subclass: WorkflowEngineTest
   /// A workflow body that raises is recorded as failed, not left running
   /// behind a crashed runner (BT-3961, ADR 0134).
   testRaisingWorkflowIsRecordedAsFailed =>
-    self.engine
-      startWorkflow: FailingWorkflow
-      id: "wf-raise-1"
-      args: #("workflow boom")
+    self.engine startWorkflow: FailingWorkflow id: "wf-raise-1" args: #("workflow boom")
     exec := self awaitWorkflow: "wf-raise-1" timeout: 5000
     self assert: exec status equals: #failed
     self assert: exec result equals: "workflow boom"

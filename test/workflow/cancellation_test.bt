@@ -4,7 +4,8 @@
 /// is raised and catchable for compensation, pending activities are cancelled,
 /// and child workflows are cancelled per parent-close policy.
 ///
-/// Fixtures: test/fixtures/cancellable_order_workflow.bt, test/fixtures/cancellable_parent_workflow.bt,
+/// Fixtures: test/fixtures/cancellable_order_workflow.bt,
+/// test/fixtures/cancellable_parent_workflow.bt,
 ///           test/fixtures/cancellation_activities.bt, test/fixtures/slow_workflow.bt
 TestCase subclass: CancellationTest
   field: client = nil
@@ -12,20 +13,17 @@ TestCase subclass: CancellationTest
   field: engine = nil
 
   setUp =>
-    self.client := ExduraClient connect: #{
-      #dataDir => "_build/bt-test-tmp/cancellation"
-    }
+    self.client := ExduraClient connect: #{#dataDir => "_build/bt-test-tmp/cancellation"}
     self.engine := self.client engine
     self.store := self.client eventStore
     self
 
   tearDown =>
     self.engine isNil ifFalse: [[self.engine stop] on: Error do: [:e | nil]]
-    self.client isNil
-      ifFalse: [
-        [self.client destroy] on: Error do: [:e | nil]
-        [self.client stop] on: Error do: [:e | nil]
-      ]
+    self.client isNil ifFalse: [
+      [self.client destroy] on: Error do: [:e | nil]
+      [self.client stop] on: Error do: [:e | nil]
+    ]
     self.client := nil
     self.engine := nil
     self.store := nil
@@ -33,37 +31,28 @@ TestCase subclass: CancellationTest
   /// Poll for a ChildWorkflowStarted event in the parent's history.
   awaitChildStarted: parentId :: String timeout: timeoutMs :: Integer -> ExduraEvent =>
     deadline := Time nowMs + timeoutMs
-    [true]
-      whileTrue: [
-        events := self.store readEvents: parentId fromSeq: 1
-        childStarted := events select: [:e |
-          e eventType =:= #ChildWorkflowStarted
-        ]
-        childStarted size > 0 ifTrue: [^childStarted at: 1]
-        Time nowMs >= deadline ifTrue: [
-          self error: "Timed out waiting for child of {parentId}"
-        ]
-        Timer sleep: 50
-      ]
+    [true] whileTrue: [
+      events := self.store readEvents: parentId fromSeq: 1
+      childStarted := events select: [:e | e eventType =:= #ChildWorkflowStarted]
+      childStarted size > 0 ifTrue: [^childStarted at: 1]
+      Time nowMs >= deadline ifTrue: [self error: "Timed out waiting for child of {parentId}"]
+      Timer sleep: 50
+    ]
     self error: "unreachable"
 
   /// Poll for a workflow to reach a terminal status.
   awaitWorkflow: workflowId timeout: timeoutMs :: Integer =>
     deadline := Time nowMs + timeoutMs
-    [true]
-      whileTrue: [
-        exec := self.store getExecution: workflowId
-        (exec isNil not
-          and: [
-            exec status =:= #completed or: [
-              exec status =:= #failed or: [exec status =:= #cancelled]
-            ]
-          ]) ifTrue: [^exec]
-        Time nowMs >= deadline ifTrue: [
-          self error: "Timed out waiting for {workflowId}"
-        ]
-        Timer sleep: 50
+    [true] whileTrue: [
+      exec := self.store getExecution: workflowId
+      (exec isNil not and: [
+        exec status =:= #completed or: [exec status =:= #failed or: [exec status =:= #cancelled]]
       ]
+      )
+        ifTrue: [^exec]
+      Time nowMs >= deadline ifTrue: [self error: "Timed out waiting for {workflowId}"]
+      Timer sleep: 50
+    ]
 
   // === client cancel: cancels a running workflow ===
   testClientCancelCancelsRunningWorkflow =>
@@ -126,10 +115,7 @@ TestCase subclass: CancellationTest
 
   // === Cancellation propagates to child workflows ===
   testCancellationPropagatesToChildWorkflows =>
-    self.engine
-      startWorkflow: CancellableParentWorkflow
-      id: "cancel-parent-1"
-      args: #(5)
+    self.engine startWorkflow: CancellableParentWorkflow id: "cancel-parent-1" args: #(5)
 
     // Poll for the child to be started (runner must execute and call engine)
     childStartedEvent := self awaitChildStarted: "cancel-parent-1" timeout: 10000
@@ -157,9 +143,7 @@ TestCase subclass: CancellationTest
   // === CancellationError is an Error subclass ===
   testCancellationErrorIsErrorSubclass =>
     // Verify CancellationError can be caught with on:do:
-    result := [
-      CancellationError signal: "test cancel"
-    ] on: CancellationError do: [:e | #caught]
+    result := [CancellationError signal: "test cancel"] on: CancellationError do: [:e | #caught]
     self assert: result equals: #caught
 
   // === Engine isCancelled: tracks cancellation state ===
@@ -167,10 +151,7 @@ TestCase subclass: CancellationTest
     self assert: (self.engine isCancelled: "track-1") equals: false
 
     // Start and cancel a workflow
-    self.engine
-      startWorkflow: SlowWorkflow
-      id: "track-1"
-      args: #(2000)
+    self.engine startWorkflow: SlowWorkflow id: "track-1" args: #(2000)
     Erlang timer sleep: 500
     self.engine cancelWorkflow: "track-1"
 
@@ -184,10 +165,7 @@ TestCase subclass: CancellationTest
   // === Child workflows with #abandon policy are not cancelled ===
   testAbandonPolicyChildNotCancelledByParent =>
     // Use a long sleep so both parent and child are running when we cancel
-    self.engine
-      startWorkflow: SlowWorkflow
-      id: "abandon-parent-1"
-      args: #(2000)
+    self.engine startWorkflow: SlowWorkflow id: "abandon-parent-1" args: #(2000)
     // Wait for the parent's runner to start (engine is free with async timers)
     Erlang timer sleep: 500
 

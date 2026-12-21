@@ -10,7 +10,7 @@
 Workflow subclass: ApprovalWorkflow
 
   /// Run the approval workflow: register handler, wait for approval.
-  class run: _requestId :: String ctx: ctx :: WorkflowContext -> Dictionary =>
+  class run: _requestId :: Object ctx: ctx :: WorkflowContext -> Dictionary =>
     ctx setVar: #approved to: false;
       setVar: #approver to: nil;
       onSignal: "approve" do: [:payload :vars |
@@ -19,7 +19,7 @@ Workflow subclass: ApprovalWorkflow
         updated at: #approver put: (payloadDict at: #approver)
       ]
     // Block until approved or timeout (10 seconds for testing)
-    [
-      ctx waitForCondition: [:vars | vars at: #approved] timeout: 10000
-    ] on: Error do: [:e | ^#{#status => "timed_out", #approver => nil}]
+    [ctx waitForCondition: [:vars | vars at: #approved] timeout: 10000]
+      on: Error
+      do: [:e | ^#{#status => "timed_out", #approver => nil}]
     #{#status => "approved", #approver => (ctx getVar: #approver)}

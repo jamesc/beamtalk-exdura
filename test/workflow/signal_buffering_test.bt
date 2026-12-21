@@ -8,28 +8,22 @@ TestCase subclass: SignalBufferingTest
   field: testDir = "_build/bt-test-tmp/signal-buffering"
 
   setUp =>
-    (File isDirectory: self.testDir) ifTrue: [
-      [File deleteAll: self.testDir] on: Error do: [:e | nil]
-    ]
+    (File isDirectory: self.testDir)
+      ifTrue: [[File deleteAll: self.testDir] on: Error do: [:e | nil]]
     // Construct directly to avoid ExduraClient class object contention
     store := EventStore spawnWith: #{#dataDir => self.testDir}
     eng := WorkflowEngine withStore: store
-    self.client := ExduraClient spawnWith: #{
-      #engine => eng,
-      #eventStore => store
-    }
+    self.client := ExduraClient spawnWith: #{#engine => eng, #eventStore => store}
     self
 
   tearDown =>
-    self.client isNil
-      ifFalse: [
-        [self.client destroy] on: Error do: [:e | nil]
-        [self.client stop] on: Error do: [:e | nil]
-      ]
-    self.client := nil
-    (File isDirectory: self.testDir) ifTrue: [
-      [File deleteAll: self.testDir] on: Error do: [:e | nil]
+    self.client isNil ifFalse: [
+      [self.client destroy] on: Error do: [:e | nil]
+      [self.client stop] on: Error do: [:e | nil]
     ]
+    self.client := nil
+    (File isDirectory: self.testDir)
+      ifTrue: [[File deleteAll: self.testDir] on: Error do: [:e | nil]]
 
   // === Engine bufferSignal records SignalReceived event ===
   testBufferSignalRecordsEvent =>
@@ -37,20 +31,16 @@ TestCase subclass: SignalBufferingTest
     store := self.client eventStore
 
     // Create a dummy execution so we can append events
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-sig-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-sig-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     store createExecution: exec
 
-    engine
-      bufferSignal: "wf-sig-1"
-      name: "approve"
-      payload: #{#user => "alice"}
+    engine bufferSignal: "wf-sig-1" name: "approve" payload: #{#user => "alice"}
 
     events := store readEvents: "wf-sig-1" fromSeq: 1
     self assert: events size equals: 1
@@ -64,20 +54,16 @@ TestCase subclass: SignalBufferingTest
     engine := self.client engine
     store := self.client eventStore
 
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-sig-2",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-sig-2",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     store createExecution: exec
 
-    engine
-      bufferSignal: "wf-sig-2"
-      name: "approve"
-      payload: #{#user => "alice"}
+    engine bufferSignal: "wf-sig-2" name: "approve" payload: #{#user => "alice"}
     buffered := engine getBufferedSignals: "wf-sig-2"
     self assert: buffered size equals: 1
     self assert: (buffered at: 1) name equals: "approve"
@@ -87,24 +73,17 @@ TestCase subclass: SignalBufferingTest
     engine := self.client engine
     store := self.client eventStore
 
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-sig-3",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-sig-3",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     store createExecution: exec
 
-    engine
-      bufferSignal: "wf-sig-3"
-      name: "sig1"
-      payload: #{#v => 1}
-    engine
-      bufferSignal: "wf-sig-3"
-      name: "sig2"
-      payload: #{#v => 2}
+    engine bufferSignal: "wf-sig-3" name: "sig1" payload: #{#v => 1}
+    engine bufferSignal: "wf-sig-3" name: "sig2" payload: #{#v => 2}
 
     drained := engine drainSignals: "wf-sig-3"
     self assert: drained size equals: 2
@@ -120,28 +99,18 @@ TestCase subclass: SignalBufferingTest
     engine := self.client engine
     store := self.client eventStore
 
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-sig-order",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-sig-order",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     store createExecution: exec
 
-    engine
-      bufferSignal: "wf-sig-order"
-      name: "first"
-      payload: #{}
-    engine
-      bufferSignal: "wf-sig-order"
-      name: "second"
-      payload: #{}
-    engine
-      bufferSignal: "wf-sig-order"
-      name: "third"
-      payload: #{}
+    engine bufferSignal: "wf-sig-order" name: "first" payload: #{}
+    engine bufferSignal: "wf-sig-order" name: "second" payload: #{}
+    engine bufferSignal: "wf-sig-order" name: "third" payload: #{}
 
     drained := engine drainSignals: "wf-sig-order"
     self assert: drained size equals: 3
@@ -154,20 +123,16 @@ TestCase subclass: SignalBufferingTest
     engine := self.client engine
     store := self.client eventStore
 
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-client-sig",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-client-sig",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     store createExecution: exec
 
-    self.client
-      signal: "wf-client-sig"
-      name: "notify"
-      payload: #{#msg => "hello"}
+    self.client signal: "wf-client-sig" name: "notify" payload: #{#msg => "hello"}
 
     // Signal should be in the buffer
     buffered := engine getBufferedSignals: "wf-client-sig"
@@ -183,20 +148,16 @@ TestCase subclass: SignalBufferingTest
   /// Polls every 50ms up to the given timeout in milliseconds.
   awaitWorkflow: workflowId timeout: timeoutMs :: Integer =>
     deadline := Time nowMs + timeoutMs
-    [true]
-      whileTrue: [
-        exec := self.client eventStore getExecution: workflowId
-        (exec isNil not
-          and: [
-            exec status =:= #completed or: [
-              exec status =:= #failed or: [exec status =:= #cancelled]
-            ]
-          ]) ifTrue: [^exec]
-        Time nowMs >= deadline ifTrue: [
-          self error: "Timed out waiting for {workflowId}"
-        ]
-        Timer sleep: 50
+    [true] whileTrue: [
+      exec := self.client eventStore getExecution: workflowId
+      (exec isNil not and: [
+        exec status =:= #completed or: [exec status =:= #failed or: [exec status =:= #cancelled]]
       ]
+      )
+        ifTrue: [^exec]
+      Time nowMs >= deadline ifTrue: [self error: "Timed out waiting for {workflowId}"]
+      Timer sleep: 50
+    ]
 
   // === Signals sent during activity are buffered and delivered at safe point ===
   testSignalDuringActivityDeliveredAtSafePoint =>
@@ -214,10 +175,7 @@ TestCase subclass: SignalBufferingTest
     Erlang timer sleep: 200
 
     // Send signal while workflow is sleeping
-    self.client
-      signal: "wf-sig-safe"
-      name: "interrupt"
-      payload: #{#reason => "test"}
+    self.client signal: "wf-sig-safe" name: "interrupt" payload: #{#reason => "test"}
 
     // Wait for workflow to complete (poll instead of fixed sleep)
     self awaitWorkflow: "wf-sig-safe" timeout: 10000
@@ -241,18 +199,17 @@ TestCase subclass: SignalBufferingTest
     // WorkflowStarted, ActivityScheduled, ActivityCompleted, SignalReceived
     now := Time nowS
 
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-replay-sig",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => now
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-replay-sig",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => now
+    }
     store createExecution: exec
 
-    events := #((ExduraEvent
-      new: #{
+    events := #(
+      (ExduraEvent new: #{
         #eventType => #WorkflowStarted,
         #timestamp => now,
         #payload => #{
@@ -260,8 +217,9 @@ TestCase subclass: SignalBufferingTest
           #workflowType => "TestWorkflow",
           #args => #(5)
         }
-      }), (ExduraEvent
-      new: #{
+      }
+      ),
+      (ExduraEvent new: #{
         #eventType => #ActivityScheduled,
         #timestamp => now,
         #payload => #{
@@ -270,17 +228,21 @@ TestCase subclass: SignalBufferingTest
           #args => #(5),
           #options => #{}
         }
-      }), (ExduraEvent
-      new: #{
+      }
+      ),
+      (ExduraEvent new: #{
         #eventType => #ActivityCompleted,
         #timestamp => now,
         #payload => #{#result => 10}
-      }), (ExduraEvent
-      new: #{
+      }
+      ),
+      (ExduraEvent new: #{
         #eventType => #SignalReceived,
         #timestamp => now,
         #payload => #{#signalName => "approve", #payload => #{#user => "alice"}}
-      }))
+      }
+      )
+    )
     store appendEvents: "wf-replay-sig" events: events
 
     // Create a WorkflowContext in replay mode with this history
@@ -288,16 +250,10 @@ TestCase subclass: SignalBufferingTest
     self assert: history size equals: 4
 
     ctx := WorkflowContext spawnWith: #{#engine => engine}
-    ctx
-      initWith: engine
-      workflowId: "wf-replay-sig"
-      history: history
+    ctx initWith: engine workflowId: "wf-replay-sig" history: history
 
     // Replay the activity — should return cached result
-    result := ctx
-      runActivity: TestActivities
-      method: #doubleIt:
-      with: #(5)
+    result := ctx runActivity: TestActivities method: #doubleIt: with: #(5)
     self assert: result equals: 10
 
   // === Replay signals are delivered from history ===
@@ -306,18 +262,17 @@ TestCase subclass: SignalBufferingTest
     store := self.client eventStore
     now := Time nowS
 
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-replay-sig2",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => now
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-replay-sig2",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => now
+    }
     store createExecution: exec
 
-    events := #((ExduraEvent
-      new: #{
+    events := #(
+      (ExduraEvent new: #{
         #eventType => #WorkflowStarted,
         #timestamp => now,
         #payload => #{
@@ -325,8 +280,9 @@ TestCase subclass: SignalBufferingTest
           #workflowType => "TestWorkflow",
           #args => #(5)
         }
-      }), (ExduraEvent
-      new: #{
+      }
+      ),
+      (ExduraEvent new: #{
         #eventType => #ActivityScheduled,
         #timestamp => now,
         #payload => #{
@@ -335,31 +291,29 @@ TestCase subclass: SignalBufferingTest
           #args => #(5),
           #options => #{}
         }
-      }), (ExduraEvent
-      new: #{
+      }
+      ),
+      (ExduraEvent new: #{
         #eventType => #ActivityCompleted,
         #timestamp => now,
         #payload => #{#result => 10}
-      }), (ExduraEvent
-      new: #{
+      }
+      ),
+      (ExduraEvent new: #{
         #eventType => #SignalReceived,
         #timestamp => now,
         #payload => #{#signalName => "approve", #payload => #{#user => "alice"}}
-      }))
+      }
+      )
+    )
     store appendEvents: "wf-replay-sig2" events: events
 
     history := store readEvents: "wf-replay-sig2" fromSeq: 1
     ctx := WorkflowContext spawnWith: #{#engine => engine}
-    ctx
-      initWith: engine
-      workflowId: "wf-replay-sig2"
-      history: history
+    ctx initWith: engine workflowId: "wf-replay-sig2" history: history
 
     // Replay the activity
-    ctx
-      runActivity: TestActivities
-      method: #doubleIt:
-      with: #(5)
+    ctx runActivity: TestActivities method: #doubleIt: with: #(5)
 
     // The SignalReceived event should have been consumed during replay
     delivered := ctx deliveredSignals

@@ -25,7 +25,9 @@ typed Actor subclass: ActivityWorker
   /// ```beamtalk
   /// worker initWith: TestActivities selector: #doubleIt: args: #(5)
   /// ```
-  initWith: anActivityClass :: Activity class selector: aSelector :: Symbol args: someArgs :: List -> Nil =>
+  initWith: anActivityClass :: Activity class
+      selector: aSelector :: Symbol
+      args: someArgs :: List -> Nil =>
     self.activityClass := anActivityClass
     self.selector := aSelector
     self.args := someArgs

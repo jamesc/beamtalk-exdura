@@ -18,9 +18,12 @@ Activity subclass: CountingActivity
   /// CountingActivity doWork: #(#{#input => "hello"})
   /// // => #{#result => "done", #input => "hello"}
   /// ```
-  class doWork: args :: List -> Dictionary =>
+  class doWork: args :: List(Dictionary(Symbol, Object)) -> Dictionary =>
     dict := args at: 1
-    tableName := dict at: #counterTableName ifAbsent: [#counting_activity_calls]
+    tableName := (dict at: #counterTableName ifAbsent: [#counting_activity_calls]) match: [
+      t :: Symbol -> t;
+      _ -> self error: "counterTableName must be a Symbol"
+    ]
     counter := Ets named: tableName
     current := counter at: #callCount
     counter at: #callCount put: current + 1

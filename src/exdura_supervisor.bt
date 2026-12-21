@@ -72,7 +72,9 @@ typed Supervisor subclass: ExduraSupervisor
   /// (`class serial -> Boolean => true`).
   childSpecs -> List =>
     storeSpec := EventStore supervisionSpec withName: #eventStore withRestart: #permanent
-    poolSpec := ActivityWorkerPool supervisionSpec withName: #activityWorkerPool withRestart: #permanent
+    poolSpec := ActivityWorkerPool supervisionSpec
+      withName: #activityWorkerPool
+      withRestart: #permanent
     engineSpec := (WorkflowEngine supervisionSpec)
       withName: #workflowEngine
       withRestart: #permanent

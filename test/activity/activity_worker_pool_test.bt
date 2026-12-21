@@ -20,16 +20,14 @@ TestCase subclass: ActivityWorkerPoolTest
 
   tearDown =>
     self.engine isNil ifFalse: [[self.engine stop] on: Error do: [:e | nil]]
-    self.pool isNil
-      ifFalse: [
-        [self.pool destroy] on: Error do: [:e | nil]
-        [self.pool stop] on: Error do: [:e | nil]
-      ]
-    self.store isNil
-      ifFalse: [
-        [self.store destroy] on: Error do: [:e | nil]
-        [self.store stop] on: Error do: [:e | nil]
-      ]
+    self.pool isNil ifFalse: [
+      [self.pool destroy] on: Error do: [:e | nil]
+      [self.pool stop] on: Error do: [:e | nil]
+    ]
+    self.store isNil ifFalse: [
+      [self.store destroy] on: Error do: [:e | nil]
+      [self.store stop] on: Error do: [:e | nil]
+    ]
 
   // ── Helpers ──
 
@@ -37,20 +35,16 @@ TestCase subclass: ActivityWorkerPoolTest
   /// Polls every 50ms up to the given timeout in milliseconds.
   awaitWorkflow: workflowId timeout: timeoutMs :: Integer =>
     deadline := Time nowMs + timeoutMs
-    [true]
-      whileTrue: [
-        exec := self.store getExecution: workflowId
-        (exec isNil not
-          and: [
-            exec status =:= #completed or: [
-              exec status =:= #failed or: [exec status =:= #cancelled]
-            ]
-          ]) ifTrue: [^exec]
-        Time nowMs >= deadline ifTrue: [
-          self error: "Timed out waiting for {workflowId}"
-        ]
-        Timer sleep: 50
+    [true] whileTrue: [
+      exec := self.store getExecution: workflowId
+      (exec isNil not and: [
+        exec status =:= #completed or: [exec status =:= #failed or: [exec status =:= #cancelled]]
       ]
+      )
+        ifTrue: [^exec]
+      Time nowMs >= deadline ifTrue: [self error: "Timed out waiting for {workflowId}"]
+      Timer sleep: 50
+    ]
 
   /// The pid behind a supervisor handle
   /// (`{beamtalk_supervisor, Class, Module, Pid}`).
@@ -63,12 +57,11 @@ TestCase subclass: ActivityWorkerPoolTest
   /// to the given timeout in milliseconds.
   awaitDeathOf: sup timeout: timeoutMs :: Integer =>
     deadline := Time nowMs + timeoutMs
-    [true]
-      whileTrue: [
-        (self isAlive: sup) ifFalse: [^nil]
-        Time nowMs >= deadline ifTrue: [^nil]
-        Timer sleep: 10
-      ]
+    [true] whileTrue: [
+      (self isAlive: sup) ifFalse: [^nil]
+      Time nowMs >= deadline ifTrue: [^nil]
+      Timer sleep: 10
+    ]
 
   // === ActivityWorkerSupervisor ===
   testActivityWorkerSupervisorIsSupervisor =>
@@ -80,10 +73,7 @@ TestCase subclass: ActivityWorkerPoolTest
   // === ActivityWorker: basic execution ===
   testWorkerExecutesActivityAndReturnsResult =>
     worker := self.pool supervisor startChild unwrap
-    worker
-      initWith: PoolTestActivities
-      selector: #doubleIt:
-      args: #(7)
+    worker initWith: PoolTestActivities selector: #doubleIt: args: #(7)
     result := worker execute
     [worker stop] on: Error do: [:e | nil]
     self assert: result equals: 14
@@ -248,11 +238,7 @@ TestCase subclass: ActivityWorkerPoolTest
 
   // === ActivityWorkerPool: activeCount stability ===
   testPoolActiveCountReturnsToZeroAfterSuccess =>
-    self.pool
-      executeActivity: PoolTestActivities
-      selector: #doubleIt:
-      args: #(5)
-      timeout: nil
+    self.pool executeActivity: PoolTestActivities selector: #doubleIt: args: #(5) timeout: nil
     self assert: self.pool activeCount equals: 0
 
   testPoolActiveCountReturnsToZeroAfterCrash =>
@@ -264,11 +250,7 @@ TestCase subclass: ActivityWorkerPoolTest
     self assert: self.pool activeCount equals: 0
 
   testPoolActiveCountReturnsToZeroAfterTimeout =>
-    self.pool
-      executeActivity: PoolTestActivities
-      selector: #slowIt:
-      args: #(5000)
-      timeout: 100
+    self.pool executeActivity: PoolTestActivities selector: #slowIt: args: #(5000) timeout: 100
     self assert: self.pool activeCount equals: 0
 
   // === ActivityWorkerPool: one-shot workers don't leak under the pool's
@@ -279,11 +261,7 @@ TestCase subclass: ActivityWorkerPoolTest
   testPoolDoesNotLeakWorkerAfterSuccess =>
     sup := self.pool supervisor
     before := sup count
-    self.pool
-      executeActivity: PoolTestActivities
-      selector: #doubleIt:
-      args: #(5)
-      timeout: nil
+    self.pool executeActivity: PoolTestActivities selector: #doubleIt: args: #(5) timeout: nil
     self assert: sup count equals: before
 
   testPoolDoesNotLeakWorkerAfterCrash =>
@@ -298,14 +276,13 @@ TestCase subclass: ActivityWorkerPoolTest
 
   // === WorkflowEngine integration: dispatch through pool ===
   testEngineDispatchesThroughPool =>
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-pool-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-pool-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     self.store createExecution: exec
     result := self.engine
       scheduleActivity: PoolTestActivities
@@ -320,14 +297,13 @@ TestCase subclass: ActivityWorkerPoolTest
     self assert: (events at: 2) eventType equals: #ActivityCompleted
 
   testEngineRecordsActivityFailedOnCrash =>
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-pool-fail-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-pool-fail-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     self.store createExecution: exec
     // Engine should raise on activity failure. The engine re-raises via
     // `self error:`, which is always kind #user_error (same as e.g.
@@ -348,14 +324,13 @@ TestCase subclass: ActivityWorkerPoolTest
     self assert: (events at: 2) eventType equals: #ActivityFailed
 
   testEngineRecordsActivityTimedOut =>
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-pool-timeout-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-pool-timeout-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     self.store createExecution: exec
     // Engine should raise on timeout
     self
@@ -375,10 +350,7 @@ TestCase subclass: ActivityWorkerPoolTest
 
   // === Full workflow with pool ===
   testFullWorkflowWithPool =>
-    self.engine
-      startWorkflow: TwoActivityWorkflow
-      id: "wf-pool-full-1"
-      args: #(5)
+    self.engine startWorkflow: TwoActivityWorkflow id: "wf-pool-full-1" args: #(5)
     self awaitWorkflow: "wf-pool-full-1" timeout: 15000
     events := self.store readEvents: "wf-pool-full-1" fromSeq: 1
     self assert: events size equals: 6

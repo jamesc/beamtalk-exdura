@@ -17,10 +17,7 @@ Workflow subclass: TwoStepWorkflow
       d :: Dictionary -> d;
       _ -> #{#input => input}
     ]
-    a :: Dictionary := ctx
-      runActivity: CountingActivity
-      method: #doWork:
-      with: #(args)
+    a :: Dictionary := ctx runActivity: CountingActivity method: #doWork: with: #(args)
     aResult := a at: #result
     b := ctx
       runActivity: CountingActivity

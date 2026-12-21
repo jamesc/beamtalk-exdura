@@ -16,22 +16,19 @@ TestCase subclass: EventStorePersistenceTest
 
   setUp =>
     // Clean up test directory
-    (File isDirectory: self.testDir) ifTrue: [
-      [File deleteAll: self.testDir] on: Error do: [:e | nil]
-    ]
+    (File isDirectory: self.testDir)
+      ifTrue: [[File deleteAll: self.testDir] on: Error do: [:e | nil]]
     self.store := EventStore spawnWith: #{#dataDir => self.testDir}
     self
 
   tearDown =>
-    self.store isNil
-      ifFalse: [
-        [self.store destroy] on: Error do: [:e | nil]
-        [self.store stop] on: Error do: [:e | nil]
-      ]
-    self.store := nil
-    (File isDirectory: self.testDir) ifTrue: [
-      [File deleteAll: self.testDir] on: Error do: [:e | nil]
+    self.store isNil ifFalse: [
+      [self.store destroy] on: Error do: [:e | nil]
+      [self.store stop] on: Error do: [:e | nil]
     ]
+    self.store := nil
+    (File isDirectory: self.testDir)
+      ifTrue: [[File deleteAll: self.testDir] on: Error do: [:e | nil]]
 
   // --- Helper: write ETF event data directly to disk ---
 
@@ -49,26 +46,17 @@ TestCase subclass: EventStorePersistenceTest
 
   // --- Events written to disk on append ---
   testEventsWrittenToDisk =>
-    evt := ExduraEvent new: #{
-      #eventType => #WorkflowStarted,
-      #timestamp => 100,
-      #payload => #{}
-    }
+    evt := ExduraEvent new: #{#eventType => #WorkflowStarted, #timestamp => 100, #payload => #{}}
     self.store appendEvents: "wf-disk-1" events: #(evt)
     self assert: (File exists: self.testDir ++ "/events/wf-disk-1.etf")
 
   testMultipleAppendsCreateAppendOnlyFile =>
-    evt1 := ExduraEvent new: #{
-      #eventType => #WorkflowStarted,
-      #timestamp => 100,
-      #payload => #{}
+    evt1 := ExduraEvent new: #{#eventType => #WorkflowStarted, #timestamp => 100, #payload => #{}}
+    evt2 := ExduraEvent new: #{
+      #eventType => #ActivityScheduled,
+      #timestamp => 200,
+      #payload => #{#activityType => "DoWork"}
     }
-    evt2 := ExduraEvent
-      new: #{
-        #eventType => #ActivityScheduled,
-        #timestamp => 200,
-        #payload => #{#activityType => "DoWork"}
-      }
     self.store appendEvents: "wf-append" events: #(evt1)
     self.store appendEvents: "wf-append" events: #(evt2)
     events := self.store readEvents: "wf-append" fromSeq: 1
@@ -82,16 +70,15 @@ TestCase subclass: EventStorePersistenceTest
 
   testEtfFileContainsValidData =>
     // Append an event and verify the file contains valid ETF
-    evt := ExduraEvent
-      new: #{
-        #eventType => #WorkflowStarted,
-        #timestamp => 12345,
-        #payload => #{#key => "value"}
-      }
+    evt := ExduraEvent new: #{
+      #eventType => #WorkflowStarted,
+      #timestamp => 12345,
+      #payload => #{#key => "value"}
+    }
     self.store appendEvents: "wf-etf-valid" events: #(evt)
     // Read the file back and verify contents
     content := (File readBinary: (self.testDir ++ "/events/wf-etf-valid.etf")) unwrap
-    dict :: Dictionary := Binary deserialize: content
+    dict :: Dictionary(Symbol, Object) := Binary deserialize: content
 
     self assert: (dict at: #eventId) equals: 1
 
@@ -99,28 +86,25 @@ TestCase subclass: EventStorePersistenceTest
 
     self assert: (dict at: #timestamp) equals: 12345
 
-    self assert: ((dict at: #payload) at: #key) equals: "value"
+    payload := (dict at: #payload) match: [
+      p :: Dictionary -> p;
+      _ -> self error: "persisted payload is not a Dictionary"
+    ]
+    self assert: (payload at: #key) equals: "value"
 
   testMultipleEventsInSingleFile =>
     // Append multiple events and verify they're all in the same file
     self.store
       appendEvents: "wf-multi"
-      events: #(ExduraEvent new: #{
-        #eventType => #WorkflowStarted,
-        #timestamp => 100,
-        #payload => #{}
-      }, ExduraEvent new: #{
-        #eventType => #ActivityScheduled,
-        #timestamp => 200,
-        #payload => #{}
-      })
+      events: #(
+        ExduraEvent new: #{#eventType => #WorkflowStarted, #timestamp => 100, #payload => #{}},
+        ExduraEvent new: #{#eventType => #ActivityScheduled, #timestamp => 200, #payload => #{}}
+      )
     self.store
       appendEvents: "wf-multi"
-      events: #(ExduraEvent new: #{
-        #eventType => #ActivityCompleted,
-        #timestamp => 300,
-        #payload => #{}
-      })
+      events: #(
+        ExduraEvent new: #{#eventType => #ActivityCompleted, #timestamp => 300, #payload => #{}}
+      )
     // Parse the file directly to verify all 3 events are there
     content := (File readBinary: (self.testDir ++ "/events/wf-multi.etf")) unwrap
     events := EventStore parseEtfBinary: content
@@ -133,11 +117,9 @@ TestCase subclass: EventStorePersistenceTest
   testDestroyWithFilesRemovesDirectory =>
     self.store
       appendEvents: "wf-cleanup"
-      events: #(ExduraEvent new: #{
-        #eventType => #WorkflowStarted,
-        #timestamp => 100,
-        #payload => #{}
-      })
+      events: #(
+        ExduraEvent new: #{#eventType => #WorkflowStarted, #timestamp => 100, #payload => #{}}
+      )
     self assert: (File exists: self.testDir ++ "/events/wf-cleanup.etf")
     self.store destroyWithFiles
     [self.store stop] on: Error do: [:e | nil]

@@ -72,9 +72,9 @@ typed Actor subclass: ExduraHttpServer
   ///   ExduraHttpServer migrateShape: #{#port => 0} from: 1
   ///   // => #{#port => 0, #listening => false, ...}
   class migrateFromV1: old :: Dictionary -> Dictionary =>
-    (old includesKey: #listening) ifTrue: [
-      old
-    ] ifFalse: [old at: #listening put: (old includesKey: #httpServer)]
+    (old includesKey: #listening)
+      ifTrue: [old]
+      ifFalse: [old at: #listening put: (old includesKey: #httpServer)]
 
   /// A crashed HTTP listener must come back up, not silently disappear.
   class supervisionPolicy -> Symbol => #permanent
@@ -97,14 +97,16 @@ typed Actor subclass: ExduraHttpServer
   ///   store: store
   ///   workflows: #(OrderWorkflow)
   /// ```
-  class start: port :: Integer engine: engine :: WorkflowEngine store: eventStore :: EventStore workflows: workflowClasses :: List(Workflow class) -> ExduraHttpServer =>
-    self
-      spawnWith: #{
-        #port => port,
-        #engine => engine,
-        #store => eventStore,
-        #workflowClasses => workflowClasses
-      }
+  class start: port :: Integer
+      engine: engine :: WorkflowEngine
+      store: eventStore :: EventStore
+      workflows: workflowClasses :: List(Workflow class) -> ExduraHttpServer =>
+    self spawnWith: #{
+      #port => port,
+      #engine => engine,
+      #store => eventStore,
+      #workflowClasses => workflowClasses
+    }
 
   // ── Route handlers ──
   //
@@ -116,32 +118,31 @@ typed Actor subclass: ExduraHttpServer
 
   /// POST /api/v1/workflows — start a workflow from a JSON body
   /// `{"workflowType": "...", "id": "...", "args": [...]}`.
-  class handleStart: req :: HTTPRequest engine: engine :: WorkflowEngine registry: registry :: Dictionary(String, Workflow class) -> HTTPResponse =>
+  class handleStart: req :: HTTPRequest
+      engine: engine :: WorkflowEngine
+      registry: registry :: Dictionary(String, Workflow class) -> HTTPResponse =>
     [
       data := (self parseJsonBody: req body) unwrap
-      (data isKindOf: Dictionary) ifFalse: [
-        ^self errorResponse: 400 message: "request body must be a JSON object"
-      ]
+      (data isKindOf: Dictionary)
+        ifFalse: [^self errorResponse: 400 message: "request body must be a JSON object"]
       workflowType := data at: "workflowType" ifAbsent: [nil]
       workflowId := data at: "id" ifAbsent: [nil]
-      (workflowType isNil or: [
-        workflowId isNil
-      ]) ifTrue: [
-        ^self errorResponse: 400 message: "workflowType and id are required"
-      ]
+      (workflowType isNil or: [workflowId isNil])
+        ifTrue: [^self errorResponse: 400 message: "workflowType and id are required"]
+      // The JSON values are JsonValue unions; narrow each before use. A
+      // non-String workflowType cannot name a registered class, so it gets
+      // the same response as an unregistered name.
+      (workflowType isKindOf: String)
+        ifFalse: [^self errorResponse: 400 message: "unknown workflowType: {workflowType}"]
       workflowClass := registry at: workflowType ifAbsent: [nil]
-      workflowClass isNil ifTrue: [
-        ^self errorResponse: 400 message: "unknown workflowType: {workflowType}"
-      ]
+      workflowClass isNil
+        ifTrue: [^self errorResponse: 400 message: "unknown workflowType: {workflowType}"]
+      (workflowId isKindOf: String)
+        ifFalse: [^self errorResponse: 400 message: "id must be a string"]
       args := data at: "args" ifAbsent: [#()]
-      engine
-        startWorkflow: workflowClass
-        id: workflowId
-        args: args
-      self jsonResponse: 202 body: #{
-        "workflowId" => workflowId,
-        "status" => "running"
-      }
+      (args isKindOf: List) ifFalse: [^self errorResponse: 400 message: "args must be an array"]
+      engine startWorkflow: workflowClass id: workflowId args: args
+      self jsonResponse: 202 body: #{"workflowId" => workflowId, "status" => "running"}
     ] on: Error do: [:e | self errorResponse: 400 message: e message]
 
   /// GET /api/v1/workflows — list/search executions via `?status=` / `?workflowType=`.
@@ -149,12 +150,10 @@ typed Actor subclass: ExduraHttpServer
     statusParam := req queryParams at: "status" ifAbsent: [""]
     typeParam := req queryParams at: "workflowType" ifAbsent: [""]
     statusSymbol := self statusSymbolFor: statusParam
-    withStatus := statusSymbol isNil ifTrue: [
-      #{}
-    ] ifFalse: [#{#status => statusSymbol}]
-    filter := typeParam isEmpty ifTrue: [
-      withStatus
-    ] ifFalse: [withStatus at: #workflowType put: typeParam]
+    withStatus := statusSymbol isNil ifTrue: [#{}] ifFalse: [#{#status => statusSymbol}]
+    filter := typeParam isEmpty
+      ifTrue: [withStatus]
+      ifFalse: [withStatus at: #workflowType put: typeParam]
     executions := store listExecutions: filter
     self jsonResponse: 200 body: #{"workflows" => executions}
 
@@ -171,22 +170,19 @@ typed Actor subclass: ExduraHttpServer
   class handleGet: req :: HTTPRequest store: store :: EventStore -> HTTPResponse =>
     workflowId := req param: "id"
     execution := store getExecution: workflowId
-    execution isNil ifTrue: [
-      self errorResponse: 404 message: "workflow not found: {workflowId}"
-    ] ifFalse: [self jsonResponse: 200 body: execution]
+    execution isNil
+      ifTrue: [self errorResponse: 404 message: "workflow not found: {workflowId}"]
+      ifFalse: [self jsonResponse: 200 body: execution]
 
   /// GET /api/v1/workflows/:id/history — get event history.
-  class handleHistory: req :: HTTPRequest engine: engine :: WorkflowEngine store: store :: EventStore -> HTTPResponse =>
+  class handleHistory: req :: HTTPRequest
+      engine: engine :: WorkflowEngine
+      store: store :: EventStore -> HTTPResponse =>
     workflowId := req param: "id"
     execution := store getExecution: workflowId
-    execution isNil ifTrue: [
-      ^self errorResponse: 404 message: "workflow not found: {workflowId}"
-    ]
+    execution isNil ifTrue: [^self errorResponse: 404 message: "workflow not found: {workflowId}"]
     events := engine getEventHistory: workflowId
-    self jsonResponse: 200 body: #{
-      "workflowId" => workflowId,
-      "events" => events
-    }
+    self jsonResponse: 200 body: #{"workflowId" => workflowId, "events" => events}
 
   /// POST /api/v1/workflows/:id/signal/:name — send a signal, JSON body is the payload.
   class handleSignal: req :: HTTPRequest engine: engine :: WorkflowEngine -> HTTPResponse =>
@@ -196,13 +192,8 @@ typed Actor subclass: ExduraHttpServer
       // Read once: the engine stream is consume-once, so a second
       // `req body` would see an empty remainder (BT-4087 backend swap).
       rawBody := req body
-      payload := rawBody isEmpty ifTrue: [
-        nil
-      ] ifFalse: [(self parseJsonBody: rawBody) unwrap]
-      engine
-        bufferSignal: workflowId
-        name: signalName
-        payload: payload
+      payload := rawBody isEmpty ifTrue: [nil] ifFalse: [(self parseJsonBody: rawBody) unwrap]
+      engine bufferSignal: workflowId name: signalName payload: payload
       self jsonResponse: 202 body: #{"status" => "signaled"}
     ] on: Error do: [:e | self errorResponse: 400 message: e message]
 
@@ -237,21 +228,16 @@ typed Actor subclass: ExduraHttpServer
   /// data := (ExduraHttpServer parseJsonBody: req body) unwrap
   /// ```
   class parseJsonBody: body :: String | Binary -> Result(JsonValue, Error) =>
-    (body isKindOf: String) ifTrue: [
-      Json parse: body
-    ] ifFalse: [
-      [
-        Error signal: "body is not UTF-8 text"
-      ] on: Error do: [:e | Result error: e]
-    ]
+    (body isKindOf: String)
+      ifTrue: [Json parse: body]
+      ifFalse: [[Error signal: "body is not UTF-8 text"] on: Error do: [:e | Result error: e]]
 
   class jsonResponse: status :: Integer body: value :: Object -> HTTPResponse =>
-    HTTPResponse
-      new: #{
-        #status => status,
-        #headers => #(#("content-type", "application/json")),
-        #body => Json generate: value
-      }
+    HTTPResponse new: #{
+      #status => status,
+      #headers => #(#("content-type", "application/json")),
+      #body => Json generate: value
+    }
 
   class errorResponse: status :: Integer message: msg :: String -> HTTPResponse =>
     self jsonResponse: status body: #{"error" => msg}
@@ -264,12 +250,9 @@ typed Actor subclass: ExduraHttpServer
   /// — matching `WorkflowEngine`/`TimerManager`'s own collaborator
   /// resolution — then delegates to `startListening` for the rest.
   initialize -> Nil =>
-    (self hasField: #engine) ifFalse: [
-      self.engine := (WorkflowEngine named: #workflowEngine) unwrap
-    ]
-    (self hasField: #store) ifFalse: [
-      self.store := (EventStore named: #eventStore) unwrap
-    ]
+    (self hasField: #engine)
+      ifFalse: [self.engine := (WorkflowEngine named: #workflowEngine) unwrap]
+    (self hasField: #store) ifFalse: [self.store := (EventStore named: #eventStore) unwrap]
     self startListening
 
   /// Build the router and start the real HTTP listener — or, if this
@@ -336,17 +319,16 @@ typed Actor subclass: ExduraHttpServer
     engine := self.engine
 
     resolvedFromDurableConfig := self.port isNil
-    resolvedFromDurableConfig
-      ifTrue: [
-        config := store getHttpConfig
-        config ifNil: [^nil]
-        self.port := config at: #port
-        // Durable config stores class NAMES (Symbols), never class objects
-        // directly — a Beamtalk class is itself a live actor process, not
-        // serializable data; `Binary deserialize:` refuses to reconstruct an
-        // atom it doesn't already recognize from arbitrary stored bytes.
-        self.workflowClasses := self resolveWorkflowClassNames: (config at: #workflowClasses)
-      ]
+    resolvedFromDurableConfig ifTrue: [
+      config := store getHttpConfig
+      config ifNil: [^nil]
+      self.port := config at: #port
+      // Durable config stores class NAMES (Symbols), never class objects
+      // directly — a Beamtalk class is itself a live actor process, not
+      // serializable data; `Binary deserialize:` refuses to reconstruct an
+      // atom it doesn't already recognize from arbitrary stored bytes.
+      self.workflowClasses := self resolveWorkflowClassNames: (config at: #workflowClasses)
+    ]
 
     port := self.port match: [
       nil -> self error: "ExduraHttpServer startListening: port not resolved";
@@ -358,46 +340,40 @@ typed Actor subclass: ExduraHttpServer
     ]
 
     registry := #{}
-    workflowClasses do: [:wc |
-      registry := registry at: wc name asString put: wc
-    ]
+    workflowClasses do: [:wc | registry := registry at: wc name asString put: wc]
 
-    router := HTTPRouter
-      build: [:r |
-        r
-          post: "/api/v1/workflows"
-          handler: (PlugChain
-            chain: #(RequestLogger new)
-            handler: [:req |
-              ExduraHttpServer
-                handleStart: req
-                engine: engine
-                registry: registry
-            ]);
-          get: "/api/v1/workflows" handler: (PlugChain chain: #(RequestLogger new) handler: [:req |
-            ExduraHttpServer handleList: req store: store
-          ]);
-          get: "/api/v1/workflows/:id" handler: (PlugChain chain: #(RequestLogger new) handler: [:req |
-            ExduraHttpServer handleGet: req store: store
-          ]);
-          get: "/api/v1/workflows/:id/history" handler: (PlugChain
-            chain: #(RequestLogger new)
-            handler: [:req |
-              ExduraHttpServer
-                handleHistory: req
-                engine: engine
-                store: store
-            ]);
-          post: "/api/v1/workflows/:id/signal/:name" handler: (PlugChain chain: #(RequestLogger new) handler: [:req |
-            ExduraHttpServer handleSignal: req engine: engine
-          ]);
-          get: "/api/v1/workflows/:id/query/:name" handler: (PlugChain chain: #(RequestLogger new) handler: [:req |
-            ExduraHttpServer handleQuery: req engine: engine
-          ]);
-          post: "/api/v1/workflows/:id/cancel" handler: (PlugChain chain: #(RequestLogger new) handler: [:req |
-            ExduraHttpServer handleCancel: req engine: engine
-          ])
-      ]
+    router := HTTPRouter build: [:r |
+      r
+        post: "/api/v1/workflows"
+        handler: (PlugChain
+          chain: #(RequestLogger new)
+          handler: [:req | ExduraHttpServer handleStart: req engine: engine registry: registry]
+        );
+        get: "/api/v1/workflows" handler: (PlugChain
+          chain: #(RequestLogger new)
+          handler: [:req | ExduraHttpServer handleList: req store: store]
+        );
+        get: "/api/v1/workflows/:id" handler: (PlugChain
+          chain: #(RequestLogger new)
+          handler: [:req | ExduraHttpServer handleGet: req store: store]
+        );
+        get: "/api/v1/workflows/:id/history" handler: (PlugChain
+          chain: #(RequestLogger new)
+          handler: [:req | ExduraHttpServer handleHistory: req engine: engine store: store]
+        );
+        post: "/api/v1/workflows/:id/signal/:name" handler: (PlugChain
+          chain: #(RequestLogger new)
+          handler: [:req | ExduraHttpServer handleSignal: req engine: engine]
+        );
+        get: "/api/v1/workflows/:id/query/:name" handler: (PlugChain
+          chain: #(RequestLogger new)
+          handler: [:req | ExduraHttpServer handleQuery: req engine: engine]
+        );
+        post: "/api/v1/workflows/:id/cancel" handler: (PlugChain
+          chain: #(RequestLogger new)
+          handler: [:req | ExduraHttpServer handleCancel: req engine: engine]
+        )
+    ]
 
     // Idempotent: stop any listener this instance already has bound before
     // binding again. Without this, two `startListening` calls in the same
@@ -442,14 +418,13 @@ typed Actor subclass: ExduraHttpServer
   /// something to silently drop — a route handler silently missing a
   /// workflow type is worse than failing loudly at startup.
   resolveWorkflowClassNames: names :: List(Symbol) -> List(Workflow class) =>
-    names
-      collect: [:aName |
-        raw := Beamtalk classNamed: aName
-        raw match: [
-          nil -> self error: "ExduraHttpServer: configured workflow class not found: {aName}";
-          c -> c
-        ]
+    names collect: [:aName |
+      raw := Beamtalk classNamed: aName
+      raw match: [
+        nil -> self error: "ExduraHttpServer: configured workflow class not found: {aName}";
+        c -> c
       ]
+    ]
 
   // ── Instance API ──
 
@@ -498,7 +473,5 @@ typed Actor subclass: ExduraHttpServer
   /// `httpServer` genuinely can stay unassigned for this instance's whole
   /// life, not just a transient window before `initialize` finishes.
   stopListener -> Nil =>
-    (self hasField: #httpServer) ifTrue: [
-      [self.httpServer stop] on: Error do: [:e | nil]
-    ]
+    (self hasField: #httpServer) ifTrue: [[self.httpServer stop] on: Error do: [:e | nil]]
     nil

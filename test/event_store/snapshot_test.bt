@@ -16,9 +16,8 @@ TestCase subclass: SnapshotTest
 
   setUp =>
     // Clean data dir if needed
-    (File isDirectory: self.testDir) ifTrue: [
-      [File deleteAll: self.testDir] on: Error do: [:e | nil]
-    ]
+    (File isDirectory: self.testDir)
+      ifTrue: [[File deleteAll: self.testDir] on: Error do: [:e | nil]]
     // Create fresh actors
     self.store := EventStore spawnWith: #{#dataDir => self.testDir}
     self.engine := WorkflowEngine withStore: self.store
@@ -32,11 +31,10 @@ TestCase subclass: SnapshotTest
 
   tearDown =>
     self.engine isNil ifFalse: [[self.engine stop] on: Error do: [:e | nil]]
-    self.store isNil
-      ifFalse: [
-        [self.store destroy] on: Error do: [:e | nil]
-        [self.store stop] on: Error do: [:e | nil]
-      ]
+    self.store isNil ifFalse: [
+      [self.store destroy] on: Error do: [:e | nil]
+      [self.store stop] on: Error do: [:e | nil]
+    ]
     [self.counterTable delete] on: Error do: [:e | nil]
 
   // ── Helpers ──
@@ -51,36 +49,31 @@ TestCase subclass: SnapshotTest
   /// Polls every 100ms up to the given timeout in milliseconds.
   awaitWorkflow: workflowId timeout: timeoutMs :: Integer =>
     deadline := Time nowMs + timeoutMs
-    [true]
-      whileTrue: [
-        exec := self.store getExecution: workflowId
-        (exec isNil not
-          and: [
-            exec status =:= #completed or: [
-              exec status =:= #failed or: [exec status =:= #cancelled]
-            ]
-          ]) ifTrue: [^exec]
-        Time nowMs >= deadline ifTrue: [
-          self error: "Timed out waiting for {workflowId}"
-        ]
-        Timer sleep: 50
+    [true] whileTrue: [
+      exec := self.store getExecution: workflowId
+      (exec isNil not and: [
+        exec status =:= #completed or: [exec status =:= #failed or: [exec status =:= #cancelled]]
       ]
+      )
+        ifTrue: [^exec]
+      Time nowMs >= deadline ifTrue: [self error: "Timed out waiting for {workflowId}"]
+      Timer sleep: 50
+    ]
 
   // ── EventStore snapshot persistence tests ──
 
   /// saveSnapshot persists a snapshot file to disk.
   testSaveSnapshotWritesFile =>
     // Create an execution with some events first
-    execution := WorkflowExecution
-      new: #{
-        #workflowId => "wf-snap-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #args => #(),
-        #status => #running,
-        #startedAt => 0
-      }
+    execution := WorkflowExecution new: #{
+      #workflowId => "wf-snap-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #args => #(),
+      #status => #running,
+      #startedAt => 0
+    }
     self.store createExecution: execution
     startEvent := ExduraEvent new: #{
       #eventType => #WorkflowStarted,
@@ -90,10 +83,7 @@ TestCase subclass: SnapshotTest
     self.store appendEvents: "wf-snap-1" events: #(startEvent)
 
     // Save a snapshot
-    self.store
-      saveSnapshot: "wf-snap-1"
-      state: #{#replayCursor => 1}
-      eventId: 1
+    self.store saveSnapshot: "wf-snap-1" state: #{#replayCursor => 1} eventId: 1
 
     // Verify snapshot file exists
     self assert: (self.store hasSnapshot: "wf-snap-1")
@@ -105,33 +95,24 @@ TestCase subclass: SnapshotTest
 
   /// readEventsFromSnapshot returns snapshot and later events.
   testReadEventsFromSnapshotReturnsLaterEvents =>
-    execution := WorkflowExecution
-      new: #{
-        #workflowId => "wf-snap-2",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #args => #(),
-        #status => #running,
-        #startedAt => 0
-      }
+    execution := WorkflowExecution new: #{
+      #workflowId => "wf-snap-2",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #args => #(),
+      #status => #running,
+      #startedAt => 0
+    }
     self.store createExecution: execution
     // Append 5 events
-    events := (1 to: 5)
-      collect: [:i |
-        ExduraEvent new: #{
-          #eventType => #ActivityScheduled,
-          #timestamp => i,
-          #payload => #{#i => i}
-        }
-      ]
+    events := (1 to: 5) collect: [:i |
+      ExduraEvent new: #{#eventType => #ActivityScheduled, #timestamp => i, #payload => #{#i => i}}
+    ]
     self.store appendEvents: "wf-snap-2" events: events
 
     // Save snapshot at eventId 3
-    self.store
-      saveSnapshot: "wf-snap-2"
-      state: #{#replayCursor => 3}
-      eventId: 3
+    self.store saveSnapshot: "wf-snap-2" state: #{#replayCursor => 3} eventId: 3
 
     // Read from snapshot — should get only events 4 and 5
     result := self.store readEventsFromSnapshot: "wf-snap-2"
@@ -153,38 +134,35 @@ TestCase subclass: SnapshotTest
     // to trigger snapshot creation with fewer activities.
     // 8 activities at interval 10 triggers 1 snapshot (at event 10).
     inputDict := #{#input => 8, #counterTableName => self.counterTableName}
-    #[runner, semName] := WorkflowRunner
-      spawnForAwait: #{
-        #workflow => ManyStepWorkflow,
-        #engine => self.engine,
-        #workflowId => "wf-snap-exec",
-        #input => inputDict,
-        #history => #(),
-        #snapshotInterval => 10
-      }
+    #[runner, semName] := WorkflowRunner spawnForAwait: #{
+      #workflow => ManyStepWorkflow,
+      #engine => self.engine,
+      #workflowId => "wf-snap-exec",
+      #input => inputDict,
+      #history => #(),
+      #snapshotInterval => 10
+    }
     // Create execution and start event first
     now := Time nowS
-    execution := WorkflowExecution
-      new: #{
-        #workflowId => "wf-snap-exec",
-        #runId => "wf-snap-exec",
-        #workflowType => "ManyStepWorkflow",
-        #taskQueue => "default",
-        #args => #(inputDict),
-        #status => #running,
-        #startedAt => now
-      }
+    execution := WorkflowExecution new: #{
+      #workflowId => "wf-snap-exec",
+      #runId => "wf-snap-exec",
+      #workflowType => "ManyStepWorkflow",
+      #taskQueue => "default",
+      #args => #(inputDict),
+      #status => #running,
+      #startedAt => now
+    }
     self.store createExecution: execution
-    startEvent := ExduraEvent
-      new: #{
-        #eventType => #WorkflowStarted,
-        #timestamp => now,
-        #payload => #{
-          #workflowId => "wf-snap-exec",
-          #workflowType => "ManyStepWorkflow",
-          #args => #(inputDict)
-        }
+    startEvent := ExduraEvent new: #{
+      #eventType => #WorkflowStarted,
+      #timestamp => now,
+      #payload => #{
+        #workflowId => "wf-snap-exec",
+        #workflowType => "ManyStepWorkflow",
+        #args => #(inputDict)
       }
+    }
     self.store appendEvents: "wf-snap-exec" events: #(startEvent)
     runner go!
     WorkflowRunner await: semName timeout: 10000
@@ -203,37 +181,34 @@ TestCase subclass: SnapshotTest
     // Step 1: Run workflow with small snapshot interval.
     // 8 activities at interval 10 triggers 1 snapshot.
     inputDict := #{#input => 8, #counterTableName => self.counterTableName}
-    #[runner, semName] := WorkflowRunner
-      spawnForAwait: #{
-        #workflow => ManyStepWorkflow,
-        #engine => self.engine,
-        #workflowId => "wf-snap-replay",
-        #input => inputDict,
-        #history => #(),
-        #snapshotInterval => 10
-      }
+    #[runner, semName] := WorkflowRunner spawnForAwait: #{
+      #workflow => ManyStepWorkflow,
+      #engine => self.engine,
+      #workflowId => "wf-snap-replay",
+      #input => inputDict,
+      #history => #(),
+      #snapshotInterval => 10
+    }
     now := Time nowS
-    execution := WorkflowExecution
-      new: #{
-        #workflowId => "wf-snap-replay",
-        #runId => "wf-snap-replay",
-        #workflowType => "ManyStepWorkflow",
-        #taskQueue => "default",
-        #args => #(inputDict),
-        #status => #running,
-        #startedAt => now
-      }
+    execution := WorkflowExecution new: #{
+      #workflowId => "wf-snap-replay",
+      #runId => "wf-snap-replay",
+      #workflowType => "ManyStepWorkflow",
+      #taskQueue => "default",
+      #args => #(inputDict),
+      #status => #running,
+      #startedAt => now
+    }
     self.store createExecution: execution
-    startEvent := ExduraEvent
-      new: #{
-        #eventType => #WorkflowStarted,
-        #timestamp => now,
-        #payload => #{
-          #workflowId => "wf-snap-replay",
-          #workflowType => "ManyStepWorkflow",
-          #args => #(inputDict)
-        }
+    startEvent := ExduraEvent new: #{
+      #eventType => #WorkflowStarted,
+      #timestamp => now,
+      #payload => #{
+        #workflowId => "wf-snap-replay",
+        #workflowType => "ManyStepWorkflow",
+        #args => #(inputDict)
       }
+    }
     self.store appendEvents: "wf-snap-replay" events: #(startEvent)
     runner go!
     WorkflowRunner await: semName timeout: 10000
@@ -260,9 +235,7 @@ TestCase subclass: SnapshotTest
     // The replay records a new WorkflowCompleted event
     allEvents := self.store readEvents: "wf-snap-replay" fromSeq: 1
     // Find the last WorkflowCompleted event
-    completedEvents := allEvents select: [:e |
-      e eventType =:= #WorkflowCompleted
-    ]
+    completedEvents := allEvents select: [:e | e eventType =:= #WorkflowCompleted]
     lastCompleted := completedEvents at: completedEvents size
     replayResult := lastCompleted payload at: #result
     self assert: replayResult equals: originalResult
@@ -272,37 +245,34 @@ TestCase subclass: SnapshotTest
     _countBefore := self callCount
     // Run workflow without triggering snapshots (very large interval)
     inputDict := #{#input => 5, #counterTableName => self.counterTableName}
-    #[runner, semName] := WorkflowRunner
-      spawnForAwait: #{
-        #workflow => ManyStepWorkflow,
-        #engine => self.engine,
-        #workflowId => "wf-no-snap",
-        #input => inputDict,
-        #history => #(),
-        #snapshotInterval => 9999
-      }
+    #[runner, semName] := WorkflowRunner spawnForAwait: #{
+      #workflow => ManyStepWorkflow,
+      #engine => self.engine,
+      #workflowId => "wf-no-snap",
+      #input => inputDict,
+      #history => #(),
+      #snapshotInterval => 9999
+    }
     now := Time nowS
-    execution := WorkflowExecution
-      new: #{
-        #workflowId => "wf-no-snap",
-        #runId => "wf-no-snap",
-        #workflowType => "ManyStepWorkflow",
-        #taskQueue => "default",
-        #args => #(inputDict),
-        #status => #running,
-        #startedAt => now
-      }
+    execution := WorkflowExecution new: #{
+      #workflowId => "wf-no-snap",
+      #runId => "wf-no-snap",
+      #workflowType => "ManyStepWorkflow",
+      #taskQueue => "default",
+      #args => #(inputDict),
+      #status => #running,
+      #startedAt => now
+    }
     self.store createExecution: execution
-    startEvent := ExduraEvent
-      new: #{
-        #eventType => #WorkflowStarted,
-        #timestamp => now,
-        #payload => #{
-          #workflowId => "wf-no-snap",
-          #workflowType => "ManyStepWorkflow",
-          #args => #(inputDict)
-        }
+    startEvent := ExduraEvent new: #{
+      #eventType => #WorkflowStarted,
+      #timestamp => now,
+      #payload => #{
+        #workflowId => "wf-no-snap",
+        #workflowType => "ManyStepWorkflow",
+        #args => #(inputDict)
       }
+    }
     self.store appendEvents: "wf-no-snap" events: #(startEvent)
     runner go!
     WorkflowRunner await: semName timeout: 10000
@@ -315,10 +285,7 @@ TestCase subclass: SnapshotTest
 
     // Full replay
     countBeforeReplay := self callCount
-    self.engine
-      replayWorkflow: ManyStepWorkflow
-      id: "wf-no-snap"
-      input: inputDict
+    self.engine replayWorkflow: ManyStepWorkflow id: "wf-no-snap" input: inputDict
     // Replay is near-instant (no live activity execution)
     Erlang timer sleep: 200
 
@@ -337,16 +304,15 @@ TestCase subclass: SnapshotTest
       #replayCursor => 10,
       #deliveredSignals => #()
     }
-    execution := WorkflowExecution
-      new: #{
-        #workflowId => "wf-types",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #args => #(),
-        #status => #running,
-        #startedAt => 0
-      }
+    execution := WorkflowExecution new: #{
+      #workflowId => "wf-types",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #args => #(),
+      #status => #running,
+      #startedAt => 0
+    }
     self.store createExecution: execution
     startEvent := ExduraEvent new: #{
       #eventType => #WorkflowStarted,
@@ -355,10 +321,7 @@ TestCase subclass: SnapshotTest
     }
     self.store appendEvents: "wf-types" events: #(startEvent)
 
-    self.store
-      saveSnapshot: "wf-types"
-      state: state
-      eventId: 1
+    self.store saveSnapshot: "wf-types" state: state eventId: 1
 
     // Read it back and verify
     result := self.store readEventsFromSnapshot: "wf-types"

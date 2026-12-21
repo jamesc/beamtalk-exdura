@@ -9,12 +9,11 @@
 /// ```
 Workflow subclass: BatchProcessor
 
-  class run: items :: List(Integer) ctx: ctx :: WorkflowContext -> List =>
+  class run: input :: Object ctx: ctx :: WorkflowContext -> List =>
+    items := input match: [
+      v :: List -> v;
+      _ -> self error: "BatchProcessor expects a List of Integers"
+    ]
     handles := items
-      collect: [:item |
-        ctx
-          startChildWorkflow: ChildDoubler
-          method: #run:
-          with: #(item)
-      ]
+      collect: [:item :: Object | ctx startChildWorkflow: ChildDoubler method: #run: with: #(item)]
     handles collect: [:h | h result]

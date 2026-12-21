@@ -58,33 +58,29 @@ typed Actor subclass: WorkflowEngine
   /// ```beamtalk
   /// engine startWorkflow: OrderWorkflow id: "order-1" args: #("data")
   /// ```
-  startWorkflow: workflowClass :: Workflow class id: workflowId :: String args: args :: List -> WorkflowRunner =>
+  startWorkflow: workflowClass :: Workflow class
+      id: workflowId :: String
+      args: args :: List -> WorkflowRunner =>
     wfType := workflowClass name asString
     Tracing setContext: #{#workflowId => workflowId, #workflowType => wfType}
     now := Time nowMs div: 1000
-    execution := WorkflowExecution
-      new: #{
-        #workflowId => workflowId,
-        #runId => workflowId,
-        #workflowType => wfType,
-        #taskQueue => "default",
-        #args => args,
-        #status => #running,
-        #startedAt => now
-      }
+    execution := WorkflowExecution new: #{
+      #workflowId => workflowId,
+      #runId => workflowId,
+      #workflowType => wfType,
+      #taskQueue => "default",
+      #args => args,
+      #status => #running,
+      #startedAt => now
+    }
     self eventStore createExecution: execution
 
     // Record WorkflowStarted event
-    startEvent := ExduraEvent
-      new: #{
-        #eventType => #WorkflowStarted,
-        #timestamp => now,
-        #payload => #{
-          #workflowId => workflowId,
-          #workflowType => wfType,
-          #args => args
-        }
-      }
+    startEvent := ExduraEvent new: #{
+      #eventType => #WorkflowStarted,
+      #timestamp => now,
+      #payload => #{#workflowId => workflowId, #workflowType => wfType, #args => args}
+    }
     self eventStore appendEvents: workflowId events: #(startEvent)
 
     // Load event history
@@ -95,14 +91,13 @@ typed Actor subclass: WorkflowEngine
 
     // Run via WorkflowRunner asynchronously so the engine doesn't deadlock.
     // Workflow is an Object subclass (class-methods only), so pass the class directly.
-    runner := WorkflowRunner
-      spawnWith: #{
-        #workflow => workflowClass,
-        #engine => self,
-        #workflowId => workflowId,
-        #input => input,
-        #history => history
-      }
+    runner := WorkflowRunner spawnWith: #{
+      #workflow => workflowClass,
+      #engine => self,
+      #workflowId => workflowId,
+      #input => input,
+      #history => history
+    }
     runner go!
     runner
 
@@ -117,12 +112,10 @@ typed Actor subclass: WorkflowEngine
   /// ```beamtalk
   /// engine replayWorkflow: MyWorkflow id: "wf-1" input: "hello"
   /// ```
-  replayWorkflow: workflowClass :: Workflow class id: workflowId :: String input: input :: Object | Nil -> WorkflowRunner =>
-    self
-      replayWorkflow: workflowClass
-      id: workflowId
-      input: input
-      snapshotInterval: 100
+  replayWorkflow: workflowClass :: Workflow class
+      id: workflowId :: String
+      input: input :: Object | Nil -> WorkflowRunner =>
+    self replayWorkflow: workflowClass id: workflowId input: input snapshotInterval: 100
 
   /// Replay a workflow with a custom snapshot interval.
   ///
@@ -135,17 +128,17 @@ typed Actor subclass: WorkflowEngine
   /// ```beamtalk
   /// engine replayWorkflow: MyWorkflow id: "wf-1" input: "hello" snapshotInterval: 50
   /// ```
-  replayWorkflow: workflowClass :: Workflow class id: workflowId :: String input: input :: Object | Nil snapshotInterval: interval :: Integer -> WorkflowRunner =>
-    Tracing setContext: #{
-      #workflowId => workflowId,
-      #workflowType => workflowClass name asString
-    }
+  replayWorkflow: workflowClass :: Workflow class
+      id: workflowId :: String
+      input: input :: Object | Nil
+      snapshotInterval: interval :: Integer -> WorkflowRunner =>
+    Tracing setContext: #{#workflowId => workflowId, #workflowType => workflowClass name asString}
     history := self eventStore readEvents: workflowId fromSeq: 1
     snapResult := self eventStore readEventsFromSnapshot: workflowId
     runner := snapResult match: [
       // No snapshot — full replay from event history
-      nil -> WorkflowRunner
-        spawnWith: #{
+      nil ->
+        WorkflowRunner spawnWith: #{
           #workflow => workflowClass,
           #engine => self,
           #workflowId => workflowId,
@@ -154,8 +147,8 @@ typed Actor subclass: WorkflowEngine
           #snapshotInterval => interval
         };
       // Snapshot found — use snapshot state with full history
-      snap -> WorkflowRunner
-        spawnWith: #{
+      snap ->
+        WorkflowRunner spawnWith: #{
           #workflow => workflowClass,
           #engine => self,
           #workflowId => workflowId,
@@ -175,7 +168,10 @@ typed Actor subclass: WorkflowEngine
   /// engine scheduleActivity: TestActivities selector: #doubleIt:
   ///   args: #(5) workflowId: "wf-1"
   /// ```
-  scheduleActivity: activityClass :: Activity class selector: selector :: Symbol args: args :: List workflowId: workflowId :: String -> Object =>
+  scheduleActivity: activityClass :: Activity class
+      selector: selector :: Symbol
+      args: args :: List
+      workflowId: workflowId :: String -> Object =>
     self
       scheduleActivity: activityClass
       selector: selector
@@ -195,22 +191,25 @@ typed Actor subclass: WorkflowEngine
   ///   args: #(5) workflowId: "wf-1"
   ///   options: #{#retryPolicy => #{#maximumAttempts => 3}}
   /// ```
-  scheduleActivity: activityClass :: Activity class selector: selector :: Symbol args: args :: List workflowId: workflowId :: String options: options :: Dictionary -> Object =>
+  scheduleActivity: activityClass :: Activity class
+      selector: selector :: Symbol
+      args: args :: List
+      workflowId: workflowId :: String
+      options: options :: Dictionary -> Object =>
     Tracing setContext: #{#workflowId => workflowId}
     now := Time nowMs div: 1000
 
     // Record ActivityScheduled event
-    scheduledEvent := ExduraEvent
-      new: #{
-        #eventType => #ActivityScheduled,
-        #timestamp => now,
-        #payload => #{
-          #activityClass => activityClass name asString,
-          #selector => selector asString,
-          #args => args,
-          #options => options
-        }
+    scheduledEvent := ExduraEvent new: #{
+      #eventType => #ActivityScheduled,
+      #timestamp => now,
+      #payload => #{
+        #activityClass => activityClass name asString,
+        #selector => selector asString,
+        #args => args,
+        #options => options
       }
+    }
     self eventStore appendEvents: workflowId events: #(scheduledEvent)
 
     // Build retry policy from options
@@ -241,43 +240,38 @@ typed Actor subclass: WorkflowEngine
           selector: selector
           args: args
           timeout: timeout
-        outcome isCompleted ifTrue: [
-          ^self recordActivityCompleted: outcome result workflowId: workflowId
+        outcome isCompleted
+          ifTrue: [^self recordActivityCompleted: outcome result workflowId: workflowId]
+        outcome isTimedOut ifTrue: [
+          self recordActivityTimedOut: workflowId
+          self error: "Activity timed out"
         ]
-        outcome isTimedOut
-          ifTrue: [
-            self recordActivityTimedOut: workflowId
-            self error: "Activity timed out"
-          ]
-        outcome isFailed
-          ifTrue: [
-            self recordActivityFailed: outcome error workflowId: workflowId
-            self error: "Activity failed: {outcome error}"
-          ]
+        outcome isFailed ifTrue: [
+          self recordActivityFailed: outcome error workflowId: workflowId
+          self error: "Activity failed: {outcome error}"
+        ]
         self error: "Activity failed: unknown error"
       ]
 
   /// Record an ActivityCompleted event.
   recordActivityCompleted: result :: Object workflowId: workflowId :: String -> Object =>
     completedNow := Time nowMs div: 1000
-    completedEvent := ExduraEvent
-      new: #{
-        #eventType => #ActivityCompleted,
-        #timestamp => completedNow,
-        #payload => #{#result => result}
-      }
+    completedEvent := ExduraEvent new: #{
+      #eventType => #ActivityCompleted,
+      #timestamp => completedNow,
+      #payload => #{#result => result}
+    }
     self eventStore appendEvents: workflowId events: #(completedEvent)
     result
 
   /// Record an ActivityFailed event.
   recordActivityFailed: reason :: Object workflowId: workflowId :: String -> List(ExduraEvent) =>
     failedNow := Time nowMs div: 1000
-    failedEvent := ExduraEvent
-      new: #{
-        #eventType => #ActivityFailed,
-        #timestamp => failedNow,
-        #payload => #{#error => reason}
-      }
+    failedEvent := ExduraEvent new: #{
+      #eventType => #ActivityFailed,
+      #timestamp => failedNow,
+      #payload => #{#error => reason}
+    }
     self eventStore appendEvents: workflowId events: #(failedEvent)
 
   /// Record an ActivityTimedOut event.
@@ -305,12 +299,11 @@ typed Actor subclass: WorkflowEngine
     fireAt := nowMs + duration
 
     // Record TimerStarted event with fireAt for durable reconstruction
-    startedEvent := ExduraEvent
-      new: #{
-        #eventType => #TimerStarted,
-        #timestamp => nowMs,
-        #payload => #{#duration => duration, #fireAt => fireAt}
-      }
+    startedEvent := ExduraEvent new: #{
+      #eventType => #TimerStarted,
+      #timestamp => nowMs,
+      #payload => #{#duration => duration, #fireAt => fireAt}
+    }
     self eventStore appendEvents: workflowId events: #(startedEvent)
     // Return fireAt — the context handles the actual sleep
     fireAt
@@ -323,12 +316,11 @@ typed Actor subclass: WorkflowEngine
   /// ```
   recordTimerFired: duration :: Integer workflowId: workflowId :: String -> Nil =>
     firedNow := Time nowMs
-    firedEvent := ExduraEvent
-      new: #{
-        #eventType => #TimerFired,
-        #timestamp => firedNow,
-        #payload => #{#duration => duration}
-      }
+    firedEvent := ExduraEvent new: #{
+      #eventType => #TimerFired,
+      #timestamp => firedNow,
+      #payload => #{#duration => duration}
+    }
     self eventStore appendEvents: workflowId events: #(firedEvent)
     nil
 
@@ -341,7 +333,9 @@ typed Actor subclass: WorkflowEngine
   /// ```beamtalk
   /// engine reconstructTimer: 5000 fireAt: 1710000005000 workflowId: "wf-1"
   /// ```
-  reconstructTimer: _duration :: Integer fireAt: fireAt :: Integer workflowId: workflowId :: String -> Integer =>
+  reconstructTimer: _duration :: Integer
+      fireAt: fireAt :: Integer
+      workflowId: workflowId :: String -> Integer =>
     Tracing setContext: #{#workflowId => workflowId}
     nowMs := Time nowMs
     remaining := fireAt - nowMs
@@ -373,12 +367,11 @@ typed Actor subclass: WorkflowEngine
     now := Time nowMs div: 1000
 
     // Record SignalReceived event
-    signalEvent := ExduraEvent
-      new: #{
-        #eventType => #SignalReceived,
-        #timestamp => now,
-        #payload => #{#signalName => signalName, #payload => data}
-      }
+    signalEvent := ExduraEvent new: #{
+      #eventType => #SignalReceived,
+      #timestamp => now,
+      #payload => #{#signalName => signalName, #payload => data}
+    }
     self eventStore appendEvents: workflowId events: #(signalEvent)
 
     // Append to per-workflow signal buffer
@@ -430,56 +423,44 @@ typed Actor subclass: WorkflowEngine
     existing := self eventStore getExecution: workflowId
     (existing notNil and: [existing status =:= #cancelled]) ifTrue: [^nil]
     now := Time nowMs div: 1000
-    completedEvent := ExduraEvent
-      new: #{
-        #eventType => #WorkflowCompleted,
-        #timestamp => now,
-        #payload => #{#result => result}
-      }
+    completedEvent := ExduraEvent new: #{
+      #eventType => #WorkflowCompleted,
+      #timestamp => now,
+      #payload => #{#result => result}
+    }
     self eventStore appendEvents: workflowId events: #(completedEvent)
-    self eventStore
-      updateExecution: workflowId
-      status: #completed
-      result: result
+    self eventStore updateExecution: workflowId status: #completed result: result
     // Inline: if this is a child workflow, record completion in parent's history
     exec := self eventStore getExecution: workflowId
-    (exec notNil and: [exec parentWorkflowId notNil])
-      ifTrue: [
-        parentId :: String := exec parentWorkflowId
-        childCompletedEvent := ExduraEvent
-          new: #{
-            #eventType => #ChildWorkflowCompleted,
-            #timestamp => now,
-            #payload => #{#childWorkflowId => workflowId, #result => result}
-          }
-        self eventStore appendEvents: parentId events: #(childCompletedEvent)
-      ]
+    (exec notNil and: [exec parentWorkflowId notNil]) ifTrue: [
+      parentId :: String := exec parentWorkflowId
+      childCompletedEvent := ExduraEvent new: #{
+        #eventType => #ChildWorkflowCompleted,
+        #timestamp => now,
+        #payload => #{#childWorkflowId => workflowId, #result => result}
+      }
+      self eventStore appendEvents: parentId events: #(childCompletedEvent)
+    ]
     // Inline: enforce parent-close policies on our children
     children := self.childWorkflows at: workflowId ifAbsent: [#()]
     store := self eventStore
     policies := self.parentClosePolicy
-    toTerminate := children
-      select: [:childId |
-        childExec := store getExecution: childId
-        isRunning := childExec notNil and: [childExec status =:= #running]
-        policy := policies at: childId ifAbsent: [#terminate]
-        isRunning and: [policy =:= #terminate]
-      ]
-    toTerminate
-      do: [:childId |
-        failNow := Time nowMs div: 1000
-        childFailEvent := ExduraEvent
-          new: #{
-            #eventType => #WorkflowFailed,
-            #timestamp => failNow,
-            #payload => #{#error => "Parent workflow closed"}
-          }
-        store appendEvents: childId events: #(childFailEvent)
-        store
-          updateExecution: childId
-          status: #failed
-          result: "Parent workflow closed"
-      ]
+    toTerminate := children select: [:childId |
+      childExec := store getExecution: childId
+      isRunning := childExec notNil and: [childExec status =:= #running]
+      policy := policies at: childId ifAbsent: [#terminate]
+      isRunning and: [policy =:= #terminate]
+    ]
+    toTerminate do: [:childId |
+      failNow := Time nowMs div: 1000
+      childFailEvent := ExduraEvent new: #{
+        #eventType => #WorkflowFailed,
+        #timestamp => failNow,
+        #payload => #{#error => "Parent workflow closed"}
+      }
+      store appendEvents: childId events: #(childFailEvent)
+      store updateExecution: childId status: #failed result: "Parent workflow closed"
+    ]
 
   /// Record a WorkflowFailed event and update execution status.
   ///
@@ -503,56 +484,44 @@ typed Actor subclass: WorkflowEngine
     current := self eventStore getExecution: workflowId
     (current isNil or: [(current status =:= #running) == false]) ifTrue: [^nil]
     now := Time nowMs div: 1000
-    failedEvent := ExduraEvent
-      new: #{
-        #eventType => #WorkflowFailed,
-        #timestamp => now,
-        #payload => #{#error => reason}
-      }
+    failedEvent := ExduraEvent new: #{
+      #eventType => #WorkflowFailed,
+      #timestamp => now,
+      #payload => #{#error => reason}
+    }
     self eventStore appendEvents: workflowId events: #(failedEvent)
-    self eventStore
-      updateExecution: workflowId
-      status: #failed
-      result: reason
+    self eventStore updateExecution: workflowId status: #failed result: reason
     // Inline: if this is a child workflow, record failure in parent's history
     exec := self eventStore getExecution: workflowId
-    (exec notNil and: [exec parentWorkflowId notNil])
-      ifTrue: [
-        parentId :: String := exec parentWorkflowId
-        childFailedEvent := ExduraEvent
-          new: #{
-            #eventType => #ChildWorkflowFailed,
-            #timestamp => now,
-            #payload => #{#childWorkflowId => workflowId, #error => reason}
-          }
-        self eventStore appendEvents: parentId events: #(childFailedEvent)
-      ]
+    (exec notNil and: [exec parentWorkflowId notNil]) ifTrue: [
+      parentId :: String := exec parentWorkflowId
+      childFailedEvent := ExduraEvent new: #{
+        #eventType => #ChildWorkflowFailed,
+        #timestamp => now,
+        #payload => #{#childWorkflowId => workflowId, #error => reason}
+      }
+      self eventStore appendEvents: parentId events: #(childFailedEvent)
+    ]
     // Inline: enforce parent-close policies on our children
     children := self.childWorkflows at: workflowId ifAbsent: [#()]
     store := self eventStore
     policies := self.parentClosePolicy
-    toTerminate := children
-      select: [:childId |
-        childExec := store getExecution: childId
-        isRunning := childExec notNil and: [childExec status =:= #running]
-        policy := policies at: childId ifAbsent: [#terminate]
-        isRunning and: [policy =:= #terminate]
-      ]
-    toTerminate
-      do: [:childId |
-        failNow := Time nowMs div: 1000
-        childFailEvent := ExduraEvent
-          new: #{
-            #eventType => #WorkflowFailed,
-            #timestamp => failNow,
-            #payload => #{#error => "Parent workflow closed"}
-          }
-        store appendEvents: childId events: #(childFailEvent)
-        store
-          updateExecution: childId
-          status: #failed
-          result: "Parent workflow closed"
-      ]
+    toTerminate := children select: [:childId |
+      childExec := store getExecution: childId
+      isRunning := childExec notNil and: [childExec status =:= #running]
+      policy := policies at: childId ifAbsent: [#terminate]
+      isRunning and: [policy =:= #terminate]
+    ]
+    toTerminate do: [:childId |
+      failNow := Time nowMs div: 1000
+      childFailEvent := ExduraEvent new: #{
+        #eventType => #WorkflowFailed,
+        #timestamp => failNow,
+        #payload => #{#error => "Parent workflow closed"}
+      }
+      store appendEvents: childId events: #(childFailEvent)
+      store updateExecution: childId status: #failed result: "Parent workflow closed"
+    ]
 
   /// Save a state snapshot for a workflow at the given eventId.
   ///
@@ -564,19 +533,17 @@ typed Actor subclass: WorkflowEngine
   /// ```beamtalk
   /// engine saveSnapshot: "wf-1" state: (ReplaySnapshot new: #{#replayCursor => 50}) eventId: 51
   /// ```
-  saveSnapshot: workflowId :: String state: state :: ReplaySnapshot eventId: eventId :: Integer -> Nil =>
+  saveSnapshot: workflowId :: String
+      state: state :: ReplaySnapshot
+      eventId: eventId :: Integer -> Nil =>
     now := Time nowMs div: 1000
-    snapshotEvent := ExduraEvent
-      new: #{
-        #eventType => #StateSnapshot,
-        #timestamp => now,
-        #payload => #{#eventId => eventId}
-      }
+    snapshotEvent := ExduraEvent new: #{
+      #eventType => #StateSnapshot,
+      #timestamp => now,
+      #payload => #{#eventId => eventId}
+    }
     self eventStore appendEvents: workflowId events: #(snapshotEvent)
-    self eventStore
-      saveSnapshot: workflowId
-      state: state
-      eventId: eventId
+    self eventStore saveSnapshot: workflowId state: state eventId: eventId
 
   /// Register a workflow's query handlers with the engine.
   ///
@@ -602,11 +569,10 @@ typed Actor subclass: WorkflowEngine
   /// ```
   captureSnapshot: stateDict :: Dictionary forWorkflow: workflowId :: String -> Object =>
     // Stop the previous snapshot Actor to avoid process leaks
-    (self.workflowSnapshots includesKey: workflowId)
-      ifTrue: [
-        oldSnap := self.workflowSnapshots at: workflowId
-        [oldSnap stop] on: Error do: [:e | nil]
-      ]
+    (self.workflowSnapshots includesKey: workflowId) ifTrue: [
+      oldSnap := self.workflowSnapshots at: workflowId
+      [oldSnap stop] on: Error do: [:e | nil]
+    ]
     snap := ActorSnapshot spawnWith: #{#fields => stateDict}
     self.workflowSnapshots := self.workflowSnapshots at: workflowId put: snap
 
@@ -622,17 +588,14 @@ typed Actor subclass: WorkflowEngine
   /// result := engine handleQuery: "wf-1" name: "getStatus"
   /// ```
   handleQuery: workflowId :: String name: queryName :: String -> Object =>
-    (self.workflowQueryHandlers includesKey: workflowId) ifFalse: [
-      self error: "No query handlers registered for workflow '{workflowId}'"
-    ]
+    (self.workflowQueryHandlers includesKey: workflowId)
+      ifFalse: [self error: "No query handlers registered for workflow '{workflowId}'"]
     handlers := self.workflowQueryHandlers at: workflowId
-    (handlers includesKey: queryName) ifFalse: [
-      self error: "No query handler '{queryName}' for workflow '{workflowId}'"
-    ]
+    (handlers includesKey: queryName)
+      ifFalse: [self error: "No query handler '{queryName}' for workflow '{workflowId}'"]
     handler := handlers at: queryName
-    (self.workflowSnapshots includesKey: workflowId) ifFalse: [
-      self error: "No snapshot available for workflow '{workflowId}'"
-    ]
+    (self.workflowSnapshots includesKey: workflowId)
+      ifFalse: [self error: "No snapshot available for workflow '{workflowId}'"]
     snap := self.workflowSnapshots at: workflowId
     handler value: snap
 
@@ -643,9 +606,9 @@ typed Actor subclass: WorkflowEngine
   /// engine getSnapshot: "wf-1"
   /// ```
   getSnapshot: workflowId :: String -> ActorSnapshot | Nil =>
-    (self.workflowSnapshots includesKey: workflowId) ifTrue: [
-      self.workflowSnapshots at: workflowId
-    ] ifFalse: [nil]
+    (self.workflowSnapshots includesKey: workflowId)
+      ifTrue: [self.workflowSnapshots at: workflowId]
+      ifFalse: [nil]
 
   /// Start a child workflow and return a ChildWorkflowHandle.
   ///
@@ -662,29 +625,31 @@ typed Actor subclass: WorkflowEngine
   /// handle := engine startChildWorkflow: ProcessItem id: "child-1"
   ///   args: #("data") parentWorkflowId: "parent-1" options: #{}
   /// ```
-  startChildWorkflow: workflowClass :: Workflow class id: childWorkflowId :: String args: args :: List parentWorkflowId: parentId :: String options: options :: Dictionary -> ChildWorkflowHandle =>
-    Tracing
-      setContext: #{
-        #workflowId => childWorkflowId,
-        #parentWorkflowId => parentId,
-        #workflowType => workflowClass name asString
-      }
+  startChildWorkflow: workflowClass :: Workflow class
+      id: childWorkflowId :: String
+      args: args :: List
+      parentWorkflowId: parentId :: String
+      options: options :: Dictionary -> ChildWorkflowHandle =>
+    Tracing setContext: #{
+      #workflowId => childWorkflowId,
+      #parentWorkflowId => parentId,
+      #workflowType => workflowClass name asString
+    }
     now := Time nowMs div: 1000
     wfType := workflowClass name asString
     policy := options at: #parentClosePolicy ifAbsent: [#terminate]
 
     // Record ChildWorkflowStarted event in parent's history
-    startedEvent := ExduraEvent
-      new: #{
-        #eventType => #ChildWorkflowStarted,
-        #timestamp => now,
-        #payload => #{
-          #childWorkflowId => childWorkflowId,
-          #workflowType => wfType,
-          #args => args,
-          #parentClosePolicy => policy
-        }
+    startedEvent := ExduraEvent new: #{
+      #eventType => #ChildWorkflowStarted,
+      #timestamp => now,
+      #payload => #{
+        #childWorkflowId => childWorkflowId,
+        #workflowType => wfType,
+        #args => args,
+        #parentClosePolicy => policy
       }
+    }
     self eventStore appendEvents: parentId events: #(startedEvent)
 
     // Track parent-child relationship
@@ -693,50 +658,40 @@ typed Actor subclass: WorkflowEngine
     self.parentClosePolicy := self.parentClosePolicy at: childWorkflowId put: policy
 
     // Create child execution with parentWorkflowId
-    execution := WorkflowExecution
-      new: #{
-        #workflowId => childWorkflowId,
-        #runId => childWorkflowId,
-        #workflowType => wfType,
-        #taskQueue => "default",
-        #args => args,
-        #status => #running,
-        #parentWorkflowId => parentId,
-        #startedAt => now
-      }
+    execution := WorkflowExecution new: #{
+      #workflowId => childWorkflowId,
+      #runId => childWorkflowId,
+      #workflowType => wfType,
+      #taskQueue => "default",
+      #args => args,
+      #status => #running,
+      #parentWorkflowId => parentId,
+      #startedAt => now
+    }
     self eventStore createExecution: execution
 
     // Record WorkflowStarted event in child's own history
-    childStartEvent := ExduraEvent
-      new: #{
-        #eventType => #WorkflowStarted,
-        #timestamp => now,
-        #payload => #{
-          #workflowId => childWorkflowId,
-          #workflowType => wfType,
-          #args => args
-        }
-      }
+    childStartEvent := ExduraEvent new: #{
+      #eventType => #WorkflowStarted,
+      #timestamp => now,
+      #payload => #{#workflowId => childWorkflowId, #workflowType => wfType, #args => args}
+    }
     self eventStore appendEvents: childWorkflowId events: #(childStartEvent)
 
     // Load child's event history and launch asynchronously
     history := self eventStore readEvents: childWorkflowId fromSeq: 1
     input := args size > 0 ifTrue: [args at: 1] ifFalse: [nil]
-    runner := WorkflowRunner
-      spawnWith: #{
-        #workflow => workflowClass,
-        #engine => self,
-        #workflowId => childWorkflowId,
-        #input => input,
-        #history => history
-      }
+    runner := WorkflowRunner spawnWith: #{
+      #workflow => workflowClass,
+      #engine => self,
+      #workflowId => childWorkflowId,
+      #input => input,
+      #history => history
+    }
     runner go!
 
     // Return a handle for the caller to wait on.
-    ChildWorkflowHandle
-      for: childWorkflowId
-      engine: self
-      eventStore: self eventStore
+    ChildWorkflowHandle for: childWorkflowId engine: self eventStore: self eventStore
 
   /// Return the list of child workflow IDs for a parent (for testing).
   ///
@@ -767,12 +722,11 @@ typed Actor subclass: WorkflowEngine
   /// ```
   recordContinueAsNew: workflowId :: String args: args :: List -> List(ExduraEvent) =>
     now := Time nowMs div: 1000
-    continueEvent := ExduraEvent
-      new: #{
-        #eventType => #WorkflowContinuedAsNew,
-        #timestamp => now,
-        #payload => #{#args => args}
-      }
+    continueEvent := ExduraEvent new: #{
+      #eventType => #WorkflowContinuedAsNew,
+      #timestamp => now,
+      #payload => #{#args => args}
+    }
     self eventStore appendEvents: workflowId events: #(continueEvent)
 
   /// Handle continue-as-new: mark old execution as continued_as_new
@@ -787,27 +741,22 @@ typed Actor subclass: WorkflowEngine
   /// ```beamtalk
   /// engine continueAsNewWorkflow: "wf-1" workflowClass: PollerWorkflow args: #("nextCursor")
   /// ```
-  continueAsNewWorkflow: workflowId :: String workflowClass: workflowClass :: Workflow class args: args :: List -> WorkflowRunner =>
-    Tracing setContext: #{
-      #workflowId => workflowId,
-      #workflowType => workflowClass name asString
-    }
+  continueAsNewWorkflow: workflowId :: String
+      workflowClass: workflowClass :: Workflow class
+      args: args :: List -> WorkflowRunner =>
+    Tracing setContext: #{#workflowId => workflowId, #workflowType => workflowClass name asString}
     // Mark old execution as continued_as_new
-    self eventStore
-      updateExecution: workflowId
-      status: #continued_as_new
-      result: nil
+    self eventStore updateExecution: workflowId status: #continued_as_new result: nil
 
     // Delete old event history from ETS so appendEvents work
     // on a clean slate with the same workflowId
     self eventStore clearEvents: workflowId
 
     // Clean up old query snapshot to prevent stale query results
-    (self.workflowSnapshots includesKey: workflowId)
-      ifTrue: [
-        oldSnap := self.workflowSnapshots at: workflowId
-        [oldSnap stop] on: Error do: [:e | nil]
-      ]
+    (self.workflowSnapshots includesKey: workflowId) ifTrue: [
+      oldSnap := self.workflowSnapshots at: workflowId
+      [oldSnap stop] on: Error do: [:e | nil]
+    ]
     self.workflowSnapshots := self.workflowSnapshots removeKey: workflowId
 
     // Clean up old query handlers
@@ -816,35 +765,26 @@ typed Actor subclass: WorkflowEngine
     // Update the existing execution record to running for the new attempt
     now := Time nowMs div: 1000
     wfType := workflowClass name asString
-    self eventStore
-      updateExecution: workflowId
-      status: #running
-      result: nil
+    self eventStore updateExecution: workflowId status: #running result: nil
 
     // Record WorkflowStarted event for the new execution
-    startEvent := ExduraEvent
-      new: #{
-        #eventType => #WorkflowStarted,
-        #timestamp => now,
-        #payload => #{
-          #workflowId => workflowId,
-          #workflowType => wfType,
-          #args => args
-        }
-      }
+    startEvent := ExduraEvent new: #{
+      #eventType => #WorkflowStarted,
+      #timestamp => now,
+      #payload => #{#workflowId => workflowId, #workflowType => wfType, #args => args}
+    }
     self eventStore appendEvents: workflowId events: #(startEvent)
 
     // Load fresh history and start the new workflow
     history := self eventStore readEvents: workflowId fromSeq: 1
     input := args size > 0 ifTrue: [args at: 1] ifFalse: [nil]
-    runner := WorkflowRunner
-      spawnWith: #{
-        #workflow => workflowClass,
-        #engine => self,
-        #workflowId => workflowId,
-        #input => input,
-        #history => history
-      }
+    runner := WorkflowRunner spawnWith: #{
+      #workflow => workflowClass,
+      #engine => self,
+      #workflowId => workflowId,
+      #input => input,
+      #history => history
+    }
     runner go!
     runner
 
@@ -857,14 +797,15 @@ typed Actor subclass: WorkflowEngine
   /// ```beamtalk
   /// engine recordVersionMarker: "payment-flow" version: 1 workflowId: "wf-1"
   /// ```
-  recordVersionMarker: name :: String version: selectedVersion :: Integer workflowId: workflowId :: String -> List(ExduraEvent) =>
+  recordVersionMarker: name :: String
+      version: selectedVersion :: Integer
+      workflowId: workflowId :: String -> List(ExduraEvent) =>
     now := Time nowMs div: 1000
-    markerEvent := ExduraEvent
-      new: #{
-        #eventType => #VersionMarker,
-        #timestamp => now,
-        #payload => #{#name => name, #version => selectedVersion}
-      }
+    markerEvent := ExduraEvent new: #{
+      #eventType => #VersionMarker,
+      #timestamp => now,
+      #payload => #{#name => name, #version => selectedVersion}
+    }
     self eventStore appendEvents: workflowId events: #(markerEvent)
 
   /// Cancel a running workflow.
@@ -887,12 +828,11 @@ typed Actor subclass: WorkflowEngine
     now := Time nowMs div: 1000
 
     // Record WorkflowCancelled event
-    cancelEvent := ExduraEvent
-      new: #{
-        #eventType => #WorkflowCancelled,
-        #timestamp => now,
-        #payload => #{#workflowId => workflowId}
-      }
+    cancelEvent := ExduraEvent new: #{
+      #eventType => #WorkflowCancelled,
+      #timestamp => now,
+      #payload => #{#workflowId => workflowId}
+    }
     self eventStore appendEvents: workflowId events: #(cancelEvent)
 
     // Set cancellation flag for the WorkflowContext to check
@@ -902,54 +842,39 @@ typed Actor subclass: WorkflowEngine
     children := self.childWorkflows at: workflowId ifAbsent: [#()]
     store := self eventStore
     policies := self.parentClosePolicy
-    children
-      do: [:childId |
-        childExec := store getExecution: childId
-        isRunning := childExec notNil and: [childExec status =:= #running]
-        isRunning
-          ifTrue: [
-            policy := policies at: childId ifAbsent: [#terminate]
-            (policy =:= #terminate or: [policy =:= #requestCancel])
-              ifTrue: [
-                // Cancel the child — record event, set flag, update status
-                childCancelEvent := ExduraEvent
-                  new: #{
-                    #eventType => #WorkflowCancelled,
-                    #timestamp => now,
-                    #payload => #{#workflowId => childId}
-                  }
-                store appendEvents: childId events: #(childCancelEvent)
-                self.cancelledWorkflows := self.cancelledWorkflows at: childId put: true
-                store
-                  updateExecution: childId
-                  status: #cancelled
-                  result: "Cancelled by parent workflow"
-              ]
-          ]
+    children do: [:childId |
+      childExec := store getExecution: childId
+      isRunning := childExec notNil and: [childExec status =:= #running]
+      isRunning ifTrue: [
+        policy := policies at: childId ifAbsent: [#terminate]
+        (policy =:= #terminate or: [policy =:= #requestCancel]) ifTrue: [
+          // Cancel the child — record event, set flag, update status
+          childCancelEvent := ExduraEvent new: #{
+            #eventType => #WorkflowCancelled,
+            #timestamp => now,
+            #payload => #{#workflowId => childId}
+          }
+          store appendEvents: childId events: #(childCancelEvent)
+          self.cancelledWorkflows := self.cancelledWorkflows at: childId put: true
+          store updateExecution: childId status: #cancelled result: "Cancelled by parent workflow"
+        ]
       ]
+    ]
 
     // Update parent execution status to cancelled
-    self eventStore
-      updateExecution: workflowId
-      status: #cancelled
-      result: "Workflow cancelled"
+    self eventStore updateExecution: workflowId status: #cancelled result: "Workflow cancelled"
 
     // If this workflow has a parent, record ChildWorkflowFailed in parent's history
     exec := self eventStore getExecution: workflowId
-    (exec notNil and: [exec parentWorkflowId notNil])
-      ifTrue: [
-        parentId :: String := exec parentWorkflowId
-        childCancelledEvent := ExduraEvent
-          new: #{
-            #eventType => #ChildWorkflowFailed,
-            #timestamp => now,
-            #payload => #{
-              #childWorkflowId => workflowId,
-              #error => "Workflow cancelled"
-            }
-          }
-        self eventStore appendEvents: parentId events: #(childCancelledEvent)
-      ]
+    (exec notNil and: [exec parentWorkflowId notNil]) ifTrue: [
+      parentId :: String := exec parentWorkflowId
+      childCancelledEvent := ExduraEvent new: #{
+        #eventType => #ChildWorkflowFailed,
+        #timestamp => now,
+        #payload => #{#childWorkflowId => workflowId, #error => "Workflow cancelled"}
+      }
+      self eventStore appendEvents: parentId events: #(childCancelledEvent)
+    ]
     nil
 
   /// Check if a workflow has been cancelled.
@@ -1006,8 +931,9 @@ typed Actor subclass: WorkflowEngine
   /// name (ADR 0079) instead.
   currentActivityPool -> ActivityWorkerPool | Nil =>
     self.activityPool match: [
-      nil -> self.supervised ifTrue: [
-        (ActivityWorkerPool named: #activityWorkerPool) unwrap
-      ] ifFalse: [nil];
+      nil ->
+        self.supervised
+          ifTrue: [(ActivityWorkerPool named: #activityWorkerPool) unwrap]
+          ifFalse: [nil];
       p -> p
     ]

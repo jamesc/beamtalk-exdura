@@ -22,15 +22,9 @@
 /// ```
 Workflow subclass: OrderWorkflow
 
-  class run: order :: Dictionary ctx: ctx :: WorkflowContext -> Dictionary =>
-    inventory := ctx
-      runActivity: OrderActivities
-      method: #reserveInventory:
-      with: #(order)
+  class run: order :: Object ctx: ctx :: WorkflowContext -> Dictionary =>
+    inventory := ctx runActivity: OrderActivities method: #reserveInventory: with: #(order)
 
-    payment := ctx
-      runActivity: OrderActivities
-      method: #chargePayment:
-      with: #(order)
+    payment := ctx runActivity: OrderActivities method: #chargePayment: with: #(order)
 
     #{#inventory => inventory, #payment => payment}

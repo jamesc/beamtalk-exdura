@@ -9,10 +9,7 @@
 /// ```
 Workflow subclass: SingleChildParent
 
-  class run: value :: Integer ctx: ctx :: WorkflowContext -> Integer =>
-    handle := ctx
-      startChildWorkflow: ChildDoubler
-      method: #run:
-      with: #(value)
+  class run: value :: Object ctx: ctx :: WorkflowContext -> Integer =>
+    handle := ctx startChildWorkflow: ChildDoubler method: #run: with: #(value)
     doubled :: Integer := handle result
     doubled

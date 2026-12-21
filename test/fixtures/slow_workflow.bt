@@ -10,6 +10,10 @@
 Workflow subclass: SlowWorkflow
 
   /// Sleep for the given duration (ms) and return #done.
-  class run: durationMs :: Integer ctx: ctx :: WorkflowContext -> Symbol =>
+  class run: input :: Object ctx: ctx :: WorkflowContext -> Symbol =>
+    durationMs := input match: [
+      v :: Integer -> v;
+      _ -> self error: "SlowWorkflow expects an Integer duration"
+    ]
     ctx sleep: durationMs
     #done

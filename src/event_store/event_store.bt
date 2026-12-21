@@ -35,16 +35,13 @@ typed Actor subclass: EventStore
     totalSize := binary size
     offset := 0
     events := #()
-    [offset < totalSize]
-      whileTrue: [
-        remaining := binary part: offset size: totalSize - offset
-        parseResult := [
-          Binary deserializeWithUsed: remaining
-        ] on: Error do: [:e | ^events]
-        {dict, used} := parseResult
-        events := events add: (ExduraEvent new: dict)
-        offset := offset + used
-      ]
+    [offset < totalSize] whileTrue: [
+      remaining := binary part: offset size: totalSize - offset
+      parseResult := [Binary deserializeWithUsed: remaining] on: Error do: [:e | ^events]
+      {dict, used} := parseResult
+      events := events add: (ExduraEvent new: dict)
+      offset := offset + used
+    ]
     events
 
   initialize -> Nil =>
@@ -66,9 +63,7 @@ typed Actor subclass: EventStore
   /// ```
   createExecution: execution :: WorkflowExecution -> WorkflowExecution =>
     wfId := execution workflowId
-    (self.executions includesKey: wfId) ifTrue: [
-      self error: "Execution already exists: {wfId}"
-    ]
+    (self.executions includesKey: wfId) ifTrue: [self error: "Execution already exists: {wfId}"]
     self.executions at: wfId put: execution
     execution
 
@@ -87,7 +82,9 @@ typed Actor subclass: EventStore
   /// ```beamtalk
   /// store updateExecution: "wf-1" status: #completed result: 42
   /// ```
-  updateExecution: workflowId :: String status: status :: WorkflowStatus result: result :: Object -> WorkflowExecution =>
+  updateExecution: workflowId :: String
+      status: status :: WorkflowStatus
+      result: result :: Object -> WorkflowExecution =>
     existing := (self.executions at: workflowId) match: [
       nil -> self error: "Execution not found: {workflowId}";
       e -> e
@@ -109,12 +106,11 @@ typed Actor subclass: EventStore
     allExecs := allKeys collect: [:k | self.executions at: k]
     filterStatus := filter at: #status ifAbsent: [nil]
     filterType := filter at: #workflowType ifAbsent: [nil]
-    allExecs
-      select: [:e |
-        statusOk := filterStatus isNil or: [e status =:= filterStatus]
-        typeOk := filterType isNil or: [e workflowType =:= filterType]
-        statusOk and: [typeOk]
-      ]
+    allExecs select: [:e |
+      statusOk := filterStatus isNil or: [e status =:= filterStatus]
+      typeOk := filterType isNil or: [e workflowType =:= filterType]
+      statusOk and: [typeOk]
+    ]
 
   // --- Event persistence ---
 
@@ -130,11 +126,10 @@ typed Actor subclass: EventStore
   appendEvents: workflowId :: String events: newEvents :: List(ExduraEvent) -> List(ExduraEvent) =>
     existing := self.events at: workflowId ifAbsent: [#()]
     nextId := existing size
-    stampedEvents := newEvents
-      collect: [:e |
-        nextId := nextId + 1
-        e withEventId: nextId
-      ]
+    stampedEvents := newEvents collect: [:e |
+      nextId := nextId + 1
+      e withEventId: nextId
+    ]
     self.events at: workflowId put: (existing ++ stampedEvents)
     // Persist to disk
     self persistEvents: workflowId events: stampedEvents
@@ -176,15 +171,16 @@ typed Actor subclass: EventStore
   /// ```beamtalk
   /// store saveSnapshot: "wf-1" state: (ReplaySnapshot new: #{#replayCursor => 50}) eventId: 51
   /// ```
-  saveSnapshot: workflowId :: String state: state :: ReplaySnapshot eventId: eventId :: Integer -> Nil =>
+  saveSnapshot: workflowId :: String
+      state: state :: ReplaySnapshot
+      eventId: eventId :: Integer -> Nil =>
     path := self snapshotFilePath: workflowId
     data := StoredSnapshot new: #{#state => state, #eventId => eventId}
     binary := Binary serialize: data
     result := File writeBinary: path contents: binary
-    result isError
-      ifTrue: [
-        self error: "Failed to write snapshot for {workflowId}: " ++ (result error) printString
-      ]
+    result isError ifTrue: [
+      self error: "Failed to write snapshot for {workflowId}: " ++ (result error) printString
+    ]
     nil
 
   /// Load the latest snapshot for a workflow and return events after it.
@@ -241,9 +237,8 @@ typed Actor subclass: EventStore
   setHttpConfig: config :: Dictionary -> Nil =>
     binary := Binary serialize: config
     result := File writeBinary: (self httpConfigFilePath) contents: binary
-    result isError ifTrue: [
-      self error: "Failed to write http config: " ++ (result error) printString
-    ]
+    result isError
+      ifTrue: [self error: "Failed to write http config: " ++ (result error) printString]
     nil
 
   /// Read back the durable HTTP config written by `setHttpConfig:`, or nil
@@ -277,9 +272,7 @@ typed Actor subclass: EventStore
   destroyWithFiles -> Nil =>
     self destroy
     dataDir := self.dataDir
-    (File isDirectory: dataDir) ifTrue: [
-      [File deleteAll: dataDir] on: Error do: [:e | nil]
-    ]
+    (File isDirectory: dataDir) ifTrue: [[File deleteAll: dataDir] on: Error do: [:e | nil]]
 
   // --- Private: Directory management ---
 
@@ -304,23 +297,20 @@ typed Actor subclass: EventStore
   persistEvents: workflowId :: String events: evts :: List(ExduraEvent) -> Nil =>
     evts isEmpty ifTrue: [^nil]
     path := self eventFilePath: workflowId
-    bins := evts
-      collect: [:evt |
-        Binary
-          serialize: #{
-            #eventId => evt eventId,
-            #eventType => evt eventType,
-            #timestamp => evt timestamp,
-            #payload => evt payload
-          }
-      ]
+    bins := evts collect: [:evt |
+      Binary serialize: #{
+        #eventId => evt eventId,
+        #eventType => evt eventType,
+        #timestamp => evt timestamp,
+        #payload => evt payload
+      }
+    ]
     combined := Binary fromIolist: bins
     // Append to file (create if missing)
     result := File appendBinary: path contents: combined
-    result isError
-      ifTrue: [
-        self error: "Failed to write events for {workflowId}: " ++ (result error) printString
-      ]
+    result isError ifTrue: [
+      self error: "Failed to write events for {workflowId}: " ++ (result error) printString
+    ]
     nil
 
   /// Scan the events directory and reload all event histories into ETS.
@@ -336,18 +326,15 @@ typed Actor subclass: EventStore
     wfIds := etfFiles collect: [:f | f take: f size - 4]
     // Load each workflow's events from disk into ETS
     // Bind evDir and eventsTable locally to avoid self-capture in do: block
-    wfIds
-      do: [:wfId |
-        path := evDir ++ "/{wfId}.etf"
-        readResult := File readBinary: path
-        readResult isError not
-          ifTrue: [
-            content := readResult unwrap
-            contentSize := content size
-            contentSize > 0
-              ifTrue: [
-                events := EventStore parseEtfBinary: content
-                events isEmpty ifFalse: [eventsTable at: wfId put: events]
-              ]
-          ]
+    wfIds do: [:wfId |
+      path := evDir ++ "/{wfId}.etf"
+      readResult := File readBinary: path
+      readResult isError not ifTrue: [
+        content := readResult unwrap
+        contentSize := content size
+        contentSize > 0 ifTrue: [
+          events := EventStore parseEtfBinary: content
+          events isEmpty ifFalse: [eventsTable at: wfId put: events]
+        ]
       ]
+    ]

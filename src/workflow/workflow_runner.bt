@@ -60,13 +60,10 @@ typed Actor subclass: WorkflowRunner
   class await: semName :: Symbol timeout: timeoutMs :: Integer -> Nil =>
     sem := AtomicCounter named: semName
     deadline := Time nowMs + timeoutMs
-    [(sem value) == 0]
-      whileTrue: [
-        Time nowMs >= deadline ifTrue: [
-          Error signal: "Timed out waiting for runner"
-        ]
-        Timer sleep: 1
-      ]
+    [(sem value) == 0] whileTrue: [
+      Time nowMs >= deadline ifTrue: [Error signal: "Timed out waiting for runner"]
+      Timer sleep: 1
+    ]
     sem delete
 
   /// Execute the workflow. Called as an async cast (go!).
@@ -82,12 +79,7 @@ typed Actor subclass: WorkflowRunner
     ctx := WorkflowContext spawnWith: #{#engine => self.engine}
     ctx setSnapshotInterval: self.snapshotInterval
     self.snapshot
-      ifNil: [
-        ctx
-          initWith: self.engine
-          workflowId: self.workflowId
-          history: self.history
-      ]
+      ifNil: [ctx initWith: self.engine workflowId: self.workflowId history: self.history]
       ifNotNil: [:snap |
         ctx
           initWithSnapshot: snap
@@ -99,9 +91,8 @@ typed Actor subclass: WorkflowRunner
     self.workflow registerQueries: ctx
     // Register query handlers with the engine for query evaluation
     handlers := ctx queryHandlers
-    handlers size > 0 ifTrue: [
-      self.engine registerQueryHandlers: handlers forWorkflow: self.workflowId
-    ]
+    handlers size > 0
+      ifTrue: [self.engine registerQueryHandlers: handlers forWorkflow: self.workflowId]
     // Capture initial snapshot before execution starts
     self.engine captureSnapshot: ctx workflowState forWorkflow: self.workflowId
     // Run the workflow in the runner's process (not the class object's).
@@ -116,37 +107,34 @@ typed Actor subclass: WorkflowRunner
         on: CancellationError
         do: [:_e |
           // Engine already recorded WorkflowCancelled and updated status.
-          self.engine isAlive
-            ifTrue: [
-              self.engine captureSnapshot: ctx workflowState forWorkflow: self.workflowId
-              self.engine clearCancellation: self.workflowId
-            ]
+          self.engine isAlive ifTrue: [
+            self.engine captureSnapshot: ctx workflowState forWorkflow: self.workflowId
+            self.engine clearCancellation: self.workflowId
+          ]
           (AtomicCounter named: self.doneSemName) increment
           ^nil
         ]
     ]
       on: Error
       do: [:e |
-        self.engine isAlive ifTrue: [
-          self.engine failWorkflow: self.workflowId reason: e message
-        ]
+        self.engine isAlive ifTrue: [self.engine failWorkflow: self.workflowId reason: e message]
         (AtomicCounter named: self.doneSemName) increment
         ^nil
       ]
     // Engine may have been stopped by tearDown — skip post-workflow calls if dead
-    self.engine isAlive
-      ifTrue: [
-        result match: [
-          r :: ContinueAsNewRequest -> self.engine
+    self.engine isAlive ifTrue: [
+      result match: [
+        r :: ContinueAsNewRequest ->
+          self.engine
             continueAsNewWorkflow: self.workflowId
             workflowClass: self.workflow
             args: r args;
-          _ -> [
-            self.engine captureSnapshot: ctx workflowState forWorkflow: self.workflowId
-            self.engine completeWorkflow: self.workflowId result: result
-          ] value
-        ]
+        _ -> [
+          self.engine captureSnapshot: ctx workflowState forWorkflow: self.workflowId
+          self.engine completeWorkflow: self.workflowId result: result
+        ] value
       ]
+    ]
     (AtomicCounter named: self.doneSemName) increment
     nil
 
