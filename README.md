@@ -27,7 +27,7 @@ Activity subclass: OrderActivities
 /// Workflows are sequential code. The engine makes them durable.
 Workflow subclass: OrderWorkflow
 
-  run: order ctx: ctx =>
+  class run: order ctx: ctx =>
     // Each activity is recorded — on crash, replay skips completed steps
     inventory := ctx
       runActivity: OrderActivities
@@ -80,14 +80,13 @@ If the process crashes after step 3, the engine replays events 1-3 (skipping the
 - **Durable execution** — workflows survive crashes via event-sourced replay
 - **Activity retry** — exponential backoff with configurable retry policies
 - **Supervised worker pool** — activities run in isolated, supervised processes
-- **Signals** — send data to running workflows with buffered delivery at safe points
+- **Signals** — send data to running workflows; a signal sent before the workflow waits is kept
 - **Queries** — read workflow state without affecting execution
 - **Timers** — durable sleep that reconstructs remaining time on replay
 - **Child workflows** — fan-out/fan-in patterns with parent-close policies
 - **Continue-as-new** — reset event history for long-running workflows
 - **Versioning** — safe code changes for in-flight workflows
 - **Cancellation** — propagates through child workflows with cleanup hooks
-- **State snapshots** — replay optimization for long event histories
 - **File persistence** — append-only ETF event logs survive node restarts
 
 ## Try it in the REPL
@@ -150,9 +149,11 @@ AGENTS.md         Agent development guide
 
 ## Spec
 
-See [SPEC.md](SPEC.md) for the full specification covering all four phases:
+[SPEC.md](SPEC.md) is the contract for v0.3.0, the engine rewrite tracked in
+[BT-6645](https://linear.app/beamtalk/issue/BT-6645). It describes the engine being built,
+which differs from this release in places:
 
-- **Phase 0**: Proof of mechanism (event model, replay)
-- **Phase 1**: Core engine MVP (retry, pools, persistence, client API)
-- **Phase 2**: Signals, queries, timers, snapshots
-- **Phase 3**: Child workflows, sagas, cancellation, versioning
+- SPEC.md §12 lists every difference from v0.2.0 and the issue that makes the change. The
+  two that matter most today: an activity longer than 5 seconds fails, and activities of all
+  workflows run one at a time.
+- SPEC.md §13 lists what is not implemented, including task queues, sagas and metrics.
