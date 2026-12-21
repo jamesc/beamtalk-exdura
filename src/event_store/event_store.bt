@@ -4,15 +4,27 @@
 ///   exdura_executions — WorkflowExecution metadata, keyed by workflowId
 ///   exdura_events     — Event history lists, keyed by workflowId
 ///
-/// Events are also persisted to disk as ETF-encoded append-only files:
-///   {dataDir}/events/{workflow_id}.etf — one file per workflow
+/// Both are also persisted to disk as ETF:
+///   {dataDir}/events/{workflow_id}.etf — append-only history, one per workflow
+///   {dataDir}/executions/{workflow_id}.etf — the WorkflowExecution record,
+///     rewritten (write + rename) on every create and update
 ///   {dataDir}/snapshots/{workflow_id}.etf — latest state snapshot
+///
+/// The execution record is persisted beside the history rather than
+/// rebuilt from it: the file is the source of truth for the record, and
+/// the history for the events. A history with no record file (written
+/// before records were persisted) gets one rebuilt from its events once,
+/// on reload, via `WorkflowExecution fromLegacyHistory:events:`.
 ///
 /// Snapshots enable replay optimization: instead of replaying all events,
 /// the engine loads the latest snapshot and replays only subsequent events.
 ///
-/// On startup, existing event files are scanned and reloaded into ETS,
-/// so workflows survive node restarts.
+/// On startup, existing event and execution files are reloaded into ETS,
+/// so `getExecution:`, `listExecutions:` and `readEvents:fromSeq:` answer
+/// the same after a node restart as before it. An event file whose tail
+/// does not decode (a write cut short by a crash) keeps the events before
+/// the damage: the file is rewritten to that prefix, the original is kept
+/// as `{workflow_id}.etf.corrupt`, and a warning names the file.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -32,17 +44,80 @@ typed Actor subclass: EventStore
   /// Stops at the first term that does not decode (a truncated tail), keeping
   /// the events parsed before it.
   class parseEtfBinary: binary :: Binary -> List(ExduraEvent) =>
+    {events, _} := self parseEtfPrefix: binary
+    events
+
+  /// Parse consecutive ETF terms from a binary, answering
+  /// `{events, bytesUsed}`. `bytesUsed` is the length of the prefix that
+  /// decoded; it is less than `binary size` when the tail is damaged.
+  ///
+  /// ## Examples
+  /// ```beamtalk
+  /// {events, used} := EventStore parseEtfPrefix: content
+  /// used < content size   // => true when the tail did not decode
+  /// ```
+  class parseEtfPrefix: binary :: Binary -> Tuple =>
     totalSize := binary size
     offset := 0
     events := #()
     [offset < totalSize] whileTrue: [
       remaining := binary part: offset size: totalSize - offset
-      parseResult := [Binary deserializeWithUsed: remaining] on: Error do: [:e | ^events]
-      {dict, used} := parseResult
-      events := events add: (ExduraEvent new: dict)
-      offset := offset + used
+      parsed := [
+        {dict, used} := Binary deserializeWithUsed: remaining
+        {ExduraEvent new: dict, used}
+      ] on: Error do: [:e | nil]
+      parsed isNil ifTrue: [^{events, offset}]
+      {evt, n} := parsed
+      events := events add: evt
+      offset := offset + n
     ]
-    events
+    {events, offset}
+
+  /// Class-side `persistExecution:`, for use inside blocks during reload
+  /// where a send to the store itself would re-enter its own mailbox.
+  class persistExecution: execution :: WorkflowExecution dataDir: dataDir :: String -> Nil =>
+    wfId := execution workflowId
+    self
+      writeAtomically: dataDir ++ "/executions/{wfId}.etf"
+      contents: (Binary serialize: execution asStoredDictionary)
+      what: "execution record for {wfId}"
+
+  /// Write `binary` to `path` through `path.tmp` and a rename.
+  /// Raises naming `what` on failure.
+  class writeAtomically: path :: String contents: binary :: Binary what: what :: String -> Nil =>
+    tmp := path ++ ".tmp"
+    written := File writeBinary: tmp contents: binary
+    written isError
+      ifTrue: [Error signal: "Failed to write {what}: " ++ (written error) printString]
+    renamed := File rename: tmp to: path
+    renamed isError
+      ifTrue: [Error signal: "Failed to write {what}: " ++ (renamed error) printString]
+    nil
+
+  /// Handle an event file whose bytes from `used` on do not decode, as a
+  /// write cut short by a crash leaves it. Logs a warning naming the file,
+  /// keeps the whole original as `{path}.corrupt`, and rewrites `path` to
+  /// the `used` bytes that decoded, so events appended after the reload
+  /// are not stranded behind the damage on the next one.
+  ///
+  /// ## Examples
+  /// ```beamtalk
+  /// EventStore recoverDamagedEventFile: "data/events/wf-1.etf" content: bin used: 120
+  /// ```
+  class recoverDamagedEventFile: path :: String
+      content: content :: Binary
+      used: used :: Integer -> Nil =>
+    Logger
+      warning: "exdura: event file {path} has an undecodable tail at byte {used} of {content size}; keeping the {used} bytes before it"
+      metadata: #{#file => path, #offset => used, #size => content size}
+    [
+      File writeBinary: path ++ ".corrupt" contents: content
+      self
+        writeAtomically: path
+        contents: (content part: 0 size: used)
+        what: "repaired event file {path}"
+    ] on: Error do: [:e | Logger warning: "exdura: could not repair event file {path}: {e message}"]
+    nil
 
   initialize -> Nil =>
     uid := System uniqueId
@@ -64,6 +139,7 @@ typed Actor subclass: EventStore
   createExecution: execution :: WorkflowExecution -> WorkflowExecution =>
     wfId := execution workflowId
     (self.executions includesKey: wfId) ifTrue: [self error: "Execution already exists: {wfId}"]
+    self persistExecution: execution
     self.executions at: wfId put: execution
     execution
 
@@ -76,7 +152,9 @@ typed Actor subclass: EventStore
   getExecution: workflowId :: String -> WorkflowExecution | Nil =>
     self.executions at: workflowId
 
-  /// Update an execution's status and result. Raises if not found.
+  /// Update an execution's status and result, and persist the record.
+  /// A terminal status stamps `closedAt` (seconds); `#running` clears it.
+  /// Raises if not found.
   ///
   /// ## Examples
   /// ```beamtalk
@@ -89,7 +167,9 @@ typed Actor subclass: EventStore
       nil -> self error: "Execution not found: {workflowId}";
       e -> e
     ]
-    updated := (existing withStatus: status) withResult: result
+    closedAt := status =:= #running ifTrue: [nil] ifFalse: [Time nowMs div: 1000]
+    updated := existing withStatus: status |> withResult: result |> withClosedAt: closedAt
+    self persistExecution: updated
     self.executions at: workflowId put: updated
     updated
 
@@ -276,10 +356,11 @@ typed Actor subclass: EventStore
 
   // --- Private: Directory management ---
 
-  /// Ensure data/events/ and data/snapshots/ directories exist.
+  /// Ensure the events/, snapshots/ and executions/ directories exist.
   ensureDirectories -> Nil =>
-    File mkdirAll: self.dataDir ++ "/events"
-    File mkdirAll: self.dataDir ++ "/snapshots"
+    File mkdirAll: self.dataDir ++ "/events";
+      mkdirAll: self.dataDir ++ "/snapshots";
+      mkdirAll: self.dataDir ++ "/executions"
     nil
 
   /// Path to the ETF event file for a given workflow.
@@ -313,8 +394,62 @@ typed Actor subclass: EventStore
     ]
     nil
 
-  /// Scan the events directory and reload all event histories into ETS.
+  /// Write an execution record to its file. Writes a temporary file and
+  /// renames it over the old one, so a crash leaves the old or the new
+  /// record, never half of one.
+  persistExecution: execution :: WorkflowExecution -> Nil =>
+    EventStore persistExecution: execution dataDir: self.dataDir
+
+  /// Reload everything persisted under the data directory into ETS:
+  /// event histories first, then execution records, then a record rebuilt
+  /// from the history for any history that has none.
   reloadFromDisk -> Nil =>
+    self reloadEvents
+    self reloadExecutions
+    eventsTable := self.events
+    execTable := self.executions
+    dataDir := self.dataDir
+    eventsTable keys do: [:wfId |
+      (execTable includesKey: wfId) ifFalse: [
+        rebuilt := WorkflowExecution
+          fromLegacyHistory: wfId
+          events: (eventsTable at: wfId ifAbsent: [#()])
+        rebuilt isNil ifFalse: [
+          [EventStore persistExecution: rebuilt dataDir: dataDir]
+            on: Error
+            do: [:e |
+              Logger warning: "exdura: could not persist rebuilt execution record for {wfId}"
+            ]
+          execTable at: wfId put: rebuilt
+        ]
+      ]
+    ]
+    nil
+
+  /// Load every `{dataDir}/executions/*.etf` record into ETS. A file that
+  /// does not decode to a record is skipped with a warning naming it.
+  reloadExecutions -> Nil =>
+    dir := self.dataDir ++ "/executions"
+    execTable := self.executions
+    (File isDirectory: dir) ifFalse: [^nil]
+    listed := File listDirectory: dir
+    listed isError ifTrue: [^nil]
+    files := listed unwrap select: [:f | f endsWith: ".etf"]
+    files do: [:f |
+      path := dir ++ "/" ++ f
+      exec := [WorkflowExecution fromStoredBinary: (File readBinary: path) unwrap]
+        on: Error
+        do: [:e | nil]
+      exec isNil
+        ifTrue: [Logger warning: "exdura: skipping unreadable execution record {path}"]
+        ifFalse: [execTable at: exec workflowId put: exec]
+    ]
+    nil
+
+  /// Scan the events directory and reload all event histories into ETS.
+  /// A file whose tail does not decode keeps the events before it; see
+  /// `recoverDamagedEventFile:content:used:`.
+  reloadEvents -> Nil =>
     evDir := self.dataDir ++ "/events"
     eventsTable := self.events
     (File isDirectory: evDir) ifFalse: [^nil]
@@ -333,8 +468,11 @@ typed Actor subclass: EventStore
         content := readResult unwrap
         contentSize := content size
         contentSize > 0 ifTrue: [
-          events := EventStore parseEtfBinary: content
+          {events, used} := EventStore parseEtfPrefix: content
+          used < contentSize
+            ifTrue: [EventStore recoverDamagedEventFile: path content: content used: used]
           events isEmpty ifFalse: [eventsTable at: wfId put: events]
         ]
       ]
     ]
+    nil

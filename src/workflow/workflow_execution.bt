@@ -47,5 +47,116 @@ typed Value subclass: WorkflowExecution
       |> mapField: #startedAt
       |> mapField: #closedAt
 
+  /// Rebuild a record from `asStoredDictionary` output. Keys that are
+  /// missing keep their defaults.
+  ///
+  ///   WorkflowExecution fromStoredDictionary: #{#workflowId => "wf-1"}
+  ///   // => WorkflowExecution(wf-1 running)
+  class fromStoredDictionary: dict :: Dictionary -> WorkflowExecution =>
+    self new: dict
+
+  /// Decode an ETF binary holding `asStoredDictionary` output. Signals an
+  /// Error if it does not decode to a dictionary.
+  ///
+  ///   WorkflowExecution fromStoredBinary: (Binary serialize: exec asStoredDictionary)
+  ///   // => WorkflowExecution(wf-1 running)
+  class fromStoredBinary: content :: Binary -> WorkflowExecution =>
+    decoded := Binary deserialize: content
+    decoded match: [
+      d :: Dictionary -> self fromStoredDictionary: d;
+      _ -> Error signal: "execution record binary does not contain a dictionary"
+    ]
+
+  /// Derive a record from an event history alone.
+  ///
+  /// Only for histories written before execution records were persisted
+  /// beside them: `EventStore` calls it on reload when an event file has
+  /// no record file, then persists the result. The run is the one opened
+  /// by the last `WorkflowStarted` (earlier ones were continued-as-new).
+  /// The status is `#running` unless a later terminal event closes it;
+  /// result and closedAt mirror what `WorkflowEngine` stores on close.
+  /// `parentWorkflowId`, `runId` and `taskQueue` are not in those events,
+  /// so they take `nil`, the workflow id and `"default"`. Answers nil when
+  /// the history has no `WorkflowStarted`.
+  ///
+  ///   WorkflowExecution fromLegacyHistory: "wf-1" events: history
+  ///   // => WorkflowExecution(wf-1 completed)
+  class fromLegacyHistory: workflowId :: String
+      events: history :: List(ExduraEvent) -> WorkflowExecution | Nil =>
+    started := nil
+    tail := #()
+    history do: [:evt |
+      evt eventType =:= #WorkflowStarted
+        ifTrue: [
+          started := evt
+          tail := #()
+        ]
+        ifFalse: [tail := tail add: evt]
+    ]
+    started isNil ifTrue: [^nil]
+    payload := started payload
+    status := #running
+    result := nil
+    closedAt := nil
+    tail do: [:evt |
+      type := evt eventType
+      closes := #(#WorkflowCompleted, #WorkflowFailed, #WorkflowCancelled, #WorkflowContinuedAsNew)
+        includes: type
+      closes ifTrue: [
+        closedAt := evt timestamp
+        type =:= #WorkflowCompleted ifTrue: [
+          status := #completed
+          result := evt payload at: #result ifAbsent: [nil]
+        ]
+        type =:= #WorkflowFailed ifTrue: [
+          status := #failed
+          result := evt payload at: #error ifAbsent: [nil]
+        ]
+        type =:= #WorkflowCancelled ifTrue: [
+          status := #cancelled
+          result := "Workflow cancelled"
+        ]
+        type =:= #WorkflowContinuedAsNew ifTrue: [
+          status := #continued_as_new
+          result := nil
+        ]
+      ]
+    ]
+    self new: #{
+      #workflowId => workflowId,
+      #runId => workflowId,
+      #workflowType => (payload at: #workflowType ifAbsent: [""]),
+      #taskQueue => "default",
+      #args => (payload at: #args ifAbsent: [#()]),
+      #status => status,
+      #result => result,
+      #startedAt => started timestamp,
+      #closedAt => closedAt
+    }
+
+  /// The on-disk form of this record: a plain dictionary of every field.
+  ///
+  /// `EventStore` writes it to `{dataDir}/executions/{workflowId}.etf`. A
+  /// dictionary, not the Value itself, so a field added later reads back
+  /// with its default from files written before it existed.
+  ///
+  ///   (WorkflowExecution new: #{#workflowId => "wf-1"}) asStoredDictionary
+  ///   // => #{#workflowId => "wf-1", #status => #running, ...}
+  asStoredDictionary -> Dictionary =>
+    #{
+      #workflowId => self.workflowId,
+      #runId => self.runId,
+      #workflowType => self.workflowType,
+      #taskQueue => self.taskQueue,
+      #args => self.args,
+      #status => self.status,
+      #result => self.result,
+      #error => self.error,
+      #parentWorkflowId => self.parentWorkflowId,
+      #startedAt => self.startedAt,
+      #closedAt => self.closedAt,
+      #searchAttributes => self.searchAttributes
+    }
+
   /// Display as WorkflowExecution(order-123 running)
   printString -> String => "WorkflowExecution({self workflowId} {self status})"

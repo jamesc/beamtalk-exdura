@@ -50,7 +50,8 @@ TestCase subclass: ExecutionReloadTest
       #taskQueue => "orders",
       #args => #(7, "x"),
       #startedAt => 100
-    })
+    }
+    )
     self.store appendEvents: "wf-1" events: #(self startedEvent: "wf-1")
     self.store := self restart
     exec := self.store getExecution: "wf-1"
@@ -90,7 +91,8 @@ TestCase subclass: ExecutionReloadTest
       #workflowId => "wf-done",
       #workflowType => "OrderWorkflow",
       #startedAt => 100
-    })
+    }
+    )
     before := self.store updateExecution: "wf-done" status: #completed result: 42
     self deny: before closedAt isNil
     self.store := self restart
@@ -107,8 +109,11 @@ TestCase subclass: ExecutionReloadTest
     before := self.store listExecutions: #{}
     self.store := self restart
     after := self.store listExecutions: #{}
-    self assert: after size equals: 2
-    self assert: (after sort: [:x :y | x workflowId < y workflowId])
+    self
+      assert: after size
+      equals: 2
+    self
+      assert: (after sort: [:x :y | x workflowId < y workflowId])
       equals: (before sort: [:x :y | x workflowId < y workflowId])
     running := self.store listExecutions: #{#status => #running}
     self assert: (running collect: [:e | e workflowId]) equals: #("a")
@@ -130,7 +135,6 @@ TestCase subclass: ExecutionReloadTest
     self should: [self.store createExecution: exec] raise: #user_error
 
   // --- Histories written before execution records were persisted ---
-
   testLegacyHistoryWithoutTerminalEventReloadsAsRunning =>
     self
       writeEvent: "legacy-run"
@@ -207,7 +211,6 @@ TestCase subclass: ExecutionReloadTest
     self assert: (self.store readEvents: "no-start" fromSeq: 1) size equals: 1
 
   // --- Corrupt tails ---
-
   testParsePrefixReportsWhereDecodingStopped =>
     validBin := Binary serialize: #{
       #eventId => 1,
