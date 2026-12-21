@@ -58,6 +58,10 @@ typed Server subclass: ExecutionProcess
   state: body :: Pid | Nil = nil
   state: step :: WorkflowStep | Nil = nil
   state: inbox :: SignalInbox = SignalInbox new
+  state: queries :: QueryState = QueryState new
+  // Queries that came before `registerQueries:` was done, each
+  // `{name, caller}`; nil once it is.
+  state: heldQueries :: List(Tuple) | Nil = #()
   // Whether the history holds a CancelRequested. The run then closes
   // cancelled, even if the request is never delivered (SPEC.md §4.8).
   state: cancelRequested :: Boolean = false
@@ -179,7 +183,31 @@ typed Server subclass: ExecutionProcess
       )
       timeout: timeout
 
+  /// The body has run `registerQueries:`, so queries can be answered. Sent
+  /// with `!`.
+  ///
+  ///   execution queriesRegistered!
+  queriesRegistered -> Nil =>
+    held := self.heldQueries
+    self.heldQueries := nil
+    held isNil ifFalse: [held do: [:query | self answerHeld: query]]
+    nil
+
   // These are not steps, so they deliver nothing (SPEC.md §5.2).
+
+  /// Set a field of the query state.
+  ///
+  ///   self.execution setState: #status to: "pending"
+  setState: name :: Symbol to: value :: Object -> Nil =>
+    self.queries := self.queries set: name to: value
+    nil
+
+  /// Register the handler of a query, in place of an earlier one.
+  ///
+  ///   self.execution onQuery: "getStatus" do: [:snap | snap status]
+  onQuery: name :: String do: block :: QueryHandler -> Nil =>
+    self.queries := self.queries onQuery: name do: block
+    nil
 
   /// Set a workflow variable.
   ///
@@ -235,6 +263,19 @@ typed Server subclass: ExecutionProcess
   ///   execution cancel
   cancel -> Nil =>
     self.cancelRequested ifTrue: [nil] ifFalse: [self input: #CancelRequested payload: #{}]
+
+  /// Answer a query from the state as of the body's last `ctx` call. Raises
+  /// the errors of `QueryState answer:for:`.
+  ///
+  ///   execution query: "getStatus"   // => "pending"
+  query: name :: String -> Dynamic =>
+    self.heldQueries match: [
+      nil -> self.queries answer: name for: self.workflowId;
+      held -> [
+        self.heldQueries := held add: {name, self deferReply}
+        nil
+      ] value
+    ]
 
   // === From activity tasks ===
   //
@@ -371,7 +412,7 @@ typed Server subclass: ExecutionProcess
       ifFalse: [self record: type payload: payload]
     closing isNil ifFalse: [
       self stopActivity
-      self report
+      self registryProcess closed: self.record queries: self.queries!
       self stopWith: #normal
     ]
     nil
@@ -673,6 +714,14 @@ typed Server subclass: ExecutionProcess
       error :: Error -> error;
       other -> self errorOf: [Error signal: other message]
     ]
+
+  answerHeld: query :: Tuple -> Nil =>
+    {name, caller :: ReplyTo} := query
+    (Result tryDo: [self.queries answer: name for: self.workflowId]) match: [
+      Result ok: answer -> caller reply: answer;
+      Result error: e -> caller replyError: (self asError: e)
+    ]
+    nil
 
   // --- Private: activities ---
   dispatch: step :: ActivityStep -> Nil =>

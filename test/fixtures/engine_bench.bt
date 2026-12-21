@@ -15,7 +15,6 @@
 /// ```
 typed Value subclass: EngineBench
   field: name :: String
-  field: core :: ExduraCore
   field: table :: Symbol
 
   /// Start an engine on a new data directory. `name` must differ between
@@ -30,15 +29,36 @@ typed Value subclass: EngineBench
   class start: name :: String limit: limit :: Integer -> EngineBench =>
     table := "bench_{System uniqueId}" asAtom
     Ets new: table type: #set
-    self name: name core: (ScratchCore start: name limit: limit) table: table
+    (Ets named: table) at: #core put: (ScratchCore start: name limit: limit)
+    self name: name table: table
+
+  /// The engine. It is kept in the table, because a test may restart it.
+  ///
+  ///   bench core start: OrderWorkflow id: "wf-1" args: #()
+  core -> ExduraCore =>
+    core :: ExduraCore := (Ets named: self.table) at: #core
+    core
 
   /// Stop the engine.
   ///
   ///   bench stop
   stop -> Boolean =>
-    self.core stop
+    self core stop
     (Ets named: self.table) delete
     true
+
+  /// Stop the engine, and start it again on the same data directory.
+  /// Answers the new engine.
+  ///
+  ///   bench restart
+  restart -> ExduraCore =>
+    self core stop
+    core := ScratchCore
+      restart: self.name
+      limit: 10
+      dataDir: (ScratchCore storeOf: self.name) dataDir
+    (Ets named: self.table) at: #core put: core
+    core
 
   /// The input of a `ScriptedWorkflow` with these steps.
   ///
@@ -50,12 +70,12 @@ typed Value subclass: EngineBench
   ///
   ///   bench run: "wf-1" steps: #({#sleep, 5})
   run: id :: String steps: steps :: List -> String =>
-    self.core start: ScriptedWorkflow id: id args: #((self script: steps))
+    self core start: ScriptedWorkflow id: id args: #((self script: steps))
 
   /// Wait until an execution ends, and answer its record.
   ///
   ///   (bench await: "wf-1") status
-  await: id :: String -> ExecutionRecord => ScratchCore await: id in: self.core
+  await: id :: String -> ExecutionRecord => ScratchCore await: id in: self core
 
   /// The history of an execution, as it is on disk now.
   ///
@@ -111,7 +131,7 @@ typed Value subclass: EngineBench
   ///
   ///   bench processOf: "wf-1"
   processOf: id :: String -> ExecutionProcess =>
-    process :: ExecutionProcess := self.core registry processOf: id
+    process :: ExecutionProcess := self core registry processOf: id
     process
 
   /// Give `id` a history that begins with the start of a `ScriptedWorkflow`,
@@ -135,7 +155,7 @@ typed Value subclass: EngineBench
         #runToken => WorkflowId newRunToken
       }
     self write: id history: (events addFirst: started)
-    ScratchCore resume: id in: self.core named: self.name
+    ScratchCore resume: id in: self core named: self.name
 
   write: id :: String history: events :: List(ExduraEvent) -> List(ExduraEvent) =>
     (ScratchCore storeOf: self.name) append: id after: 0 events: events
@@ -148,7 +168,7 @@ typed Value subclass: EngineBench
   replay: id :: String as: copy :: String -> ExecutionRecord =>
     history := self history: id
     self write: copy history: (history take: history size - 1)
-    ScratchCore resume: copy in: self.core named: self.name
+    ScratchCore resume: copy in: self core named: self.name
     self await: copy
 
   /// Everything a replay must reproduce: how an execution ended, and the

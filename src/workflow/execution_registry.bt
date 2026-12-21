@@ -6,7 +6,8 @@
 ///
 /// It starts executions and answers for them, and never waits on one: an
 /// execution process reports by message, and `start:id:args:` answers its
-/// caller when that report comes. The records are a view of the histories,
+/// caller when that report comes. So it is with `recordOnceClosed:timeout:`.
+/// It runs no code of a workflow. The records are a view of the histories,
 /// read from disk when the registry starts.
 ///
 /// Reading them does not resume anything. An execution that was running
@@ -17,7 +18,7 @@
 /// registry start: OrderWorkflow id: "order-123" args: #(order)   // => "order-123"
 /// (registry getExecution: "order-123") status                    // => #running
 /// ```
-typed Actor subclass: ExecutionRegistry
+typed Server subclass: ExecutionRegistry
   state: store :: HistoryStore
   // The names of the registry itself, the pool and the supervisor.
   state: registry :: Symbol
@@ -92,8 +93,10 @@ typed Actor subclass: ExecutionRegistry
     child match: [
       Result ok: _ -> nil;
       Result error: e -> [
+        waiters := (self.entries at: key) waiters
         self.entries := self.entries removeKey: key
         starter replyError: e
+        waiters do: [:waiter | waiter caller replyError: e]
       ] value
     ]
     workflowId
@@ -119,6 +122,55 @@ typed Actor subclass: ExecutionRegistry
   ///   registry hasEnded: "order-123" process: process
   hasEnded: workflowId :: String process: process :: ExecutionProcess -> Boolean =>
     (self entryOf: workflowId) ended =:= process
+
+  /// The record of an execution once it is closed, which answers the caller
+  /// only then. A suspended execution is not closed. Raises a
+  /// `WaitTimeoutError` if `timeout`, milliseconds or `#infinity`, passes
+  /// first, and an `EventStoreError` if there is no such execution.
+  ///
+  /// Call it without a time limit, as `ExduraCore resultOf:timeout:` does.
+  ///
+  ///   registry recordOnceClosed: "order-123" timeout: 30000
+  recordOnceClosed: workflowId :: String timeout: timeout :: Timeout -> ExecutionRecord =>
+    entry := self entryOf: workflowId
+    entry record isClosed ifTrue: [^entry record]
+    deadline := timeout match: [
+      ms :: Integer -> (Time monotonic: #millisecond) + ms;
+      _ -> nil
+    ]
+    waiter := ResultWaiter caller: self deferReply token: Reference new deadline: deadline
+    self.entries := self.entries
+      at: (WorkflowId caseKey: workflowId)
+      put: (entry withWaiters: (entry waiters add: waiter))
+    self arm: waiter of: workflowId
+    entry record
+
+  /// The query state an execution closed with. Raises an `EventStoreError` if
+  /// the execution is not closed, or closed before the engine started
+  /// (SPEC.md §4.6).
+  ///
+  ///   (registry closedQueriesOf: "order-123") answer: "getStatus" for: "order-123"
+  closedQueriesOf: workflowId :: String -> QueryState =>
+    entry := self entryOf: workflowId
+    entry record isClosed ifFalse: [
+      EventStoreError
+        signal: "Workflow {workflowId} is not running"
+        reason: {#notRunning, workflowId}
+    ]
+    entry queries match: [
+      queries :: QueryState -> queries;
+      _ ->
+        EventStoreError
+          signal: "The query state of workflow {workflowId} is not available: it closed before the engine last started"
+          reason: {#queryStateNotAvailable, workflowId}
+    ]
+
+  /// The deadline of a waiter has come.
+  handleInfo: message :: Object -> Nil =>
+    message match: [
+      {#waiterDue, workflowId, token} -> self waiterDue: token of: workflowId;
+      _ -> nil
+    ]
 
   // === From execution processes ===
 
@@ -160,7 +212,18 @@ typed Actor subclass: ExecutionRegistry
         ifTrue: [updated withEnded: entry process |> withProcess: nil]
         ifFalse: [updated]
       )
+    record isClosed ifTrue: [self answerWaiters: key]
     nil
+
+  /// An execution closed with this query state. Sent with `!`, after the
+  /// closing event is stored.
+  ///
+  ///   registry closed: record queries: queries!
+  closed: record :: ExecutionRecord queries: queries :: QueryState -> Nil =>
+    key := WorkflowId caseKey: record workflowId
+    entry := self.entries at: key ifAbsent: [self entryFor: record]
+    self.entries := self.entries at: key put: (entry withQueries: queries)
+    self update: record
 
   /// An execution's process stops, and the execution stays open
   /// (SPEC.md §6.3). Sent with `!`. The crashes so far no longer count, so
@@ -194,6 +257,36 @@ typed Actor subclass: ExecutionRegistry
     nil
 
   // --- Private ---
+  answerWaiters: key :: String -> Nil =>
+    entry := self.entries at: key
+    self.entries := self.entries at: key put: (entry withWaiters: #())
+    entry waiters do: [:waiter | waiter caller reply: entry record]
+    nil
+
+  // One message can wait 2^32 - 1 ms at most, so a longer wait is armed again.
+  arm: waiter :: ResultWaiter of: workflowId :: String -> Nil =>
+    waiter deadline ifNotNil: [:deadline :: Integer |
+      left := deadline - (Time monotonic: #millisecond)
+      part := left > 4294967295 ifTrue: [4294967295] ifFalse: [left > 0 ifTrue: [left] ifFalse: [0]]
+      Timer send: {#waiterDue, workflowId, waiter token} to: self after: part
+    ]
+    nil
+
+  waiterDue: token :: Reference of: workflowId :: String -> Nil =>
+    key := WorkflowId caseKey: workflowId
+    entry := self.entries at: key ifAbsent: [^nil]
+    waiter := entry waiters detect: [:each | each token =:= token] ifNone: [^nil]
+    due :: Integer := waiter deadline
+    due > (Time monotonic: #millisecond) ifTrue: [^self arm: waiter of: workflowId]
+    self.entries := self.entries
+      at: key
+      put: (entry withWaiters: (entry waiters reject: [:each | each token =:= token]))
+    failure := Result
+      tryDo: [WaitTimeoutError signal: "Timed out waiting for workflow {workflowId} to close"]
+    error :: Error := failure error
+    waiter caller replyError: error
+    nil
+
   entryFor: record :: ExecutionRecord -> RegistryEntry =>
     RegistryEntry new: #{#record => record}
 

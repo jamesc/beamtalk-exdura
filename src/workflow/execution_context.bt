@@ -11,7 +11,7 @@
 /// next, raises a `CancellationError`. Steps after that run as usual, so that
 /// the body can clean up (SPEC.md §4.8).
 ///
-/// Queries, child workflows, continue-as-new, versions and recorded time are
+/// Child workflows, continue-as-new, versions and recorded time are
 /// not built yet.
 ///
 /// ## Examples
@@ -100,6 +100,22 @@ typed Value subclass: ExecutionContext
   waitForCondition: condition :: Block(Dictionary(Symbol, Dynamic), Object)
       timeout: timeout :: Timeout -> Dynamic =>
     self call: #waitForCondition:timeout: with: #(condition, (self checkTimeout: timeout))
+
+  // === Queries ===
+
+  /// Set a field of the query state. Answers nil.
+  ///
+  ///   ctx setState: #status to: "pending"
+  setState: name :: Symbol to: value :: Object -> Dynamic =>
+    self call: #setState:to: with: #(name, value)
+
+  /// Register the handler of a query. The block gets a snapshot that answers
+  /// each field of the query state by name, and must be pure
+  /// (SPEC.md §4.6). Answers nil.
+  ///
+  ///   ctx onQuery: "getStatus" do: [:snap | snap status]
+  onQuery: name :: String do: block :: QueryHandler -> Dynamic =>
+    self call: #onQuery:do: with: #(name, block)
 
   // --- Private ---
   call: selector :: Symbol with: args :: List -> Dynamic =>

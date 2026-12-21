@@ -1,0 +1,192 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Queries on the v0.3.0 engine (SPEC.md §4.6).
+typed TestCase subclass: ExecutionQueryTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "executionQueryTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  query: name :: String -> Dynamic => self engine core query: "wf-1" name: name
+
+  reasonOf: name :: String -> Object | Nil =>
+    ScratchStore reasonFrom: [self query: name]
+
+  // === While the workflow runs ===
+  testAQueryAnswersWhileTheBodyIsInAnyStep -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#activity, "a"}, {#state, #status, "slept"}, {#sleep, 3600000})
+    self engine awaitActivity: "a"
+    self assert: (self query: "status") equals: "new"
+    self engine open
+    self engine await: "wf-1" event: #TimerStarted
+    self assert: (self query: "status") equals: "slept"
+
+  // It answers from the last `ctx` call, not from the next one.
+  testAQueryAnswersWhileTheBodyComputes -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#state, #status, "held"}, {#hold, "a"}, {#state, #status, "done"})
+    self engine awaitHold: "a"
+    self assert: (self query: "status") equals: "held"
+    self engine release: "a"
+    self engine await: "wf-1"
+    self assert: (self query: "status") equals: "done"
+
+  testAQueryIsNotRecorded -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    self query: "status"
+    self engine core signal: "wf-1" name: "go" payload: 1
+    self engine await: "wf-1"
+    self query: "status"
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #SignalReceived, #WorkflowCompleted)
+
+  testAQueryRegisteredLaterIsAnswered -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        {#state, #count, 3},
+        {#query, "count", #count},
+        {#query, "status", #count},
+        {#hold, "a"}
+      )
+    self engine awaitHold: "a"
+    self assert: (self query: "count") equals: 3
+    // The later handler of a name takes the place of the earlier.
+    self assert: (self query: "status") equals: 3
+
+  // === Before registerQueries: is done ===
+  testAQueryWaitsUntilTheQueriesAreRegistered -> Nil =>
+    self withGate: [:gate :: Ets |
+      self openOnceHeld: gate
+      self assert: (self query: "status") equals: "ready"
+      self assert: (self query: "status") equals: "ready"
+    ]
+
+  testAHeldQueryIsAnsweredIfTheRegistrationFails -> Nil =>
+    self withGate: [:gate :: Ets |
+      gate at: #fail put: true
+      self openOnceHeld: gate
+      self assert: (self query: "status") equals: "half"
+      record := self engine await: "wf-1"
+      self assert: record status equals: #failed
+      self assert: record error equals: "cannot register"
+    ]
+
+  /// Start a `GatedQueriesWorkflow` for `block`.
+  withGate: block :: Block(Ets, Object) -> Nil =>
+    gate := Ets new: #gatedQueriesWorkflow type: #set
+    [
+      self engine core start: GatedQueriesWorkflow id: "wf-1" args: #()
+      ScratchCore waitFor: "registerQueries:" until: [gate includesKey: #entered]
+      block value: gate
+    ] ensure: [gate delete]
+    nil
+
+  /// Open the gate as soon as the execution holds a query back.
+  openOnceHeld: gate :: Ets -> Nil =>
+    process := self engine processOf: "wf-1"
+    (Erlang erlang) spawn_link: [
+      ScratchCore
+        waitFor: "the query to be held"
+        until: [
+          held :: List := process fieldAt: #heldQueries
+          held size =:= 1
+        ]
+      gate at: #open put: true
+    ]
+    nil
+
+  // === Errors ===
+  testAnUnknownQueryIsAnError -> Nil =>
+    self engine run: "wf-1" steps: #({#hold, "a"})
+    self engine awaitHold: "a"
+    self assert: (self reasonOf: "nope") equals: {#unknownQuery, "wf-1", "nope"}
+    self engine release: "a"
+    self engine await: "wf-1"
+    self assert: (self reasonOf: "nope") equals: {#unknownQuery, "wf-1", "nope"}
+
+  testAQueryThatRaisesHarmsNothing -> Nil =>
+    self engine run: "wf-1" steps: #({#query, "missing", #noSuchField}, {#signal, "go", #infinity})
+    process := self engine processOf: "wf-1"
+    ScratchCore
+      waitFor: "the query to be registered"
+      until: [(self reasonOf: "missing") =:= {#queryFailed, "wf-1", "missing"}]
+    self assert: (self reasonOf: "broken") equals: {#queryFailed, "wf-1", "broken"}
+    self assert: (self query: "status") equals: "new"
+    self assert: (self engine processOf: "wf-1") equals: process
+    self engine core signal: "wf-1" name: "go" payload: 1
+    self assert: (self engine await: "wf-1") status equals: #completed
+
+  testAQueryOfAnUnknownExecutionIsAnError -> Nil =>
+    self assert: (self reasonOf: "status") equals: {#unknownExecution, "wf-1"}
+
+  testAQueryOfASuspendedExecutionIsAnError -> Nil =>
+    fired := ScratchStore event: #TimerFired payload: #{#commandId => 9, #duration => 1}
+    self engine resume: "wf-1" steps: #({#sleep, 1}) after: #(fired)
+    self assert: (self reasonOf: "status") equals: {#notRunning, "wf-1"}
+
+  // === After the end ===
+  testAClosedExecutionAnswersFromItsLastState -> Nil =>
+    self engine run: "wf-1" steps: #({#state, #status, "last"}, {#fail, "boom"})
+    self assert: (self engine await: "wf-1") status equals: #failed
+    self assert: (self query: "status") equals: "last"
+    self assert: (self reasonOf: "broken") equals: {#queryFailed, "wf-1", "broken"}
+
+  // No query falls between the process and the registry.
+  testQueriesThatRaceWithTheEndAreAllAnswered -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    ids do: [:id | self engine run: id steps: #({#state, #status, "last"})]
+    ids do: [:id |
+      (1 to: 5) do: [:_ |
+        answer := self engine core query: id name: "status"
+        self assert: (#("new", "last") includes: answer)
+      ]
+    ]
+    ids do: [:id |
+      self engine await: id
+      self assert: (self engine core query: id name: "status") equals: "last"
+    ]
+
+  // === After a restart ===
+  testAReplayRebuildsTheQueryState -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        {#state, #status, "early"},
+        {#sleep, 1},
+        {#state, #status, "late"},
+        {#sleep, 3600000}
+      )
+    ScratchCore waitFor: "the second sleep" until: [(self engine history: "wf-1") size =:= 4]
+    self assert: (self query: "status") equals: "late"
+    crashed := self engine processOf: "wf-1"
+    crashed kill
+    ScratchCore
+      waitFor: "the execution to start again"
+      until: [(self engine processOf: "wf-1") =/= crashed]
+    ScratchCore
+      waitFor: "the replay"
+      until: [(self query: "status") =:= "late"]
+    self assert: (self engine history: "wf-1") size equals: 4
+
+  testTheStateOfAClosedExecutionIsLostInARestart -> Nil =>
+    self engine run: "wf-1" steps: #()
+    self engine await: "wf-1"
+    self assert: (self query: "status") equals: "new"
+    self engine restart
+    self assert: (self engine await: "wf-1") status equals: #completed
+    self assert: (self reasonOf: "status") equals: {#queryStateNotAvailable, "wf-1"}

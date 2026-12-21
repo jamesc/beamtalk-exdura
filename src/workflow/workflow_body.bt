@@ -1,7 +1,8 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Runs a workflow's `run:ctx:` and reports how it ended.
+/// Runs a workflow's `registerQueries:` and `run:ctx:`, and reports how the
+/// body ended.
 ///
 /// The execution process runs this in a process linked to itself
 /// (SPEC.md §7). If that process dies without a report, the execution process
@@ -21,7 +22,11 @@ typed Object subclass: WorkflowBody
       input: input :: Object
       for: execution :: ExecutionProcess -> Nil =>
     ctx := ExecutionContext execution: execution
-    outcome := Result tryDo: [workflowClass perform: #run:ctx: withArguments: #(input, ctx)]
+    outcome := Result tryDo: [
+      workflowClass perform: #registerQueries: withArguments: #(ctx)
+      execution queriesRegistered!
+      workflowClass perform: #run:ctx: withArguments: #(input, ctx)
+    ]
     outcome isOk
       ifTrue: [execution bodyReturned: outcome value!]
       ifFalse: [execution bodyFailed: outcome error message!]

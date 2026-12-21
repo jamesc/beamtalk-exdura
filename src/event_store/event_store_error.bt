@@ -21,6 +21,11 @@
 ///   the request was not recorded.
 /// - `{#outcomeUnknown, workflowId}`: the execution failed while it handled
 ///   the request, which may or may not be recorded (SPEC.md §4.5).
+/// - `{#unknownQuery, workflowId, name}`: the execution has no handler for
+///   that query.
+/// - `{#queryFailed, workflowId, name}`: the query's handler raised an error.
+/// - `{#queryStateNotAvailable, workflowId}`: the execution closed before the
+///   engine started, so its query state is gone (SPEC.md §4.6).
 /// - `{#wrongFormat, dataDir, found}`: the directory was not written by
 ///   v0.3.0. `found` is the value in `FORMAT`, or nil if there is none.
 /// - `{#eventTooLarge, bytes}`: an event does not fit in a frame.

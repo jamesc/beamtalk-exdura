@@ -6,7 +6,9 @@
 /// `process` is nil unless the execution is running. `starter` is the caller
 /// of `start:id:args:` until `WorkflowStarted` is stored. `crashes` are the
 /// monotonic times, in milliseconds, of the process's recent crashes. `ended`
-/// is the process that last closed or suspended the execution.
+/// is the process that last closed or suspended the execution. `waiters` are
+/// parked until the execution closes. `queries` is the query state it closed
+/// with, or nil if it is open or closed before the engine started.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -18,3 +20,5 @@ typed Value subclass: RegistryEntry
   field: starter :: ReplyTo | Nil = nil
   field: crashes :: List(Integer) = #()
   field: ended :: ExecutionProcess | Nil = nil
+  field: waiters :: List(ResultWaiter) = #()
+  field: queries :: QueryState | Nil = nil
