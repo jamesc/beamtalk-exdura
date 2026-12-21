@@ -11,8 +11,6 @@
 /// next, raises a `CancellationError`. Steps after that run as usual, so that
 /// the body can clean up (SPEC.md §4.8).
 ///
-/// Continue-as-new is not built yet.
-///
 /// ## Examples
 /// ```beamtalk
 /// Workflow subclass: OrderWorkflow
@@ -143,7 +141,7 @@ typed Value subclass: ExecutionContext
     ]
     childId :: String := self
       call: #startChild:args:policy:
-      with: #(workflowClass name asString, args, policy)
+      with: #(workflowClass name asString, (self checkArgs: args), policy)
     ChildExecutionHandle childWorkflowId: childId ctx: self
 
   /// Wait for a child to close, for `ChildExecutionHandle result:`.
@@ -151,6 +149,19 @@ typed Value subclass: ExecutionContext
   ///   ctx resultOfChild: handle childWorkflowId timeout: 30000
   resultOfChild: childId :: String timeout: timeout :: Timeout -> Dynamic =>
     self call: #waitForChild:timeout: with: #(childId, (self checkTimeout: timeout))
+
+  // === Continue-as-new ===
+
+  /// A request to go on as a new run, with these start arguments and an empty
+  /// history. It does nothing until the body answers it, as its last act
+  /// (SPEC.md §4.9). Raises if the arguments are not a List.
+  ///
+  /// Children of this run that still run are handled as at any other close.
+  /// Variables, and signals that no wait took, are not carried over.
+  ///
+  ///   nextCursor isNil ifTrue: ["done"] ifFalse: [ctx continueAsNew: #(nextCursor)]
+  continueAsNew: args :: List -> ContinueAsNewRequest =>
+    ContinueAsNewRequest args: (self checkArgs: args)
 
   // === Time and randomness ===
 
@@ -214,6 +225,12 @@ typed Value subclass: ExecutionContext
     timeout =:= #infinity ifTrue: [timeout] ifFalse: [self checkDelay: timeout]
 
   // Checked here, in the body, so that nothing is recorded for a bad value.
+  checkArgs: args :: Object -> List =>
+    args match: [
+      list :: List -> list;
+      _ -> self error: "Start arguments must be a List, not {args printString}"
+    ]
+
   checkDelay: delay :: Object -> Integer =>
     delay match: [
       ms :: Integer when: [ms >= 0] -> ms;

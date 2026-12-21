@@ -9,6 +9,8 @@
 /// is the process that last closed or suspended the execution. `waiters` are
 /// parked until the execution closes. `queries` is the query state it closed
 /// with, or nil if it is open or closed before the engine started.
+/// `parentCancelled` is nil until the execution's parent run closes, and then
+/// whether that run was cancelled.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -22,3 +24,4 @@ typed Value subclass: RegistryEntry
   field: ended :: ExecutionProcess | Nil = nil
   field: waiters :: List(ResultWaiter) = #()
   field: queries :: QueryState | Nil = nil
+  field: parentCancelled :: Boolean | Nil = nil

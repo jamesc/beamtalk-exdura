@@ -22,6 +22,8 @@
 ///   these steps, put its handle in `var`, and answer its workflow id.
 /// - `{#childOf, class, method, args}`: start a child of any class.
 /// - `{#result, var, timeout}`: wait for the result of that child.
+/// - `{#again, steps}`: continue as new with these steps. It must be the last
+///   step, and the body answers it instead of the list.
 /// - `{#hold, key}`: compute, outside any step, until the test releases it.
 /// - `{#fail, message}`: raise, uncaught.
 /// - `{#uncaught, step}`: take a step, and let its error leave the body.
@@ -44,11 +46,11 @@ Workflow subclass: ScriptedWorkflow
       onQuery: "broken" do: [:_snap | self error: "bad query"]
 
   /// Run the steps in order.
-  class run: input :: Object ctx: ctx :: WorkflowContext -> List =>
+  class run: input :: Object ctx: ctx :: WorkflowContext -> Object =>
     script :: Dictionary := input
     steps :: List(Tuple) := script at: #steps
     table :: Symbol := script at: #table
-    steps collect: [:step :: Tuple |
+    answers := steps collect: [:step :: Tuple |
       step match: [
         {#fail, message} -> self error: message;
         {#uncaught, inner} -> self take: inner ctx: ctx table: table;
@@ -57,6 +59,11 @@ Workflow subclass: ScriptedWorkflow
             on: Error
             do: [:e | {#raised, e class name, e message}]
       ]
+    ]
+    answers isEmpty ifTrue: [^answers]
+    answers last match: [
+      next :: ContinueAsNewRequest -> next;
+      _ -> answers
     ]
 
   class take: step :: Tuple ctx: ctx :: Dynamic table: table :: Symbol -> Object =>
@@ -87,6 +94,7 @@ Workflow subclass: ScriptedWorkflow
       ] value;
       {#childOf, class, method, args} ->
         (ctx startChildWorkflow: class method: method with: args) childWorkflowId;
+      {#again, nextSteps} -> ctx continueAsNew: #(#{#table => table, #steps => nextSteps});
       {#result, var, timeout} -> (ctx getVar: var) result: timeout;
       {#hold, key} -> self hold: key in: table
     ]
