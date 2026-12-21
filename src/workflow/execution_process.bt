@@ -16,7 +16,7 @@
 /// Replay and live execution share one path. Whatever happens is first
 /// recorded, and then acted on in `take:` or `deliver:`, which is also what a
 /// replay does with the recorded event. `unread` holds the events the body
-/// has not reached: at first the history to replay, later the signals that
+/// has not reached: at first the history to replay, later the inputs that
 /// arrive while the body computes, which its next step delivers. While the
 /// body is parked in `step`, `unread` is empty.
 ///
@@ -58,6 +58,9 @@ typed Server subclass: ExecutionProcess
   state: body :: Pid | Nil = nil
   state: step :: WorkflowStep | Nil = nil
   state: inbox :: SignalInbox = SignalInbox new
+  // Whether the history holds a CancelRequested. The run then closes
+  // cancelled, even if the request is never delivered (SPEC.md §4.8).
+  state: cancelRequested :: Boolean = false
 
   /// A crash is followed by a replay. A stop is final.
   ///
@@ -226,6 +229,13 @@ typed Server subclass: ExecutionProcess
   signal: name :: String payload: payload :: Object -> Nil =>
     self input: #SignalReceived payload: #{#signalName => name, #payload => payload}
 
+  /// Record a cancel request and answer its sender, as for a signal. A second
+  /// request is ignored.
+  ///
+  ///   execution cancel
+  cancel -> Nil =>
+    self.cancelRequested ifTrue: [nil] ifFalse: [self input: #CancelRequested payload: #{}]
+
   // === From activity tasks ===
   //
   // Each carries the token of its attempt. One whose attempt is no longer
@@ -334,6 +344,7 @@ typed Server subclass: ExecutionProcess
     ]
     self.lastEventId := events last eventId
     self.unread := events rest
+    self.cancelRequested := events anySatisfy: [:event | event eventType =:= #CancelRequested]
     self report
     // The last process may have died between the closing event and its report.
     self.record isClosed ifTrue: [self stopWith: #normal] ifFalse: [self startBody]
@@ -350,11 +361,15 @@ typed Server subclass: ExecutionProcess
       spawn_link: [WorkflowBody run: workflowClass input: input for: execution]
     nil
 
+  // A run that was asked to cancel closes cancelled, however its body ended.
   closeWith: type :: Symbol payload: payload :: Dictionary asked: asked :: String -> Nil =>
     self.body := nil
-    // Signals that no step delivered are never acted on (SPEC.md §5.2).
+    // Inputs that no step delivered are never acted on (SPEC.md §5.2).
     self.unread do: [:event | (self isInput: event) ifFalse: [^self mismatch: event asked: asked]]
-    (self record: type payload: payload) isNil ifFalse: [
+    closing := self.cancelRequested
+      ifTrue: [self record: #WorkflowCancelled payload: #{#workflowId => self.workflowId}]
+      ifFalse: [self record: type payload: payload]
+    closing isNil ifFalse: [
       self stopActivity
       self report
       self stopWith: #normal
@@ -594,6 +609,7 @@ typed Server subclass: ExecutionProcess
         nil
       ] value;
       event -> [
+        type =:= #CancelRequested ifTrue: [self.cancelRequested := true]
         sender reply: nil
         self.unread := self.unread add: event
         self catchUp
@@ -601,11 +617,16 @@ typed Server subclass: ExecutionProcess
     ]
 
   isInput: event :: ExduraEvent -> Boolean =>
-    event eventType =:= #SignalReceived
+    event eventType =:= #SignalReceived or: [event eventType =:= #CancelRequested]
 
   /// Act on a recorded input. Answers the error that it raises in the step
   /// where it is delivered, or nil.
   deliver: event :: ExduraEvent -> Error | Nil =>
+    event eventType =:= #CancelRequested
+      ifTrue: [self errorOf: [CancellationError signal: "Workflow cancelled"]]
+      ifFalse: [self deliverSignal: event]
+
+  deliverSignal: event :: ExduraEvent -> Error | Nil =>
     payload :: Dictionary(Dynamic, Dynamic) := event payload
     signal := Signal name: (payload at: #signalName) payload: (payload at: #payload)
     self.inbox := self.inbox keep: signal

@@ -17,6 +17,7 @@
 /// - `{#activity, key}`: run `GateActivity pass:`.
 /// - `{#hold, key}`: compute, outside any step, until the test releases it.
 /// - `{#fail, message}`: raise, uncaught.
+/// - `{#uncaught, step}`: take a step, and let its error leave the body.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -32,10 +33,14 @@ Workflow subclass: ScriptedWorkflow
     steps :: List(Tuple) := script at: #steps
     table :: Symbol := script at: #table
     steps collect: [:step :: Tuple |
-      (step at: 1) =:= #fail ifTrue: [self error: (step at: 2)]
-      [self take: step ctx: ctx table: table]
-        on: Error
-        do: [:e | {#raised, e class name, e message}]
+      step match: [
+        {#fail, message} -> self error: message;
+        {#uncaught, inner} -> self take: inner ctx: ctx table: table;
+        _ ->
+          [self take: step ctx: ctx table: table]
+            on: Error
+            do: [:e | {#raised, e class name, e message}]
+      ]
     ]
 
   class take: step :: Tuple ctx: ctx :: Dynamic table: table :: Symbol -> Object =>

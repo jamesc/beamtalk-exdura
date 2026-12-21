@@ -7,6 +7,10 @@
 /// answers when the step's outcome is known, however long that takes. The
 /// methods run in the body's process.
 ///
+/// Once the execution is asked to cancel, the step the body is in, or enters
+/// next, raises a `CancellationError`. Steps after that run as usual, so that
+/// the body can clean up (SPEC.md §4.8).
+///
 /// Queries, child workflows, continue-as-new, versions and recorded time are
 /// not built yet.
 ///
