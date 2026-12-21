@@ -5,7 +5,9 @@
 ///   exdura_events     — Event history lists, keyed by workflowId
 ///
 /// Both are also persisted to disk as ETF:
-///   {dataDir}/events/{workflow_id}.etf — append-only history, one per workflow
+///   {dataDir}/events/{workflow_id}.etf — append-only history of the
+///     current run, one per workflow; continue-as-new swaps in a new file
+///     (`startNewRun:events:`) and keeps the previous run as `*.run`
 ///   {dataDir}/executions/{workflow_id}.etf — the WorkflowExecution record,
 ///     rewritten (write + rename) on every create and update
 ///   {dataDir}/snapshots/{workflow_id}.etf — latest state snapshot
@@ -78,6 +80,18 @@ typed Actor subclass: EventStore
     ]
     {events, offset}
 
+  /// Encode events as consecutive ETF terms, the on-disk event file format.
+  class encodeEvents: evts :: List(ExduraEvent) -> Binary =>
+    bins := evts collect: [:evt |
+      Binary serialize: #{
+        #eventId => evt eventId,
+        #eventType => evt eventType,
+        #timestamp => evt timestamp,
+        #payload => evt payload
+      }
+    ]
+    Binary fromIolist: bins
+
   /// Class-side `persistExecution:`, for use inside blocks during reload
   /// where a send to the store itself would re-enter its own mailbox.
   class persistExecution: execution :: WorkflowExecution dataDir: dataDir :: String -> Nil =>
@@ -88,17 +102,39 @@ typed Actor subclass: EventStore
       what: "execution record for {wfId}"
 
   /// Write `binary` to `path` through `path.tmp` and a rename, so a
-  /// process crash mid-write leaves the old file in place. There is no
-  /// fsync, so this does not cover a power loss. Raises naming `what` on
-  /// failure.
+  /// process crash mid-write leaves the old file in place. The temporary
+  /// file is fsynced before the rename (see `syncFile:`), so a power loss
+  /// cannot leave a renamed file whose contents never reached the disk. The
+  /// directory is not fsynced, so the rename itself may be lost; the old
+  /// file then remains. The fsync runs inside the store actor and adds
+  /// disk latency to every record write.
+  /// Raises naming `what` on failure.
   class writeAtomically: path :: String contents: binary :: Binary what: what :: String -> Nil =>
     tmp := path ++ ".tmp"
     written := File writeBinary: tmp contents: binary
     written isError
       ifTrue: [Error signal: "Failed to write {what}: " ++ (written error) printString]
+    self syncFile: tmp what: what
     renamed := File rename: tmp to: path
     renamed isError
       ifTrue: [Error signal: "Failed to write {what}: " ++ (renamed error) printString]
+    nil
+
+  /// Flush `path` to stable storage (fsync). Raises naming `what` if the
+  /// file cannot be opened or synced.
+  ///
+  ///   EventStore syncFile: "data/events/wf-1.etf.tmp" what: "event file"
+  class syncFile: path :: String what: what :: String -> Nil =>
+    opened := Erlang file open: path with: #(#append, #raw)
+    fd := opened match: [
+      Result ok: handle -> handle;
+      Result error: reason -> self error: "Failed to sync {what}: {reason printString}"
+    ]
+    synced := Erlang file sync: fd
+    Erlang file close: fd
+    (synced isKindOf: Result) ifTrue: [
+      synced isError ifTrue: [self error: "Failed to sync {what}: " ++ (synced error) printString]
+    ]
     nil
 
   /// Handle an event file whose bytes from `used` on do not decode, as a
@@ -289,8 +325,9 @@ typed Actor subclass: EventStore
 
   /// Clear the event history for a workflow (ETS only, preserves disk files).
   ///
-  /// Used by continue-as-new to reset the in-memory event history before
-  /// starting a fresh execution. The old events remain on disk for auditing.
+  /// This leaves the event file holding the cleared events, so it is not
+  /// safe for a workflow that goes on appending: use `startNewRun:events:`,
+  /// which keeps the file and ETS in step.
   ///
   /// ## Examples
   /// ```beamtalk
@@ -298,6 +335,58 @@ typed Actor subclass: EventStore
   /// ```
   clearEvents: workflowId :: String -> Nil =>
     self.events at: workflowId put: #()
+
+  /// Replace a workflow's history with a new run's first events, on disk
+  /// and in ETS, as continue-as-new does. The new run's events are
+  /// numbered from 1 and written to `{workflow_id}.etf.tmp`, fsynced, and
+  /// renamed over the event file, so a crash leaves either the whole old
+  /// run or the whole new one. The old run's history is first copied to
+  /// `{workflow_id}.etf.{ms}-{id}.run` for auditing (never pruned); it does not end in `.etf`,
+  /// so a reload skips it. Call this before updating the execution record:
+  /// a crash in between then leaves a `#running` record over the new run's
+  /// history, never a closed record over a history with no closing event.
+  /// Returns the stamped events.
+  ///
+  /// ## Examples
+  /// ```beamtalk
+  /// store startNewRun: "wf-1" events: #(ExduraEvent new: #{#eventType => #WorkflowStarted})
+  /// // => #(ExduraEvent(eventId: 1, ...))
+  /// ```
+  startNewRun: workflowId :: String events: newEvents :: List(ExduraEvent) -> List(ExduraEvent) =>
+    path := self eventFilePath: workflowId
+    nextId := 0
+    stamped := newEvents collect: [:e |
+      nextId := nextId + 1
+      e withEventId: nextId
+    ]
+    // The old run's snapshot indexes the old history, and the new run
+    // restarts at eventId 1. Drop it before the swap: a snapshot is only an
+    // optimisation, so a crash after this leaves replay starting from event
+    // 1, while a crash after the swap with the snapshot still there would
+    // resume the new run from the old run's state.
+    snapshotPath := self snapshotFilePath: workflowId
+    (File isFile: snapshotPath) ifTrue: [
+      dropped := Erlang file delete: snapshotPath
+      ((dropped isKindOf: Result) and: [dropped isError]) ifTrue: [
+        self error: "Failed to drop the old snapshot of {workflowId}: "
+          ++ (dropped error) printString
+      ]
+    ]
+    old := File readBinary: path
+    (old isError not and: [old unwrap size > 0]) ifTrue: [
+      archive := "{path}.{Time nowMs}-{System uniqueId}.run"
+      archived := File writeBinary: archive contents: old unwrap
+      archived isError ifTrue: [
+        self error: "Failed to archive previous run of {workflowId}: "
+          ++ (archived error) printString
+      ]
+    ]
+    EventStore
+      writeAtomically: path
+      contents: (EventStore encodeEvents: stamped)
+      what: "event file for {workflowId}"
+    self.events at: workflowId put: stamped
+    stamped
 
   // --- Snapshot persistence ---
 
@@ -447,15 +536,7 @@ typed Actor subclass: EventStore
   persistEvents: workflowId :: String events: evts :: List(ExduraEvent) -> Nil =>
     evts isEmpty ifTrue: [^nil]
     path := self eventFilePath: workflowId
-    bins := evts collect: [:evt |
-      Binary serialize: #{
-        #eventId => evt eventId,
-        #eventType => evt eventType,
-        #timestamp => evt timestamp,
-        #payload => evt payload
-      }
-    ]
-    combined := Binary fromIolist: bins
+    combined := EventStore encodeEvents: evts
     // Append to file (create if missing)
     result := File appendBinary: path contents: combined
     result isError ifTrue: [
