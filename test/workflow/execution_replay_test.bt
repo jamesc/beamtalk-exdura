@@ -129,7 +129,7 @@ typed TestCase subclass: ExecutionReplayTest
     self given: #(
       self started: CatchingWorkflow input: "new",
       self scheduled: "PoolTestActivities" selector: #crashIt: args: #("old") options: #{},
-      ScratchStore event: #ActivityTimedOut payload: #{#commandId => 2}
+      ScratchStore event: #ActivityTimedOut payload: #{#commandId => 2, #reason => #timeout}
     )
     self assert: (self resume: "wf-1") result equals: "caught: Activity timed out"
 

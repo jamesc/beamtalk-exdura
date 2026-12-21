@@ -404,7 +404,7 @@ typed Server subclass: ExecutionProcess
             self
               finish: step
               event: #ActivityTimedOut
-              payload: #{#commandId => step commandId}
+              payload: #{#commandId => step commandId, #reason => #timeout}
               outcome: ActivityOutcome timedOut
           ]
       ] value;

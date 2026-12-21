@@ -265,7 +265,7 @@ typed TestCase subclass: ExduraCoreTest
       equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityTimedOut, #WorkflowFailed)
     self
       assert: (events at: 3) payload
-      equals: #{#commandId => 2}
+      equals: #{#commandId => 2, #reason => #timeout}
     ScratchCore waitFor: "the task to be gone" until: [self tasks count =:= 0]
 
   testAnAttemptThatTimesOutIsRetried -> Nil =>
