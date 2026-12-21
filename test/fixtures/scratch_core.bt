@@ -1,0 +1,80 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Test-only helpers for tests of the v0.3.0 engine.
+///
+/// ## Examples
+/// ```beamtalk
+/// core := ScratchCore start: "my-test" limit: 10
+/// core start: PassthroughWorkflow id: "wf-1" args: #(5)
+/// (ScratchCore await: "wf-1" in: core) status   // => #completed
+/// ```
+typed Object subclass: ScratchCore
+
+  /// Start an engine on a new data directory. `name` must differ between
+  /// test classes, which run at the same time.
+  ///
+  ///   ScratchCore start: "my-test" limit: 10
+  class start: name :: String limit: limit :: Integer -> ExduraCore =>
+    self restart: name limit: limit dataDir: (ScratchStore freshDirectory: name)
+
+  /// Start an engine on an existing data directory.
+  ///
+  ///   ScratchCore restart: "my-test" limit: 10 dataDir: dir
+  class restart: name :: String limit: limit :: Integer dataDir: dataDir :: String -> ExduraCore =>
+    ExduraCore start: #{
+      #dataDir => dataDir,
+      #name => name asAtom,
+      #maxConcurrentActivities => limit
+    }
+
+  /// The store of an engine started here.
+  ///
+  ///   ScratchCore storeOf: "my-test"
+  class storeOf: name :: String -> HistoryStore =>
+    HistoryStore dataDir: "_build/bt-test-tmp/{name}"
+
+  /// Run an execution from a history that was put on disk before the engine
+  /// started, and answer its process once the engine knows of it. This stands
+  /// in for the recovery at node start.
+  ///
+  ///   ScratchCore resume: "wf-1" in: core named: "my-test"
+  class resume: workflowId :: String
+      in: core :: ExduraCore
+      named: name :: String -> ExecutionProcess =>
+    supervisor := (ExecutionSupervisor named: "{name}Executions" asAtom) unwrap
+    process := (supervisor startChild: #{
+      #workflowId => workflowId,
+      #store => (self storeOf: name),
+      #registry => "{name}Registry" asAtom,
+      #pool => "{name}Pool" asAtom
+    }
+    ) unwrap
+    ScratchCore
+      waitFor: "{workflowId} to be known"
+      until: [(Result tryDo: [core getExecution: workflowId]) isOk]
+    process
+
+  /// Wait until an execution is closed or suspended, and answer its record.
+  ///
+  ///   ScratchCore await: "wf-1" in: core
+  class await: workflowId :: String in: core :: ExduraCore -> ExecutionRecord =>
+    self
+      waitFor: "{workflowId} to end"
+      until: [
+        record := core getExecution: workflowId
+        record isClosed or: [record suspended notNil]
+      ]
+    core getExecution: workflowId
+
+  /// Evaluate `condition` every few milliseconds until it is true. Fails
+  /// after 10 seconds.
+  ///
+  ///   ScratchCore waitFor: "the task to start" until: [count > 0]
+  class waitFor: what :: String until: condition :: Block(Boolean) -> Nil =>
+    deadline := Time nowMs + 10000
+    [condition value] whileFalse: [
+      Time nowMs > deadline ifTrue: [self error: "Timed out waiting for {what}"]
+      Timer sleep: 5
+    ]
+    nil

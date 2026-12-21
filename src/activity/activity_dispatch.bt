@@ -1,0 +1,26 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// One attempt of one activity, on its way to a worker process.
+///
+/// `token` is unique to the attempt. The worker sends it back with the
+/// outcome, and `owner` accepts an outcome only for its current token, so an
+/// attempt that was given up can never complete a step (SPEC.md §7).
+///
+/// The class is given by name, because that is what a history holds.
+///
+/// ## Examples
+/// ```beamtalk
+/// ActivityDispatch
+///   token: Reference new
+///   owner: execution
+///   activityClass: "OrderActivities"
+///   selector: #reserveInventory:
+///   args: #(order)
+/// ```
+typed Value subclass: ActivityDispatch
+  field: token :: Reference
+  field: owner :: ExecutionProcess
+  field: activityClass :: String
+  field: selector :: Symbol
+  field: args :: List

@@ -1,0 +1,63 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Admits activities, at most `limit` at once, and queues the rest in the
+/// order they came (SPEC.md §7).
+///
+/// It only starts tasks and hears that they ended. It never waits for one,
+/// and an outcome goes from the task straight to its execution process.
+///
+/// ## Examples
+/// ```beamtalk
+/// pool dispatch: aDispatch!
+/// ```
+typed Server subclass: ActivityPool
+  state: limit :: Integer = 10
+  // The registered name of the ActivityTaskSupervisor.
+  state: tasks :: Symbol
+  // The monitors of the running tasks.
+  state: running :: Set(Reference) = Set new
+  state: waiting :: Queue(ActivityDispatch) = Queue new
+
+  /// Run an attempt as soon as there is room for it. Send it with `!`.
+  ///
+  ///   pool dispatch: aDispatch!
+  dispatch: job :: ActivityDispatch -> Nil =>
+    self.waiting := self.waiting enqueue: job
+    self admit
+
+  /// A task ended, so there is room for another.
+  handleInfo: message :: Object -> Nil =>
+    message match: [
+      {#DOWN, monitor, #process, _, _} -> [
+        self.running := self.running remove: monitor
+        self admit
+      ] value;
+      _ -> nil
+    ]
+
+  // --- Private ---
+  admit -> Nil =>
+    [self.running size < self.limit and: [self.waiting isEmpty not]] whileTrue: [
+      {job, rest} := self.waiting dequeue
+      self.waiting := rest
+      self start: job
+    ]
+    nil
+
+  /// Start a task. An owner that died while it was queued needs none.
+  start: job :: ActivityDispatch -> Nil =>
+    job owner isAlive ifFalse: [^nil]
+    tasks := (ActivityTaskSupervisor named: self.tasks) unwrap
+    (tasks startChild: #{#dispatch => job}) match: [
+      Result ok: task -> self.running := self.running add: task monitor;
+      Result error: e -> self reject: job because: e
+    ]
+    nil
+
+  reject: job :: ActivityDispatch because: e :: Error -> Nil =>
+    job owner
+      activityFailed: job token
+      error: "Could not start the activity: {e message}"
+      errorClass: e class name asString!
+    nil

@@ -21,8 +21,8 @@
 ///   although its history could not be appended to (§6.3).
 ///
 /// An operation that fails raises an `EventStoreError`. An append that
-/// raised may or may not have reached the file; the owner must stop
-/// appending, and read the history again before it goes on.
+/// raised may or may not have reached the file, and may have left a torn
+/// tail; the owner must stop appending, and call `repair:` before it goes on.
 ///
 /// ## Examples
 /// ```beamtalk

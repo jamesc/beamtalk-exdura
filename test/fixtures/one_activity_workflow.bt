@@ -1,0 +1,22 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Runs the one activity that its input describes, and answers its result.
+///
+/// ## Examples
+/// ```beamtalk
+/// core start: OneActivityWorkflow id: "wf-1" args: #(
+///   #{#activity => PoolTestActivities, #method => #doubleIt:, #with => #(5)}
+/// )
+/// ```
+Workflow subclass: OneActivityWorkflow
+
+  /// Run `#method` of the class `#activity` with the arguments `#with` and,
+  /// if they are given, `#options`.
+  class run: input :: Object ctx: ctx :: WorkflowContext -> Object =>
+    step :: Dictionary := input
+    ctx
+      runActivity: (step at: #activity)
+      method: (step at: #method)
+      with: (step at: #with)
+      options: (step at: #options ifAbsent: [#{}])

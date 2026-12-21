@@ -1,0 +1,59 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// How activity options are read and checked (SPEC.md §4.2).
+typed TestCase subclass: ActivityOptionsTest
+
+  policy: policy :: Dictionary -> ActivityOptions =>
+    ActivityOptions fromDictionary: #{#retryPolicy => policy}
+
+  testNoOptionsMeanOneAttemptAndNoTimeout -> Nil =>
+    options := ActivityOptions fromDictionary: #{}
+    self assert: options startToCloseTimeout isNil
+    self deny: (options retriesAfter: 1 errorClass: "Error")
+
+  testAPolicyWithoutMaximumAttemptsRetriesWithoutLimit -> Nil =>
+    options := self policy: #{#initialInterval => 500}
+    self assert: (options retriesAfter: 1 errorClass: "Error")
+    self assert: (options retriesAfter: 100000 errorClass: "Error")
+    self assert: (options retriesAfter: 100000 errorClass: nil)
+
+  testMaximumAttemptsCountsTheFirstAttempt -> Nil =>
+    options := self policy: #{#maximumAttempts => 3}
+    self assert: (options retriesAfter: 2 errorClass: "Error")
+    self deny: (options retriesAfter: 3 errorClass: "Error")
+
+  testNonRetryableErrorsMatchByClassName -> Nil =>
+    #("NonRetryableError", #NonRetryableError) do: [:name |
+      options := self policy: #{#nonRetryableErrors => #(name)}
+      self deny: (options retriesAfter: 1 errorClass: "NonRetryableError")
+      self assert: (options retriesAfter: 1 errorClass: "Error")
+    ]
+
+  testTheBackoffGrowsUpToTheMaximum -> Nil =>
+    defaults := self policy: #{}
+    self
+      assert: ((1 to: 3) asList collect: [:n | defaults backoffAfter: n])
+      equals: #(1000, 2000, 4000)
+    capped := self policy: #{
+      #initialInterval => 10,
+      #backoffCoefficient => 3,
+      #maximumInterval => 50
+    }
+    self assert: ((1 to: 4) asList collect: [:n | capped backoffAfter: n]) equals: #(10, 30, 50, 50)
+
+  testAnOptionThatIsNotAllowedIsAnError -> Nil =>
+    #(
+      #{#startToCloseTimeOut => 5},
+      #{#startToCloseTimeout => 0},
+      #{#startToCloseTimeout => "5"},
+      #{#retryPolicy => 3},
+      #{#retryPolicy => #{#maxAttempts => 3}},
+      #{#retryPolicy => #{#maximumAttempts => -1}},
+      #{#retryPolicy => #{#initialInterval => 1.5}},
+      #{#retryPolicy => #{#backoffCoefficient => "2"}},
+      #{#retryPolicy => #{#nonRetryableErrors => "Error"}}
+    )
+      do: [:options |
+        self assert: (Result tryDo: [ActivityOptions fromDictionary: options]) isError
+      ]

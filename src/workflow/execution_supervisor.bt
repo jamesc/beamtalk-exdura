@@ -1,0 +1,21 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Supervises the `ExecutionProcess`es of one `ExduraCore`.
+///
+/// A crashed execution process is started again, and replays. The registry
+/// suspends an execution whose process keeps crashing (SPEC.md §7), which
+/// is what stops a restart loop. The limit here is so high because it is
+/// shared by all executions: reaching it would take the healthy ones down.
+///
+/// ## Examples
+/// ```beamtalk
+/// executions startChild: #{#workflowId => "wf-1", ...}
+/// ```
+typed DynamicSupervisor(ExecutionProcess) subclass: ExecutionSupervisor
+
+  childClass -> Class => ExecutionProcess
+
+  maxRestarts -> Integer => 1000000
+
+  restartWindow -> Integer => 1

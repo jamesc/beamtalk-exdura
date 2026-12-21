@@ -1,0 +1,28 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Reported when a replay finds that the workflow code no longer matches the
+/// history (SPEC.md §6.3).
+///
+/// It is never raised in a workflow body. The engine logs it and suspends
+/// the execution with its message, and the history stays as it was.
+///
+/// ## Examples
+/// ```beamtalk
+/// (NonDeterminismError
+///   describe: "wf-1"
+///   eventId: 2
+///   recorded: "OrderActivities>>chargePayment:"
+///   asked: "OrderActivities>>refund:")
+/// ```
+typed Error subclass: NonDeterminismError
+
+  /// The text of the report: the workflow id, the event id, what was
+  /// recorded there, and what the code asked for.
+  ///
+  ///   NonDeterminismError describe: "wf-1" eventId: 2 recorded: "a" asked: "b"
+  class describe: workflowId :: String
+      eventId: eventId :: Integer
+      recorded: recorded :: String
+      asked: asked :: String -> String =>
+    "NonDeterminismError: replay of {workflowId} does not match its history at event {eventId}: recorded {recorded}, but the workflow code asked for {asked}"

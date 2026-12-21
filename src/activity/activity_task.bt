@@ -1,0 +1,51 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The process that runs one attempt of one activity (SPEC.md §4.2).
+///
+/// It is linked to the execution process that dispatched it, so it dies with
+/// that process, and it reports to it by message. It reports its start from
+/// `initialize`, before it links: any later death then reaches the execution
+/// process as an exit, after the start.
+///
+/// ## Examples
+/// ```beamtalk
+/// tasks startChild: #{#dispatch => aDispatch}
+/// ```
+typed Actor subclass: ActivityTask
+  state: dispatch :: ActivityDispatch
+
+  /// An attempt is never restarted by a supervisor. Its execution process
+  /// decides whether there is another one.
+  ///
+  ///   ActivityTask supervisionPolicy   // => #temporary
+  class supervisionPolicy -> RestartStrategy => #temporary
+
+  initialize -> Nil =>
+    owner := self.dispatch owner
+    owner activityStarted: self.dispatch token task: self pid!
+    (Erlang erlang) link: owner pid
+    self continueWith: #run
+    nil
+
+  /// Run the activity, report how it ended, and stop.
+  ///
+  ///   self continueWith: #run
+  run -> Nil =>
+    job := self.dispatch
+    outcome := Result
+      tryDo: [(self find: job activityClass) perform: job selector withArguments: #(job args)]
+    outcome isOk
+      ifTrue: [job owner activityCompleted: job token result: outcome value!]
+      ifFalse: [
+        e := outcome error
+        job owner activityFailed: job token error: e message errorClass: e class name asString!
+      ]
+    self stopWith: #normal
+    nil
+
+  // --- Private ---
+  find: name :: String -> Class =>
+    found := Beamtalk classNamed: name
+    found isNil ifTrue: [self error: "Activity class {name} not found"]
+    found

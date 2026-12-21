@@ -1,0 +1,91 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The options of `ExduraCore start:`.
+type CoreOptions = #{#dataDir => String, ?#maxConcurrentActivities => Integer, ?#name => Symbol}
+
+/// The v0.3.0 engine: one process per execution, with activities in worker
+/// processes (SPEC.md §7).
+///
+/// It is a supervision tree of its own, apart from `ExduraSupervisor`, which
+/// still runs the v0.2.0 engine and is still what `ExduraClient` uses. The
+/// two share no process, no name and no data directory. Starting this tree
+/// is how a caller chooses the new engine.
+///
+/// If one of its four children crashes, all four are started again, as when
+/// the node starts: each depends on state the others hold. An execution
+/// process or an activity that crashes is not such a child, and affects
+/// only itself.
+///
+/// ## Examples
+/// ```beamtalk
+/// core := ExduraCore start: #{#dataDir => "data", #maxConcurrentActivities => 10}
+/// core start: OrderWorkflow id: "order-123" args: #(order)
+/// (core getExecution: "order-123") status   // => #running
+/// core stop
+/// ```
+typed Supervisor subclass: ExduraCore
+
+  /// Open the data directory and start the engine.
+  ///
+  /// `#maxConcurrentActivities` is 10 if it is not given. `#name` is the
+  /// prefix of the registered names; give each engine on a node its own.
+  /// Raises an `EventStoreError` if the data directory is not one of
+  /// v0.3.0 (SPEC.md §9).
+  ///
+  ///   ExduraCore start: #{#dataDir => "data"}
+  class start: options :: CoreOptions -> ExduraCore =>
+    limit := options at: #maxConcurrentActivities ifAbsent: [10]
+    ((limit isKindOf: Integer) and: [limit > 0])
+      ifFalse: [self error: "#maxConcurrentActivities must be a positive Integer"]
+    self spawnWith: #{
+      #store => (HistoryStore openAt: (options at: #dataDir)),
+      #limit => limit,
+      #name => (options at: #name ifAbsent: [#exduraCore])
+    }
+
+  strategy -> Symbol => #oneForAll
+
+  childSpecs -> List(SupervisionSpec) =>
+    registry := ExecutionRegistry supervisionSpec
+      withName: (self nameOf: "Registry")
+      withRestart: #permanent
+      withArgs: #{
+        #store => (self args at: #store),
+        #registry => (self nameOf: "Registry"),
+        #pool => (self nameOf: "Pool"),
+        #executions => (self nameOf: "Executions")
+      }
+    tasks := ActivityTaskSupervisor supervisionSpec withName: (self nameOf: "Tasks")
+    pool := ActivityPool supervisionSpec
+      withName: (self nameOf: "Pool")
+      withRestart: #permanent
+      withArgs: #{#limit => (self args at: #limit), #tasks => (self nameOf: "Tasks")}
+    executions := ExecutionSupervisor supervisionSpec withName: (self nameOf: "Executions")
+    #(registry, tasks, pool, executions)
+
+  /// Start an execution, and answer its id once it is stored. See
+  /// `ExecutionRegistry start:id:args:`.
+  ///
+  ///   core start: OrderWorkflow id: "order-123" args: #(order)   // => "order-123"
+  start: workflowClass :: Workflow class id: workflowId :: String args: args :: List -> String =>
+    self registry
+      perform: #start:id:args:
+      withArguments: #(workflowClass, workflowId, args)
+      timeout: #infinity
+
+  /// The record of an execution. Raises an `EventStoreError` if there is
+  /// none.
+  ///
+  ///   (core getExecution: "order-123") status   // => #completed
+  getExecution: workflowId :: String -> ExecutionRecord =>
+    self registry perform: #getExecution: withArguments: #(workflowId) timeout: #infinity
+
+  /// The registry of this engine.
+  ///
+  ///   core registry processOf: "order-123"
+  registry -> ExecutionRegistry =>
+    (ExecutionRegistry named: (self nameOf: "Registry")) unwrap
+
+  // --- Private ---
+  nameOf: part :: String -> Symbol => "{self args at: #name}{part}" asAtom
