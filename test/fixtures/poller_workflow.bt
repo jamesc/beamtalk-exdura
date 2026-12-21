@@ -7,7 +7,10 @@
 ///   // Workflow completes with "done"
 Workflow subclass: PollerWorkflow
 
-  class run: cursor :: Object ctx: ctx :: WorkflowContext -> String =>
-    result :: Dictionary := ctx runActivity: BatchActivities method: #fetchBatch: with: #(cursor)
+  class run: cursor :: Object ctx: ctx :: WorkflowContext -> String | ContinueAsNewRequest =>
+    result :: Dictionary(Symbol, Object) := ctx
+      runActivity: BatchActivities
+      method: #fetchBatch:
+      with: #(cursor)
     nextCursor := result at: #nextCursor
     nextCursor isNil ifTrue: ["done"] ifFalse: [ctx continueAsNew: #(nextCursor)]

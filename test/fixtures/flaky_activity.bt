@@ -19,7 +19,7 @@ Activity subclass: FlakyActivity
   /// ```beamtalk
   /// FlakyActivity doWork: #(#{#key => "test", #failCount => 2})
   /// ```
-  class doWork: args :: List -> Dictionary(Symbol, Object) =>
+  class doWork: args :: List(Dictionary(Symbol, Object)) -> Dictionary(Symbol, Object) =>
     dict := args at: 1
     key := dict at: #key
     failCount := dict at: #failCount

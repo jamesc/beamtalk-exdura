@@ -78,7 +78,7 @@ TestCase subclass: EventStorePersistenceTest
     self.store appendEvents: "wf-etf-valid" events: #(evt)
     // Read the file back and verify contents
     content := (File readBinary: (self.testDir ++ "/events/wf-etf-valid.etf")) unwrap
-    dict :: Dictionary := Binary deserialize: content
+    dict :: Dictionary(Symbol, Object) := Binary deserialize: content
 
     self assert: (dict at: #eventId) equals: 1
 
@@ -86,7 +86,11 @@ TestCase subclass: EventStorePersistenceTest
 
     self assert: (dict at: #timestamp) equals: 12345
 
-    self assert: ((dict at: #payload) at: #key) equals: "value"
+    payload := (dict at: #payload) match: [
+      p :: Dictionary -> p;
+      _ -> self error: "persisted payload is not a Dictionary"
+    ]
+    self assert: (payload at: #key) equals: "value"
 
   testMultipleEventsInSingleFile =>
     // Append multiple events and verify they're all in the same file

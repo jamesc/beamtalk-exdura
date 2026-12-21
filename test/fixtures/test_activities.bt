@@ -14,7 +14,7 @@ Activity subclass: TestActivities
   /// ```beamtalk
   /// TestActivities doubleIt: #(5)   // => 10
   /// ```
-  class doubleIt: args :: List -> Integer =>
+  class doubleIt: args :: List(Integer) -> Integer =>
     n := args at: 1
     n * 2
 
@@ -24,6 +24,6 @@ Activity subclass: TestActivities
   /// ```beamtalk
   /// TestActivities addNumbers: #(#{#a => 3, #b => 4})   // => 7
   /// ```
-  class addNumbers: args :: List -> Integer =>
+  class addNumbers: args :: List(Dictionary(Symbol, Integer)) -> Integer =>
     dict := args at: 1
     (dict at: #a) + (dict at: #b)
