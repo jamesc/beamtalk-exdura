@@ -12,9 +12,14 @@
 ///
 /// The execution record is persisted beside the history rather than
 /// rebuilt from it: the file is the source of truth for the record, and
-/// the history for the events. A history with no record file (written
-/// before records were persisted) gets one rebuilt from its events once,
-/// on reload, via `WorkflowExecution fromLegacyHistory:events:`.
+/// the history for the events. On reload, a history with no record file
+/// (written before records were persisted, or whose record file did not
+/// decode) gets one rebuilt from its events, and a `#running` record whose
+/// history already ends in a terminal event is closed to match; see
+/// `EventStore reconcile:history:`.
+///
+/// Every per-workflow path is built from the workflow id, so ids with a
+/// path separator, NUL, `.` or `..` are rejected (`isSafeWorkflowId:`).
 ///
 /// Snapshots enable replay optimization: instead of replaying all events,
 /// the engine loads the latest snapshot and replays only subsequent events.
@@ -23,8 +28,8 @@
 /// so `getExecution:`, `listExecutions:` and `readEvents:fromSeq:` answer
 /// the same after a node restart as before it. An event file whose tail
 /// does not decode (a write cut short by a crash) keeps the events before
-/// the damage: the file is rewritten to that prefix, the original is kept
-/// as `{workflow_id}.etf.corrupt`, and a warning names the file.
+/// the damage: the original is copied to `{workflow_id}.etf.{ms}.corrupt`,
+/// the file is rewritten to that prefix, and a warning names the file.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -82,8 +87,10 @@ typed Actor subclass: EventStore
       contents: (Binary serialize: execution asStoredDictionary)
       what: "execution record for {wfId}"
 
-  /// Write `binary` to `path` through `path.tmp` and a rename.
-  /// Raises naming `what` on failure.
+  /// Write `binary` to `path` through `path.tmp` and a rename, so a
+  /// process crash mid-write leaves the old file in place. There is no
+  /// fsync, so this does not cover a power loss. Raises naming `what` on
+  /// failure.
   class writeAtomically: path :: String contents: binary :: Binary what: what :: String -> Nil =>
     tmp := path ++ ".tmp"
     written := File writeBinary: tmp contents: binary
@@ -96,9 +103,10 @@ typed Actor subclass: EventStore
 
   /// Handle an event file whose bytes from `used` on do not decode, as a
   /// write cut short by a crash leaves it. Logs a warning naming the file,
-  /// keeps the whole original as `{path}.corrupt`, and rewrites `path` to
-  /// the `used` bytes that decoded, so events appended after the reload
-  /// are not stranded behind the damage on the next one.
+  /// copies the whole original to `{path}.{ms}.corrupt`, and only once
+  /// that copy is written rewrites `path` to the `used` bytes that
+  /// decoded, so events appended after the reload are not stranded behind
+  /// the damage on the next one. If the copy fails, `path` is left as it is.
   ///
   /// ## Examples
   /// ```beamtalk
@@ -110,14 +118,64 @@ typed Actor subclass: EventStore
     Logger
       warning: "exdura: event file {path} has an undecodable tail at byte {used} of {content size}; keeping the {used} bytes before it"
       metadata: #{#file => path, #offset => used, #size => content size}
+    backup := self corruptCopyPath: path
+    copied := File writeBinary: backup contents: content
+    copied isError ifTrue: [
+      Logger warning: "exdura: could not copy damaged event file {path} to {backup}; leaving it unrepaired"
+      ^nil
+    ]
     [
-      File writeBinary: path ++ ".corrupt" contents: content
       self
         writeAtomically: path
         contents: (content part: 0 size: used)
         what: "repaired event file {path}"
     ] on: Error do: [:e | Logger warning: "exdura: could not repair event file {path}: {e message}"]
     nil
+
+  /// A fresh name to keep a damaged copy of `path` under, so a later
+  /// recovery does not overwrite an earlier one. It does not end in `.etf`,
+  /// so reloads skip it.
+  ///
+  ///   EventStore corruptCopyPath: "data/events/wf-1.etf"
+  ///   // => "data/events/wf-1.etf.1797887654780.corrupt"
+  class corruptCopyPath: path :: String -> String =>
+    "{path}.{Time nowMs}.corrupt"
+
+  /// True when `workflowId` is safe to use as a file name under the data
+  /// directory: not empty, not `.` or `..`, and free of path separators and
+  /// NUL. Workflow ids can come from HTTP requests, and every per-workflow
+  /// file path is built from one.
+  ///
+  ///   EventStore isSafeWorkflowId: "order-1"        // => true
+  ///   EventStore isSafeWorkflowId: "../events/x"    // => false
+  class isSafeWorkflowId: workflowId :: String -> Boolean =>
+    workflowId isEmpty ifTrue: [^false]
+    (workflowId =:= "." or: [workflowId =:= ".."]) ifTrue: [^false]
+    nul := Erlang erlang list_to_binary: #(0)
+    backslash := Erlang erlang list_to_binary: #(92)
+    #("/", backslash, nul) allSatisfy: [:bad | (workflowId includesSubstring: bad) not]
+
+  /// The record to keep for a workflow, given its stored record (if any)
+  /// and the one derived from its history (if any).
+  ///
+  /// - No stored record (history written before records were persisted,
+  ///   or the record file was unreadable): the derived one.
+  /// - Stored `#running` but the current run's history ends closed (a
+  ///   crash between the engine's terminal `appendEvents:` and its
+  ///   `updateExecution:`): the stored record with the derived status,
+  ///   result and closedAt.
+  /// - Otherwise the stored record; it is the source of truth.
+  ///
+  ///   EventStore reconcile: runningRecord history: completedDerived
+  ///   // => runningRecord withStatus: #completed ...
+  class reconcile: stored :: WorkflowExecution | Nil
+      history: derived :: WorkflowExecution | Nil -> WorkflowExecution | Nil =>
+    derived isNil ifTrue: [^stored]
+    stored isNil ifTrue: [^derived]
+    (stored status =:= #running and: [(derived status =:= #running) not]) ifFalse: [^stored]
+    stored withStatus: derived status
+      |> withResult: derived result
+      |> withClosedAt: derived closedAt
 
   initialize -> Nil =>
     uid := System uniqueId
@@ -138,6 +196,7 @@ typed Actor subclass: EventStore
   /// ```
   createExecution: execution :: WorkflowExecution -> WorkflowExecution =>
     wfId := execution workflowId
+    self requireSafeWorkflowId: wfId
     (self.executions includesKey: wfId) ifTrue: [self error: "Execution already exists: {wfId}"]
     self persistExecution: execution
     self.executions at: wfId put: execution
@@ -204,6 +263,7 @@ typed Actor subclass: EventStore
   /// // => #(ExduraEvent(eventId: 1, ...))
   /// ```
   appendEvents: workflowId :: String events: newEvents :: List(ExduraEvent) -> List(ExduraEvent) =>
+    self requireSafeWorkflowId: workflowId
     existing := self.events at: workflowId ifAbsent: [#()]
     nextId := existing size
     stampedEvents := newEvents collect: [:e |
@@ -363,12 +423,21 @@ typed Actor subclass: EventStore
       mkdirAll: self.dataDir ++ "/executions"
     nil
 
+  /// Raise unless `workflowId` passes `EventStore isSafeWorkflowId:`.
+  requireSafeWorkflowId: workflowId :: String -> Nil =>
+    (EventStore isSafeWorkflowId: workflowId) ifFalse: [
+      self error: "Invalid workflowId {workflowId printString}: it names a file under the data directory"
+    ]
+    nil
+
   /// Path to the ETF event file for a given workflow.
   eventFilePath: workflowId :: String -> String =>
+    self requireSafeWorkflowId: workflowId
     self.dataDir ++ "/events/{workflowId}.etf"
 
   /// Path to the ETF snapshot file for a given workflow.
   snapshotFilePath: workflowId :: String -> String =>
+    self requireSafeWorkflowId: workflowId
     self.dataDir ++ "/snapshots/{workflowId}.etf"
 
   // --- Private: File I/O ---
@@ -394,15 +463,14 @@ typed Actor subclass: EventStore
     ]
     nil
 
-  /// Write an execution record to its file. Writes a temporary file and
-  /// renames it over the old one, so a crash leaves the old or the new
-  /// record, never half of one.
+  /// Write an execution record to its file, through a temporary file and
+  /// a rename (see `writeAtomically:contents:what:`).
   persistExecution: execution :: WorkflowExecution -> Nil =>
     EventStore persistExecution: execution dataDir: self.dataDir
 
   /// Reload everything persisted under the data directory into ETS:
-  /// event histories first, then execution records, then a record rebuilt
-  /// from the history for any history that has none.
+  /// event histories first, then execution records, then a pass over the
+  /// histories with `reconcile:history:`.
   reloadFromDisk -> Nil =>
     self reloadEvents
     self reloadExecutions
@@ -410,18 +478,18 @@ typed Actor subclass: EventStore
     execTable := self.executions
     dataDir := self.dataDir
     eventsTable keys do: [:wfId |
-      (execTable includesKey: wfId) ifFalse: [
-        rebuilt := WorkflowExecution
-          fromLegacyHistory: wfId
-          events: (eventsTable at: wfId ifAbsent: [#()])
-        rebuilt isNil ifFalse: [
-          [EventStore persistExecution: rebuilt dataDir: dataDir]
-            on: Error
-            do: [:e |
-              Logger warning: "exdura: could not persist rebuilt execution record for {wfId}"
-            ]
-          execTable at: wfId put: rebuilt
-        ]
+      stored := execTable at: wfId
+      history := eventsTable at: wfId ifAbsent: [#()]
+      fixed := EventStore
+        reconcile: stored
+        history: (WorkflowExecution fromLegacyHistory: wfId events: history)
+      (fixed notNil and: [(fixed =:= stored) not]) ifTrue: [
+        [EventStore persistExecution: fixed dataDir: dataDir]
+          on: Error
+          do: [:e |
+            Logger warning: "exdura: could not persist reconciled execution record for {wfId}: {e message}"
+          ]
+        execTable at: wfId put: fixed
       ]
     ]
     nil
@@ -441,7 +509,13 @@ typed Actor subclass: EventStore
         on: Error
         do: [:e | nil]
       exec isNil
-        ifTrue: [Logger warning: "exdura: skipping unreadable execution record {path}"]
+        ifTrue: [
+          backup := EventStore corruptCopyPath: path
+          File rename: path to: backup
+          Logger
+            warning: "exdura: unreadable execution record {path}, moved to {backup}"
+            metadata: #{#file => path}
+        ]
         ifFalse: [execTable at: exec workflowId put: exec]
     ]
     nil

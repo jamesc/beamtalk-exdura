@@ -34,6 +34,11 @@ TestCase subclass: ExecutionReloadTest
     path := self.dataDir ++ "/events/{workflowId}.etf"
     File appendBinary: path contents: (Binary serialize: evtDict)
 
+  /// Names of the `.corrupt` copies of `name` kept in `subdir`.
+  corruptCopiesIn: subdir :: String of: name :: String -> List =>
+    files := (File listDirectory: self.dataDir ++ subdir) unwrap
+    files select: [:f | (f startsWith: name ++ ".") and: [f endsWith: ".corrupt"]]
+
   startedEvent: workflowId :: String -> ExduraEvent =>
     ExduraEvent new: #{
       #eventType => #WorkflowStarted,
@@ -242,7 +247,7 @@ TestCase subclass: ExecutionReloadTest
     events := self.store readEvents: "wf-trunc" fromSeq: 1
     self assert: events size equals: 1
     // The damaged original is kept aside for inspection.
-    self assert: (File isFile: path ++ ".corrupt")
+    self assert: (self corruptCopiesIn: "/events" of: "wf-trunc.etf") size equals: 1
     // A new event appended after the reload is readable after the next restart.
     self.store
       appendEvents: "wf-trunc"
@@ -251,3 +256,115 @@ TestCase subclass: ExecutionReloadTest
     reloaded := self.store readEvents: "wf-trunc" fromSeq: 1
     self assert: (reloaded collect: [:e | e eventId]) equals: #(1, 2)
     self assert: (self.store getExecution: "wf-trunc") status equals: #running
+
+  testSecondRecoveryKeepsTheFirstCorruptCopy =>
+    File mkdirAll: self.dataDir ++ "/events"
+    path := self.dataDir ++ "/events/wf-twice.etf"
+    valid := Binary serialize: #{
+      #eventId => 1,
+      #eventType => #WorkflowStarted,
+      #timestamp => 100,
+      #payload => #{}
+    }
+    garbage := Erlang erlang list_to_binary: #(131, 116, 0)
+    EventStore
+      recoverDamagedEventFile: path
+      content: (Binary fromIolist: #(valid, garbage))
+      used: valid size
+    Erlang timer sleep: 2
+    EventStore
+      recoverDamagedEventFile: path
+      content: (Binary fromIolist: #(valid, garbage))
+      used: valid size
+    self assert: (self corruptCopiesIn: "/events" of: "wf-twice.etf") size equals: 2
+    self assert: (File readBinary: path) unwrap equals: valid
+
+  // --- Reconciling a record with its history ---
+  testRunningRecordOverClosedHistoryReloadsClosed =>
+    // A crash between the engine's terminal appendEvents: and its
+    // updateExecution: leaves this on disk.
+    self.store := EventStore spawnWith: #{#dataDir => self.dataDir}
+    self.store createExecution: (WorkflowExecution new: #{
+      #workflowId => "wf-gap",
+      #workflowType => "OrderWorkflow",
+      #parentWorkflowId => "parent-1",
+      #startedAt => 100
+    }
+    )
+    self.store
+      appendEvents: "wf-gap"
+      events: #(
+        self startedEvent: "wf-gap",
+        ExduraEvent new: #{
+          #eventType => #WorkflowCompleted,
+          #timestamp => 150,
+          #payload => #{#result => 9}
+        }
+      )
+    self.store := self restart
+    exec := self.store getExecution: "wf-gap"
+    self assert: exec status equals: #completed
+    self assert: exec result equals: 9
+    self assert: exec closedAt equals: 150
+    // Fields the history does not carry come from the stored record.
+    self assert: exec parentWorkflowId equals: "parent-1"
+
+  testClosedRecordIsNotReopenedByHistory =>
+    self.store := EventStore spawnWith: #{#dataDir => self.dataDir}
+    self.store createExecution: (WorkflowExecution new: #{#workflowId => "wf-closed"})
+    self.store appendEvents: "wf-closed" events: #(self startedEvent: "wf-closed")
+    before := self.store
+      updateExecution: "wf-closed"
+      status: #cancelled
+      result: "Cancelled by parent workflow"
+    self.store := self restart
+    self assert: (self.store getExecution: "wf-closed") equals: before
+
+  testUnreadableRecordIsKeptAsideAndRebuilt =>
+    self.store := EventStore spawnWith: #{#dataDir => self.dataDir}
+    self.store createExecution: (WorkflowExecution new: #{#workflowId => "wf-bad"})
+    self.store appendEvents: "wf-bad" events: #(self startedEvent: "wf-bad")
+    self.store destroy
+    self.store stop
+    self.store := nil
+    File writeAll: self.dataDir ++ "/executions/wf-bad.etf" contents: "not ETF"
+    self.store := EventStore spawnWith: #{#dataDir => self.dataDir}
+    self assert: (self corruptCopiesIn: "/executions" of: "wf-bad.etf") size equals: 1
+    exec := self.store getExecution: "wf-bad"
+    self assert: exec status equals: #running
+    self assert: exec workflowType equals: "OrderWorkflow"
+
+  // --- Workflow ids name files ---
+  testSafeWorkflowIds =>
+    self assert: (EventStore isSafeWorkflowId: "order-1")
+    self assert: (EventStore isSafeWorkflowId: "a.b_c:d e")
+    self deny: (EventStore isSafeWorkflowId: "")
+    self deny: (EventStore isSafeWorkflowId: ".")
+    self deny: (EventStore isSafeWorkflowId: "..")
+    self deny: (EventStore isSafeWorkflowId: "../events/victim")
+    self deny: (EventStore isSafeWorkflowId: "a/b")
+    backslash :: String := Erlang erlang list_to_binary: #(97, 92, 98)
+    self deny: (EventStore isSafeWorkflowId: backslash)
+    nul :: String := Erlang erlang list_to_binary: #(97, 0, 98)
+    self deny: (EventStore isSafeWorkflowId: nul)
+
+  testTraversalIdIsRejectedAndWritesNothing =>
+    self.store := EventStore spawnWith: #{#dataDir => self.dataDir}
+    self.store createExecution: (WorkflowExecution new: #{#workflowId => "victim"})
+    self.store appendEvents: "victim" events: #(self startedEvent: "victim")
+    victimPath := self.dataDir ++ "/events/victim.etf"
+    victimBefore := (File readBinary: victimPath) unwrap
+    self
+      should: [
+        self.store createExecution: (WorkflowExecution new: #{#workflowId => "../events/victim"})
+      ]
+      raise: #user_error
+    self
+      should: [self.store appendEvents: "../escape" events: #(self startedEvent: "x")]
+      raise: #user_error
+    self
+      should: [self.store hasSnapshot: "../escape"]
+      raise: #user_error
+    self assert: (File readBinary: victimPath) unwrap equals: victimBefore
+    self deny: (File isFile: self.dataDir ++ "/escape.etf")
+    self assert: (self.store getExecution: "../events/victim") isNil

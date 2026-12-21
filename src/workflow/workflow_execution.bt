@@ -47,31 +47,25 @@ typed Value subclass: WorkflowExecution
       |> mapField: #startedAt
       |> mapField: #closedAt
 
-  /// Rebuild a record from `asStoredDictionary` output. Keys that are
-  /// missing keep their defaults.
-  ///
-  ///   WorkflowExecution fromStoredDictionary: #{#workflowId => "wf-1"}
-  ///   // => WorkflowExecution(wf-1 running)
-  class fromStoredDictionary: dict :: Dictionary -> WorkflowExecution =>
-    self new: dict
-
-  /// Decode an ETF binary holding `asStoredDictionary` output. Signals an
-  /// Error if it does not decode to a dictionary.
+  /// Decode an ETF binary holding `asStoredDictionary` output. Keys that
+  /// are missing keep their defaults. Signals an Error if it does not
+  /// decode to a dictionary.
   ///
   ///   WorkflowExecution fromStoredBinary: (Binary serialize: exec asStoredDictionary)
   ///   // => WorkflowExecution(wf-1 running)
   class fromStoredBinary: content :: Binary -> WorkflowExecution =>
     decoded := Binary deserialize: content
     decoded match: [
-      d :: Dictionary -> self fromStoredDictionary: d;
+      d :: Dictionary -> self new: d;
       _ -> Error signal: "execution record binary does not contain a dictionary"
     ]
 
   /// Derive a record from an event history alone.
   ///
-  /// Only for histories written before execution records were persisted
-  /// beside them: `EventStore` calls it on reload when an event file has
-  /// no record file, then persists the result. The run is the one opened
+  /// `EventStore` calls it on reload (see `EventStore reconcile:history:`)
+  /// for a history with no record file, written before execution records
+  /// were persisted beside it, and to close a `#running` record whose
+  /// history already ends in a terminal event. The run is the one opened
   /// by the last `WorkflowStarted` (earlier ones were continued-as-new).
   /// The status is `#running` unless a later terminal event closes it;
   /// result and closedAt mirror what `WorkflowEngine` stores on close.
