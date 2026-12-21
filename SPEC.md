@@ -196,12 +196,13 @@ Workflow subclass: ApprovalWorkflow
 
 Rules:
 
-1. A signal is recorded when it arrives, and acted on when it is delivered (§5.2). Its
-   handler, if one is registered for its name at the moment of delivery, runs exactly once
-   per recorded `SignalReceived`, at delivery. If an append fails (§9), `signal:` raises a
-   structured "outcome unknown" error, distinct from "not running": the signal may or may not
-   have been recorded. A caller that retries may record it twice, and then the handler runs
-   twice.
+1. A signal is recorded when it arrives, and acted on when it is delivered (§5.2). Its handler,
+   if one is registered for its name at the moment of delivery, runs exactly once per recorded
+   `SignalReceived` that is delivered, at delivery. A signal recorded after the body's last step
+   is never delivered (§5.2), and its handler does not run. If an append fails (§9), `signal:`
+   raises a structured "outcome unknown" error, distinct from "not running": the signal may or
+   may not have been recorded. A caller that retries may record it twice, and then the handler
+   runs twice.
 2. A signal with no handler is kept until a `waitForSignal:` for its name consumes it.
    Running a handler does not consume the signal.
 3. A signal sent before the body waits is not lost: it is delivered at the body's next step.
@@ -265,10 +266,12 @@ reads. It never repairs or deletes a file, because the file's own execution proc
 writing it at that moment. Torn tails are repaired, and files with no complete frame deleted,
 only while no process of that execution runs: at node start, before any execution process
 starts, and when a suspended execution is resumed (§9). After that repair, an id with no
-registration and no history counts as no execution, and the parent starts the child. A child
-that has a history is resumed from it, not started again. An existing execution with that id can
-only be this run's child, because the id contains the run token. The parent never raises
-"already running" for its own child, and never restarts a child that has a history.
+registration, no history and no `.cancelled` marker counts as no execution, and the parent
+starts the child. A child that has a `.cancelled` marker is never started or resumed, whatever
+its history holds (§6.3). A child that has a history and no marker is resumed from it, not
+started again. An existing execution with that id can only be this run's child, because the id
+contains the run token. The parent never raises "already running" for its own child, and never
+restarts a child that has a history.
 
 A child reports its close to its parent by message. That message is lost if the parent's process
 is down, so the message is never the only route to the result. Before the parent waits on a
@@ -462,7 +465,8 @@ rebuilds the table from the histories. While a node runs, an execution's process
 record after each append that changes it. A restarted execution process first rebuilds its own
 record from its history. That covers a process that crashed between appending its closing
 event and updating the record. If the history is closed, the restarted process answers any
-waiting result handles and stops. No record file is ever written to disk.
+waiting result handles and stops. No separate record store is written. The only record on disk
+is the write-once `.cancelled` marker (§6.3).
 
 Start-up reads every history, so its cost grows with the number of executions kept. Nothing
 deletes a closed history in v0.3.0.
@@ -499,14 +503,14 @@ instead of resuming, as it would have live.
 | `WaitStarted` | the wait continues until `deadline` |
 | none, or `ChildWorkflowStarted` (starting a child does not wait) | the body runs on; if it is in a wait with no deadline, the wait continues |
 
-Children are reconciled apart from the step in flight. `startChildWorkflow:` does not wait, so
-a body can have several children outstanding and be parked on something else. On every resume,
+Children are reconciled apart from the step in flight. `startChildWorkflow:` does not wait, so a
+body can have several children outstanding and be parked on something else. On every resume,
 before the body is answered, the parent reconciles each `ChildWorkflowStarted` in its history
 that has no `ChildWorkflowCompleted` or `ChildWorkflowFailed` (§4.7). If the child has no
-execution, meaning neither a registration nor a history with a complete frame (§4.7), the
-parent starts it with the recorded id, type and arguments. If the child has closed, the parent
-delivers its closing event as an input. Otherwise the parent waits for the child's message,
-and the child resumes from its own history.
+execution, meaning neither a registration, nor a history with a complete frame, nor a
+`.cancelled` marker (§4.7), the parent starts it with the recorded id, type and arguments. If
+the child has closed, the parent delivers its closing event as an input. Otherwise the parent
+waits for the child's message, and the child resumes from its own history.
 
 Node start runs in this order. First, every history file is read (§9), and a file left with no
 complete frame is deleted, unless a `.cancelled` marker names it. Markers are read alongside
@@ -692,15 +696,15 @@ start of a fragment, so it is sent as `%23`.
   Erlang FFI.
 - A write or fsync that fails without a crash, such as ENOSPC, EIO or a failed fsync, is fatal
   for that execution. Its process stops without appending anything more, the caller gets an
-  error, and the execution is suspended (§6.3). A failed fsync is never retried, because a
-  retry can report success for data the kernel already dropped. An append that reported an
-  error may or may not be in the history. A complete frame can reach the disk before its fsync
-  fails, and resume or node start then reads it as part of the history. A torn tail it left is
-  repaired when the execution is resumed or at the next node start. The caller gets the
-  structured "outcome unknown" error (§4.5). A caller that retries after it may record the
-  input twice, so an input is delivered at least once across such a failure, not exactly once.
-  A signal handler that must not run twice should check the payload for a key it has already
-  seen.
+  error, and the execution is suspended (§6.3). A failed fsync is never retried, because a retry
+  can report success for data the kernel already dropped. An append that reported an error may
+  or may not be in the history. A complete frame can reach the disk before its fsync fails, and
+  resume or node start then reads it as part of the history. A torn tail it left is repaired
+  when the execution is resumed or at the next node start. A `signal:` or `cancel:` whose append
+  failed raises the structured "outcome unknown" error (§4.5). A caller that retries after it
+  may record the input twice, so an input is delivered at least once across such a failure, not
+  exactly once. A signal handler that must not run twice should check the payload for a key it
+  has already seen.
 - A frame is torn only when the file ends before the frame does. That happens in two cases:
   the file ends inside its 12-byte header, or its header checks out against its length CRC
   and the length runs past the end of the file. Only a crash or a failed write part-way through
