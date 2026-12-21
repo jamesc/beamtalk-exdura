@@ -765,8 +765,9 @@ typed Actor subclass: WorkflowEngine
 
     // Swap the new run's history in atomically (temp file, fsync, rename),
     // and only then update the record: a crash in between leaves a
-    // #running record over the new run's history, never a closed record
-    // over a history with no closing event.
+    // #running record over the new run's history. (A crash before this
+    // point, after recordContinueAsNew:, still reloads as closed with no
+    // new run started; that window predates this change.)
     self eventStore startNewRun: workflowId events: #(startEvent)
     self eventStore updateExecution: workflowId status: #running result: nil
 

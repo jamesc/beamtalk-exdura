@@ -89,3 +89,16 @@ TestCase subclass: ContinueAsNewPersistenceTest
 
   testSyncFileRaisesOnUnopenablePath =>
     self should: [EventStore syncFile: self.testDir what: "x"] raise: #user_error
+
+  testStartNewRunDropsTheOldRunsSnapshot =>
+    store := EventStore spawnWith: #{#dataDir => self.testDir ++ "/snap"}
+    started := ExduraEvent new: #{#eventType => #WorkflowStarted, #timestamp => 1, #payload => #{}}
+    store appendEvents: "wf-s" events: #(started)
+    store saveSnapshot: "wf-s" state: (ReplaySnapshot new: #{#replayCursor => 5}) eventId: 5
+    self assert: (store hasSnapshot: "wf-s") equals: true
+    store startNewRun: "wf-s" events: #(started)
+    self assert: (store hasSnapshot: "wf-s") equals: false
+    [
+      store destroy
+      store stop
+    ] on: Error do: [:e | nil]

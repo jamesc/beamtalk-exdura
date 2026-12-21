@@ -104,7 +104,10 @@ typed Actor subclass: EventStore
   /// Write `binary` to `path` through `path.tmp` and a rename, so a
   /// process crash mid-write leaves the old file in place. The temporary
   /// file is fsynced before the rename (see `syncFile:`), so a power loss
-  /// cannot leave a renamed file whose contents never reached the disk.
+  /// cannot leave a renamed file whose contents never reached the disk. The
+  /// directory is not fsynced, so the rename itself may be lost; the old
+  /// file then remains. The fsync runs inside the store actor and adds
+  /// disk latency to every record write.
   /// Raises naming `what` on failure.
   class writeAtomically: path :: String contents: binary :: Binary what: what :: String -> Nil =>
     tmp := path ++ ".tmp"
@@ -338,7 +341,7 @@ typed Actor subclass: EventStore
   /// numbered from 1 and written to `{workflow_id}.etf.tmp`, fsynced, and
   /// renamed over the event file, so a crash leaves either the whole old
   /// run or the whole new one. The old run's history is first copied to
-  /// `{workflow_id}.etf.{ms}.run` for auditing; it does not end in `.etf`,
+  /// `{workflow_id}.etf.{ms}-{id}.run` for auditing (never pruned); it does not end in `.etf`,
   /// so a reload skips it. Call this before updating the execution record:
   /// a crash in between then leaves a `#running` record over the new run's
   /// history, never a closed record over a history with no closing event.
@@ -358,7 +361,7 @@ typed Actor subclass: EventStore
     ]
     old := File readBinary: path
     (old isError not and: [old unwrap size > 0]) ifTrue: [
-      archive := "{path}.{Time nowMs}.run"
+      archive := "{path}.{Time nowMs}-{System uniqueId}.run"
       archived := File writeBinary: archive contents: old unwrap
       archived isError ifTrue: [
         self error: "Failed to archive previous run of {workflowId}: "
@@ -370,6 +373,9 @@ typed Actor subclass: EventStore
       contents: (EventStore encodeEvents: stamped)
       what: "event file for {workflowId}"
     self.events at: workflowId put: stamped
+    // The old run's snapshot indexes the old history; the new run restarts
+    // at eventId 1, so replaying it against the new history would misalign.
+    [(Erlang file delete: (self snapshotFilePath: workflowId))] on: Error do: [:e | nil]
     stamped
 
   // --- Snapshot persistence ---
