@@ -658,9 +658,10 @@ start of a fragment, so it is sent as `%23`.
   answers. Each input is appended, with its own fsync, when it arrives (§5.2). Events that one
   message produces together share one write and one fsync. Creating or renaming a file is
   followed by an fsync of `events/`. That covers a crash of the BEAM, a crash of the OS, and
-  power loss on storage that honours fsync. The cost is about one fsync per step, so a body that runs many cheap steps,
-  such as many `ctx now` calls, is bound by the disk's fsync rate. OTP has no portable
-  directory fsync, and Beamtalk's `File` has no truncate. Both come from Erlang FFI.
+  power loss on storage that honours fsync. The cost is about one fsync per step, so a body
+  that runs many cheap steps, such as many `ctx now` calls, is bound by the disk's fsync rate.
+  OTP has no portable directory fsync, and Beamtalk's `File` has no truncate. Both come from
+  Erlang FFI.
 - A write or fsync that fails without a crash, such as ENOSPC, EIO or a failed fsync, is fatal
   for that execution. Its process stops without appending anything more, the caller gets an
   error, and the execution is suspended (§6.3). A failed fsync is never retried, because a
