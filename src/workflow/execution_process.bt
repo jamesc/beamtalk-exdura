@@ -229,26 +229,36 @@ typed Server subclass: ExecutionProcess
   /// Take a version point (SPEC.md §4.10). The caller has checked the
   /// versions.
   ///
+  /// It delivers no inputs. Those before it are left to the body's next step,
+  /// which is where code without the point got them. So a cancel request never
+  /// keeps the marker from being recorded, and a history that goes on with
+  /// another command was written before the point was in the code.
+  ///
   ///   self.execution version: "payment-flow" default: 2 max: 2   // => 2
   version: name :: String default: default :: Integer max: max :: Integer -> Integer =>
     caller := self deferReply
-    (self.step isNil and: [self predatesVersion: name]) ifTrue: [
+    (self isFree: caller) ifFalse: [^nil]
+    inputs := self.unread takeWhile: [:event | self isInput: event]
+    later := self.unread drop: inputs size
+    later isEmpty ifTrue: [
+      marker := self record: #VersionMarker payload: #{#name => name, #version => default}
+      marker isNil ifFalse: [caller reply: default]
+      ^nil
+    ]
+    next := later first
+    found :: Dictionary(Dynamic, Dynamic) := next payload
+    (next eventType =:= #VersionMarker and: [(found at: #name) =:= name]) ifFalse: [
       caller reply: 0
       ^nil
     ]
-    self
-      command: #VersionMarker
-      payload: #{#name => name, #version => default}
-      agreeing: #(#name)
-      asked: "version {name printString}, at most {max}"
-      caller: caller
-      step: [:event |
-        recorded :: Dictionary(Dynamic, Dynamic) := event payload
-        (recorded at: #version) match: [
-          version :: Integer when: [version <= max] -> RecordedAnswer value: version caller: caller;
-          _ -> nil
-        ]
-      ]
+    self.unread := inputs ++ later rest
+    (found at: #version) match: [
+      version :: Integer when: [version <= max] -> [
+        caller reply: version
+        nil
+      ] value;
+      _ -> self mismatch: next asked: "version {name printString}, at most {max}"
+    ]
 
   /// Record the start of a child, start it, and answer its id. Raises, and
   /// records nothing, if no id can be made for it.
@@ -813,27 +823,6 @@ typed Server subclass: ExecutionProcess
         recorded :: Dictionary(Dynamic, Dynamic) := event payload
         RecordedAnswer value: (recorded at: #value) caller: caller
       ]
-
-  /// Whether the history was written by code without this version point: a
-  /// command follows, and it is not the point's marker.
-  ///
-  /// The inputs before that command are then left to it, because that is
-  /// where the old code got them. If one of them raises, though, it may
-  /// be this very code that wrote the history, and the error that kept it
-  /// from recording the marker. The version point then delivers them, and
-  /// raises again.
-  predatesVersion: name :: String -> Boolean =>
-    inputs := self.unread takeWhile: [:event | self isInput: event]
-    commands := self.unread drop: inputs size
-    commands isEmpty ifTrue: [^false]
-    next := commands first
-    (next eventType =:= #VersionMarker and: [(next payload at: #name) =:= name]) ifTrue: [^false]
-    before := self.inbox
-    closedBefore := self.closedChildren
-    raises := inputs anySatisfy: [:event | (self deliver: event) notNil]
-    self.inbox := before
-    self.closedChildren := closedBefore
-    raises not
 
   /// Take a wait. One with a deadline begins with a `WaitStarted`, even if it
   /// is satisfied at once.
