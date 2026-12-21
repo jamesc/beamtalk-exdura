@@ -224,16 +224,19 @@ execution and answer a `ChildWorkflowHandle` without waiting. `handle result` pa
 child closes and answers its result, or raises if it failed or was cancelled.
 `handle result: ms` does the same with a deadline, under the rules of §4.5.
 
-The child's workflow id is `"<parent id>-child-<n>"` in the parent's first run and
-`"<parent id>-run<r>-child-<n>"` in its run `r` after a continue-as-new (§4.9), where `n` is the
-event id of the parent's `ChildWorkflowStarted`. Event ids restart at 1 in every run, so the run
-number is what keeps the ids of children started in different runs apart. A child has its own
-history and its own process.
+The child's workflow id is `"<parent id>#<run token>#<n>"`, where the run token is the parent
+run's `runToken` (§4.9) and `n` is the event id of the parent's `ChildWorkflowStarted`. `#` is
+reserved: `start:` and the HTTP API reject a caller-chosen workflow id that contains it. So no
+caller-chosen id can equal a child id, and children of different parent runs never share an
+id. This holds across a continue-as-new, where event ids restart at 1, and across a new
+execution started under a closed id (§8). The id is recorded in `ChildWorkflowStarted` and
+read from there on replay. A child has its own history and its own process. Its record's
+`parentWorkflowId` names the parent.
 
 Starting a child is idempotent by id. The parent appends `ChildWorkflowStarted`, then starts the
-child with the recorded type and arguments. If an execution with that id already exists, it is
-taken to be that child and is not started again. The parent never raises "already running" for
-its own child.
+child with the recorded type and arguments. If an execution with that id already exists, it can
+only be this run's child, because the id contains the run token, so it is not started again.
+The parent never raises "already running" for its own child.
 
 A child reports its close to its parent by message. That message is lost if the parent's
 process is down, so the message is never the only route to the result. Before the parent waits
@@ -281,10 +284,11 @@ the same class under the same workflow id, with `args` and an empty history. Thi
 mechanism for bounding history length. Signals recorded but not consumed in the old run are
 not carried over.
 
-Each run has a run number: 1 for the run that `start:` begins, one more for each
-continue-as-new. It is recorded in the run's `WorkflowStarted` as `runNumber`, and a run reads
-it from there on replay. A `WorkflowStarted` without `runNumber`, as v0.2.0 writes it, means
-run 1. Child workflow ids include it (§4.7).
+Each run has a run token, a string that no other run of any execution has: 16 random bytes,
+hex-encoded, generated when the run starts, whether by `start:` or by a continue-as-new. It is
+recorded in the run's `WorkflowStarted` as `runToken`, and a run reads it from there on replay.
+Child workflow ids include it (§4.7). v0.2.0 never writes `runToken`, and its histories do not
+replay (§9).
 
 A continue-as-new closes the old run, so the old run's children that are still running are
 handled under their `#parentClosePolicy` exactly as at any other close (§4.7). A `#terminate`
@@ -327,7 +331,7 @@ An event has `eventId` (1-based position in its history), `eventType`, `timestam
 
 | Event | Payload | Written when |
 |---|---|---|
-| `WorkflowStarted` | `workflowId`, `workflowType`, `args`, `runNumber` | an execution or a new run starts |
+| `WorkflowStarted` | `workflowId`, `workflowType`, `args`, `runToken`, `parentWorkflowId` | an execution or a new run starts |
 | `WorkflowCompleted` | `result` | the body returns |
 | `WorkflowFailed` | `error` | an error leaves the body, or a `#terminate` child's parent closed |
 | `WorkflowCancelled` | `workflowId` | the body ends after a cancel request, or a `#terminate` child's parent was cancelled |
@@ -387,7 +391,9 @@ Each execution has a record: `workflowId`, `workflowType`, `args`, `status` (`#r
 `#completed`, `#failed`, `#cancelled`, `#continued_as_new`), `result`, `error`,
 `parentWorkflowId`, `startedAt`, `closedAt`. Records survive a restart
 ([BT-6648](https://linear.app/beamtalk/issue/BT-6648)). A record can be rebuilt from its
-history; the history is the source of truth.
+history; the history is the source of truth. A record is marked closed only after the closing
+event is on disk, so a record that says closed always has an acknowledged closing event behind
+it.
 
 ## 6. Replay
 
@@ -419,8 +425,16 @@ instead of resuming, as it would have live.
 | `ActivityScheduled` | the activity is dispatched again, from attempt 1 |
 | `TimerStarted` | the timer is armed for `fireAt`, or fires at once if that has passed |
 | `WaitStarted` | the wait continues until `deadline` |
+| `ChildWorkflowStarted` | the body waits on the child as below |
 | none (every command has its result) | the body runs on; if it is in a wait with no deadline, the wait continues |
-| `ChildWorkflowStarted` | the parent reconciles with the child (§4.7): if the child has no execution record, the parent starts it with the recorded type and arguments; if the child has closed, its closing event is delivered as an input; otherwise the parent waits for the child's message, and the child resumes from its own history |
+
+Children are reconciled apart from the step in flight. `startChildWorkflow:` does not wait, so
+a body can have several children outstanding and be parked on something else. On every resume,
+before the body is answered, the parent reconciles each `ChildWorkflowStarted` in its history
+that has no `ChildWorkflowCompleted` or `ChildWorkflowFailed` (§4.7). If the child has no
+execution record, the parent starts it with the recorded id, type and arguments. If the child
+has closed, the parent delivers its closing event as an input. Otherwise the parent waits for
+the child's message, and the child resumes from its own history.
 
 At node start every execution whose record is `#running` is resumed this way
 ([BT-6647](https://linear.app/beamtalk/issue/BT-6647)). An execution whose class cannot be
@@ -495,8 +509,12 @@ client destroy
 
 - `connect:` boots the supervision tree. Keys: `#dataDir`, `#maxConcurrentActivities`,
   `#http` (a dictionary with `#port` and `#workflows`, the classes the HTTP API may start).
-- `start:…` answers a `WorkflowHandle`. Starting an id that is already `#running` raises.
-  `taskQueue:` and `options:` are accepted and ignored (§13).
+- `start:…` answers a `WorkflowHandle`. Starting an id that is already `#running` raises, and
+  so does an id that contains `#` (§4.7). Starting an id whose execution has closed begins a
+  new execution under that id. Its history replaces the old one in the file, as for
+  continue-as-new (§9), and its record replaces the old record. Its run token is new, so it
+  never adopts the old execution's children. `taskQueue:` and `options:` are accepted and
+  ignored (§13).
 - `handle result` answers the result, or raises if the workflow failed or was cancelled.
 - `list:` filters on `#status` and `#workflowType`; both are optional.
 
@@ -515,19 +533,32 @@ POST   /api/v1/workflows/:id/cancel         cancel
 ## 9. Persistence
 
 - One append-only file per execution, `<dataDir>/events/<workflowId>.etf`, holding its events
-  as ETF terms in order.
+  in order. Each event is one frame: a 4-byte big-endian length of the ETF bytes, a 4-byte
+  CRC32 of those bytes, then the ETF bytes themselves.
 - Execution records are stored so that `list:` and `getExecution:` are correct after a
   restart.
 - An append is on disk before the call that caused it answers.
-- A torn final record, one that a crash cut off part-way through its append, is an append
-  that was never acknowledged. The file is truncated back to the last complete event, the
-  truncation is logged with the workflow id, and the execution resumes from what is left.
-- Any other record that cannot be read, including a damaged record before the last one, is an
-  error reported with the workflow id. The readable prefix is not used silently.
+- A torn final frame is one whose header or ETF bytes run past the end of the file. Only a
+  crash part-way through an append leaves one, and that append was never acknowledged. The file
+  is truncated back to the last complete frame, the truncation is logged with the workflow id,
+  and the execution resumes from what is left.
+- Any other frame that cannot be read is an error reported with the workflow id, and the
+  readable prefix is not used silently. That includes a complete frame whose CRC does not match
+  or whose ETF does not decode, wherever it is in the file, the last frame included. A complete
+  but corrupt closing event is therefore never truncated away, and a closed execution is never
+  reopened.
+- If the execution record says closed but the history, after any truncation, has no closing
+  event, the two disagree in a way that §5.3's write order rules out. The execution is reported
+  under the rule in §6.2 and not resumed. A record that says `#running` over a closed history is
+  rebuilt from the history.
 - Continue-as-new must leave the file holding only the new run's events, so a restart does
   not replay the old run.
 
 Event files written by v0.2.0 remain readable: closed executions from them load and list.
+They hold bare ETF terms with no frames. A file whose first byte is 131, the ETF version byte,
+is read that way. A frame's first byte cannot be 131, because that would need an event of
+more than 2 GiB. The torn-frame rule does not apply to such files, so any term that does not
+decode is an error.
 A v0.2.0 execution that was still running is not guaranteed to replay, because its signal
 events were written at arrival time (§12); it is reported under the rule in §6.2.
 
@@ -574,9 +605,10 @@ Each row is behaviour that v0.2.0 has and this document replaces.
 | Execution records | held in memory only; `list:` is empty after a restart | persisted (§5.3) | BT-6648 |
 | Start-up | nothing resumes | §6.2 | BT-6647 |
 | Continue-as-new | clears the in-memory history; the file keeps the old run's events | §9 | BT-6650 |
-| Child workflow ids | `"<parent id>-child-<n>"` in every run | the run number is part of the id after a continue-as-new (§4.7) | BT-6650 |
+| Child workflow ids | `"<parent id>-child-<n>"`, which repeats across continue-as-new runs and restarts of a closed id, and can equal a caller-chosen id | `"<parent id>#<run token>#<n>"`, with `#` reserved (§4.7) | BT-6650 |
 | Child in flight at a restart | not handled: nothing resumes | the parent starts a child that was never created, or collects a child that closed meanwhile (§4.7, §6.2) | BT-6647 |
 | Heartbeats | absent | §4.3 | BT-6653 |
+| Event file format | bare ETF terms; a torn tail cannot be told from corruption | length- and CRC-framed events; a torn final frame is truncated (§9) | BT-6648 |
 
 The rows for the history writer, replay snapshots, execution records, start-up and
 continue-as-new come from reading the v0.2.0 source. The two `ReplayPinTest` rows and the two
