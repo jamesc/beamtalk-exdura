@@ -24,43 +24,39 @@ TestCase subclass: ExduraHttpServerTest
   tearDown =>
     [self.http destroy] on: Error do: [:e | nil]
     [self.http stop] on: Error do: [:e | nil]
-    self.client isNil
-      ifFalse: [
-        [self.client destroy] on: Error do: [:e | nil]
-        [self.client stop] on: Error do: [:e | nil]
-      ]
+    self.client isNil ifFalse: [
+      [self.client destroy] on: Error do: [:e | nil]
+      [self.client stop] on: Error do: [:e | nil]
+    ]
     self.client := nil
     self.http := nil
 
   // ── Helpers ──
   awaitStatus: workflowId :: String timeout: timeoutMs :: Integer -> WorkflowExecution =>
     deadline := Time nowMs + timeoutMs
-    [true]
-      whileTrue: [
-        exec := self.client eventStore getExecution: workflowId
-        (exec isNil not
-          and: [
-            exec status =:= #completed or: [
-              exec status =:= #failed or: [exec status =:= #cancelled]
-            ]
-          ]) ifTrue: [^exec]
-        Time nowMs >= deadline ifTrue: [
-          self error: "Timed out waiting for {workflowId}"
-        ]
-        Timer sleep: 50
+    [true] whileTrue: [
+      exec := self.client eventStore getExecution: workflowId
+      (exec isNil not and: [
+        exec status =:= #completed or: [exec status =:= #failed or: [exec status =:= #cancelled]]
       ]
+      )
+        ifTrue: [^exec]
+      Time nowMs >= deadline ifTrue: [self error: "Timed out waiting for {workflowId}"]
+      Timer sleep: 50
+    ]
     self error: "unreachable"
 
   // === POST /api/v1/workflows ===
   testStartWorkflowReturns202AndRunsIt =>
     resp := (HTTPClient
       post: self.baseUrl ++ "/api/v1/workflows"
-      body: (Json
-        generate: #{
-          "workflowType" => "PassthroughWorkflow",
-          "id" => "http-start-1",
-          "args" => #("hello")
-        })) unwrap
+      body: (Json generate: #{
+        "workflowType" => "PassthroughWorkflow",
+        "id" => "http-start-1",
+        "args" => #("hello")
+      }
+      )
+    ) unwrap
     self assert: resp status equals: 202
     body :: Dictionary := resp bodyAsJson unwrap
     self assert: (body at: "workflowId") equals: "http-start-1"
@@ -70,24 +66,22 @@ TestCase subclass: ExduraHttpServerTest
     self assert: exec result equals: "hello"
 
   testStartWorkflowMissingFieldsReturns400 =>
-    resp := (HTTPClient post: self.baseUrl ++ "/api/v1/workflows" body: (Json generate: #{
-      "workflowType" => "PassthroughWorkflow"
-    })) unwrap
+    resp := (HTTPClient
+      post: self.baseUrl ++ "/api/v1/workflows"
+      body: (Json generate: #{"workflowType" => "PassthroughWorkflow"})
+    ) unwrap
     self assert: resp status equals: 400
 
   testStartWorkflowUnknownTypeReturns400 =>
-    resp := (HTTPClient post: self.baseUrl ++ "/api/v1/workflows" body: (Json generate: #{
-      "workflowType" => "NoSuchWorkflow",
-      "id" => "http-start-2"
-    })) unwrap
+    resp := (HTTPClient
+      post: self.baseUrl ++ "/api/v1/workflows"
+      body: (Json generate: #{"workflowType" => "NoSuchWorkflow", "id" => "http-start-2"})
+    ) unwrap
     self assert: resp status equals: 400
 
   // === GET /api/v1/workflows/:id ===
   testGetWorkflowReturnsStatus =>
-    _exec := self.client engine
-      startWorkflow: PassthroughWorkflow
-      id: "http-get-1"
-      args: #("data")
+    _exec := self.client engine startWorkflow: PassthroughWorkflow id: "http-get-1" args: #("data")
     self awaitStatus: "http-get-1" timeout: 5000
 
     resp := (HTTPClient get: self.baseUrl ++ "/api/v1/workflows/http-get-1") unwrap
@@ -102,10 +96,7 @@ TestCase subclass: ExduraHttpServerTest
 
   // === GET /api/v1/workflows ===
   testListWorkflowsFiltersByStatus =>
-    self.client engine
-      startWorkflow: PassthroughWorkflow
-      id: "http-list-1"
-      args: #("a")
+    self.client engine startWorkflow: PassthroughWorkflow id: "http-list-1" args: #("a")
     self awaitStatus: "http-list-1" timeout: 5000
 
     resp := (HTTPClient get: self.baseUrl ++ "/api/v1/workflows?status=completed") unwrap
@@ -117,10 +108,7 @@ TestCase subclass: ExduraHttpServerTest
 
   // === GET /api/v1/workflows/:id/history ===
   testGetHistoryReturnsEvents =>
-    self.client engine
-      startWorkflow: PassthroughWorkflow
-      id: "http-history-1"
-      args: #("a")
+    self.client engine startWorkflow: PassthroughWorkflow id: "http-history-1" args: #("a")
     self awaitStatus: "http-history-1" timeout: 5000
 
     resp := (HTTPClient get: self.baseUrl ++ "/api/v1/workflows/http-history-1/history") unwrap
@@ -135,40 +123,35 @@ TestCase subclass: ExduraHttpServerTest
 
   // === GET /api/v1/workflows/:id/query/:name ===
   testQueryWorkflowReturnsResult =>
-    self.client engine
-      startWorkflow: OrderWorkflow
-      id: "http-query-1"
-      args: #("order-1")
+    self.client engine startWorkflow: OrderWorkflow id: "http-query-1" args: #("order-1")
     self awaitStatus: "http-query-1" timeout: 5000
 
-    resp := (HTTPClient get: self.baseUrl ++ "/api/v1/workflows/http-query-1/query/getStatus") unwrap
+    resp := (HTTPClient get: self.baseUrl ++ "/api/v1/workflows/http-query-1/query/getStatus"
+    ) unwrap
     self assert: resp status equals: 200
     body :: Dictionary := resp bodyAsJson unwrap
     self assert: (body at: "result") equals: "completed"
 
   testQueryUnknownWorkflowReturns404 =>
-    resp := (HTTPClient get: self.baseUrl ++ "/api/v1/workflows/does-not-exist/query/getStatus") unwrap
+    resp := (HTTPClient get: self.baseUrl ++ "/api/v1/workflows/does-not-exist/query/getStatus"
+    ) unwrap
     self assert: resp status equals: 404
 
   // === POST /api/v1/workflows/:id/signal/:name ===
   testSignalWorkflowReturns202 =>
-    self.client engine
-      startWorkflow: PassthroughWorkflow
-      id: "http-signal-1"
-      args: #("a")
-    resp := (HTTPClient post: self.baseUrl ++ "/api/v1/workflows/http-signal-1/signal/approve" body: (Json generate: #{
-      "approvedBy" => "alice"
-    })) unwrap
+    self.client engine startWorkflow: PassthroughWorkflow id: "http-signal-1" args: #("a")
+    resp := (HTTPClient
+      post: self.baseUrl ++ "/api/v1/workflows/http-signal-1/signal/approve"
+      body: (Json generate: #{"approvedBy" => "alice"})
+    ) unwrap
     self assert: resp status equals: 202
 
   // === POST /api/v1/workflows/:id/cancel ===
   testCancelWorkflowStopsIt =>
-    self.client engine
-      startWorkflow: SlowWorkflow
-      id: "http-cancel-1"
-      args: #(5000)
+    self.client engine startWorkflow: SlowWorkflow id: "http-cancel-1" args: #(5000)
 
-    resp := (HTTPClient post: self.baseUrl ++ "/api/v1/workflows/http-cancel-1/cancel" body: "") unwrap
+    resp := (HTTPClient post: self.baseUrl ++ "/api/v1/workflows/http-cancel-1/cancel" body: ""
+    ) unwrap
     self assert: resp status equals: 202
 
     exec := self awaitStatus: "http-cancel-1" timeout: 5000
@@ -178,28 +161,20 @@ TestCase subclass: ExduraHttpServerTest
   // Shape 1 includes instances that predate the `listening` flag: a bound
   // listener was recorded only by the presence of the `late` `httpServer` slot.
   testMigrateFromV1DerivesListeningFromHttpServerSlot =>
-    bound := ExduraHttpServer migrateShape: #{
-      #httpServer => "listener",
-      #port => 4100
-    } from: 1
+    bound := ExduraHttpServer migrateShape: #{#httpServer => "listener", #port => 4100} from: 1
     self assert: (bound at: #listening) equals: true
     self assert: (bound at: #port) equals: 4100
 
   testMigrateFromV1WithoutListenerIsNotListening =>
-    unbound := ExduraHttpServer migrateShape: #{
-      #port => 0,
-      #workflowClasses => #()
-    } from: 1
+    unbound := ExduraHttpServer migrateShape: #{#port => 0, #workflowClasses => #()} from: 1
     self assert: (unbound at: #listening) equals: false
     self assert: (unbound at: #workflowClasses) equals: #()
 
   testMigrateFromV1KeepsExistingListeningFlag =>
     // `httpServer` slot still present (stopped listener) but flag says false.
-    kept := ExduraHttpServer migrateShape: #{
-      #httpServer => "stopped",
-      #listening => false,
-      #port => 4100
-    } from: 1
+    kept := ExduraHttpServer
+      migrateShape: #{#httpServer => "stopped", #listening => false, #port => 4100}
+      from: 1
     self assert: (kept at: #listening) equals: false
 
   testShapeVersionIsTwo => self assert: ExduraHttpServer shapeVersion equals: 2

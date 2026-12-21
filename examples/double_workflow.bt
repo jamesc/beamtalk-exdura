@@ -18,10 +18,7 @@
 Workflow subclass: DoubleWorkflow
 
   class run: value :: Integer ctx: ctx :: WorkflowContext -> Integer =>
-    doubled := ctx
-      runActivity: MathActivities
-      method: #doubleIt:
-      with: #(value)
+    doubled := ctx runActivity: MathActivities method: #doubleIt: with: #(value)
     sum :: Integer := ctx
       runActivity: MathActivities
       method: #addNumbers:

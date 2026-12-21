@@ -19,6 +19,6 @@ Activity subclass: BatchActivities
   /// ```
   class fetchBatch: args :: List -> Dictionary =>
     cursor := args at: 1
-    cursor =:= "last" ifTrue: [
-      #{#nextCursor => nil, #processed => 5}
-    ] ifFalse: [#{#nextCursor => "last", #processed => 10}]
+    cursor =:= "last"
+      ifTrue: [#{#nextCursor => nil, #processed => 5}]
+      ifFalse: [#{#nextCursor => "last", #processed => 10}]

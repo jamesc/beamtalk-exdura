@@ -62,26 +62,26 @@ typed Actor subclass: WorkflowContext
   /// ```beamtalk
   /// WorkflowContext collectReplaySignalsFrom: 4 history: events
   /// ```
-  class collectReplaySignalsFrom: fromIdx :: Integer history: eventHistory :: List(ExduraEvent) -> List(Signal) =>
+  class collectReplaySignalsFrom: fromIdx :: Integer
+      history: eventHistory :: List(ExduraEvent) -> List(Signal) =>
     signals := #()
     idx := fromIdx
     scanning := true
-    [scanning and: [idx <= eventHistory size]]
-      whileTrue: [
-        event := eventHistory at: idx
-        eventType := event eventType
-        eventType =:= #SignalReceived
-          ifTrue: [
-            sigPayload := event payload
-            signals := signals
-              add: (Signal new: #{
-                #name => (sigPayload at: #signalName),
-                #payload => (sigPayload at: #payload)
-              })
-          ]
-          ifFalse: [scanning := eventType =:= #StateSnapshot]
-        idx := idx + 1
-      ]
+    [scanning and: [idx <= eventHistory size]] whileTrue: [
+      event := eventHistory at: idx
+      eventType := event eventType
+      eventType =:= #SignalReceived
+        ifTrue: [
+          sigPayload := event payload
+          signals := signals add: (Signal new: #{
+            #name => (sigPayload at: #signalName),
+            #payload => (sigPayload at: #payload)
+          }
+          )
+        ]
+        ifFalse: [scanning := eventType =:= #StateSnapshot]
+      idx := idx + 1
+    ]
     signals
 
   /// Count consecutive non-command events (StateSnapshot, SignalReceived)
@@ -91,14 +91,12 @@ typed Actor subclass: WorkflowContext
   /// ```beamtalk
   /// WorkflowContext countSkippableEventsFrom: 5 history: events
   /// ```
-  class countSkippableEventsFrom: fromIdx :: Integer history: eventHistory :: List(ExduraEvent) -> Integer =>
+  class countSkippableEventsFrom: fromIdx :: Integer
+      history: eventHistory :: List(ExduraEvent) -> Integer =>
     idx := fromIdx
     skippable := #(#StateSnapshot, #SignalReceived)
-    [
-      idx <= eventHistory size and: [
-        skippable includes: (eventHistory at: idx) eventType
-      ]
-    ] whileTrue: [idx := idx + 1]
+    [idx <= eventHistory size and: [skippable includes: (eventHistory at: idx) eventType]]
+      whileTrue: [idx := idx + 1]
     idx - fromIdx
 
   /// Find a signal by name in a list. Returns a SignalSearchResult.
@@ -108,31 +106,20 @@ typed Actor subclass: WorkflowContext
   /// WorkflowContext findSignal: "approve" in: signals
   /// ```
   class findSignal: name :: String in: signals :: List(Signal) -> SignalSearchResult =>
-    self
-      findSignal: name
-      in: signals
-      idx: 1
+    self findSignal: name in: signals idx: 1
 
   /// Recursive helper to find a signal by name.
-  class findSignal: name :: String in: signals :: List(Signal) idx: idx :: Integer -> SignalSearchResult =>
+  class findSignal: name :: String
+      in: signals :: List(Signal)
+      idx: idx :: Integer -> SignalSearchResult =>
     idx > signals size ifTrue: [^SignalSearchResult new: #{#found => false}]
     sig := signals at: idx
-    sig name =:= name
-      ifTrue: [
-        before := idx > 1 ifTrue: [signals from: 1 to: idx - 1] ifFalse: [#()]
-        after := idx < signals size ifTrue: [
-          signals from: idx + 1 to: signals size
-        ] ifFalse: [#()]
-        ^SignalSearchResult new: #{
-          #found => true,
-          #signal => sig,
-          #remaining => before ++ after
-        }
-      ]
-    self
-      findSignal: name
-      in: signals
-      idx: idx + 1
+    sig name =:= name ifTrue: [
+      before := idx > 1 ifTrue: [signals from: 1 to: idx - 1] ifFalse: [#()]
+      after := idx < signals size ifTrue: [signals from: idx + 1 to: signals size] ifFalse: [#()]
+      ^SignalSearchResult new: #{#found => true, #signal => sig, #remaining => before ++ after}
+    ]
+    self findSignal: name in: signals idx: idx + 1
 
   // ═══════════════════════════════════════════════════════════════════
   // Initialization
@@ -144,7 +131,9 @@ typed Actor subclass: WorkflowContext
   /// ```beamtalk
   /// ctx initWith: engine workflowId: "wf-1" history: events
   /// ```
-  initWith: anEngine :: WorkflowEngine workflowId: anId :: String history: aHistory :: List(ExduraEvent) -> Nil =>
+  initWith: anEngine :: WorkflowEngine
+      workflowId: anId :: String
+      history: aHistory :: List(ExduraEvent) -> Nil =>
     self.engine := anEngine
     self.workflowId := anId
     self.eventHistory := aHistory
@@ -158,7 +147,10 @@ typed Actor subclass: WorkflowContext
   /// ```beamtalk
   /// ctx initWithSnapshot: snapData engine: engine workflowId: "wf-1" history: fullHistory
   /// ```
-  initWithSnapshot: snapshot :: ReplaySnapshot engine: anEngine :: WorkflowEngine workflowId: anId :: String history: aHistory :: List(ExduraEvent) -> Nil =>
+  initWithSnapshot: snapshot :: ReplaySnapshot
+      engine: anEngine :: WorkflowEngine
+      workflowId: anId :: String
+      history: aHistory :: List(ExduraEvent) -> Nil =>
     self.engine := anEngine
     self.workflowId := anId
     self.eventHistory := aHistory
@@ -208,7 +200,8 @@ typed Actor subclass: WorkflowContext
   /// ```beamtalk
   /// ctx onSignal: "approve" do: [:payload :vars | vars at: #approved put: true]
   /// ```
-  onSignal: name :: String do: block :: Block(Object, Dictionary(Symbol, Object), Dictionary(Symbol, Object)) -> Nil =>
+  onSignal: name :: String
+      do: block :: Block(Object, Dictionary(Symbol, Object), Dictionary(Symbol, Object)) -> Nil =>
     self.signalHandlers := self.signalHandlers at: name put: block
     nil
 
@@ -253,12 +246,10 @@ typed Actor subclass: WorkflowContext
   /// ```beamtalk
   /// result := ctx runActivity: TestActivities method: #doubleIt: with: #(5)
   /// ```
-  runActivity: activityClass :: Activity class method: selector :: Symbol with: args :: List(Object) -> Object =>
-    self
-      runActivity: activityClass
-      method: selector
-      with: args
-      options: #{}
+  runActivity: activityClass :: Activity class
+      method: selector :: Symbol
+      with: args :: List(Object) -> Object =>
+    self runActivity: activityClass method: selector with: args options: #{}
 
   /// Execute an activity with options, or return cached result during replay.
   ///
@@ -267,25 +258,30 @@ typed Actor subclass: WorkflowContext
   /// result := ctx runActivity: TestActivities method: #doubleIt:
   ///   with: #(5) options: #{#retryPolicy => #{#maximumAttempts => 3}}
   /// ```
-  runActivity: activityClass :: Activity class method: selector :: Symbol with: args :: List(Object) options: options :: Dictionary(Symbol, Object) -> Object =>
+  runActivity: activityClass :: Activity class
+      method: selector :: Symbol
+      with: args :: List(Object)
+      options: options :: Dictionary(Symbol, Object) -> Object =>
     // ── Replay path ──
-    self.isReplaying
-      ifTrue: [
-        #[firstType, secondType, _firstIdx, secondIdx] := WorkflowContext peekEventPair: self.replayCursor history: self.eventHistory
-        (firstType =:= #ActivityScheduled and: [
-          secondType =:= #ActivityCompleted
-        ])
-          ifTrue: [
-            completedEvent := self.eventHistory at: secondIdx
-            self.replayCursor := secondIdx
-            replaySignals := WorkflowContext collectReplaySignalsFrom: secondIdx + 1 history: self.eventHistory
-            skipCount := WorkflowContext countSkippableEventsFrom: secondIdx + 1 history: self.eventHistory
-            self.replayCursor := secondIdx + skipCount
-            self.deliveredSignals := self.deliveredSignals ++ replaySignals
-            self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
-            ^completedEvent payload at: #result
-          ]
+    self.isReplaying ifTrue: [
+      #[firstType, secondType, _firstIdx, secondIdx] := WorkflowContext
+        peekEventPair: self.replayCursor
+        history: self.eventHistory
+      (firstType =:= #ActivityScheduled and: [secondType =:= #ActivityCompleted]) ifTrue: [
+        completedEvent := self.eventHistory at: secondIdx
+        self.replayCursor := secondIdx
+        replaySignals := WorkflowContext
+          collectReplaySignalsFrom: secondIdx + 1
+          history: self.eventHistory
+        skipCount := WorkflowContext
+          countSkippableEventsFrom: secondIdx + 1
+          history: self.eventHistory
+        self.replayCursor := secondIdx + skipCount
+        self.deliveredSignals := self.deliveredSignals ++ replaySignals
+        self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
+        ^completedEvent payload at: #result
       ]
+    ]
     // ── Live execution ──
     self.isReplaying := false
     result := self.engine
@@ -298,26 +294,22 @@ typed Actor subclass: WorkflowContext
     // Safe point: drain signals, snapshot, check cancellation
     self.engine isAlive ifFalse: [^result]
     signals := self.engine drainSignals: self.workflowId
-    signals size > 0 ifTrue: [
-      self.deliveredSignals := self.deliveredSignals ++ signals
-    ]
+    signals size > 0 ifTrue: [self.deliveredSignals := self.deliveredSignals ++ signals]
     self.eventsSinceSnapshot := self.eventsSinceSnapshot + 2
-    self.eventsSinceSnapshot >= self.snapshotInterval
-      ifTrue: [
-        self.engine
-          saveSnapshot: self.workflowId
-          state: (ReplaySnapshot
-            new: #{
-              #replayCursor => self.replayCursor,
-              #deliveredSignals => self.deliveredSignals
-            })
-          eventId: self.replayCursor
-        self.eventsSinceSnapshot := 0
-      ]
-    self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
-    (self.engine isCancelled: self.workflowId) ifTrue: [
-      CancellationError signal: "Workflow cancelled"
+    self.eventsSinceSnapshot >= self.snapshotInterval ifTrue: [
+      self.engine
+        saveSnapshot: self.workflowId
+        state: (ReplaySnapshot new: #{
+          #replayCursor => self.replayCursor,
+          #deliveredSignals => self.deliveredSignals
+        }
+        )
+        eventId: self.replayCursor
+      self.eventsSinceSnapshot := 0
     ]
+    self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
+    (self.engine isCancelled: self.workflowId)
+      ifTrue: [CancellationError signal: "Workflow cancelled"]
     result
 
   /// Sleep for the given duration (milliseconds), recording timer events.
@@ -332,53 +324,52 @@ typed Actor subclass: WorkflowContext
   /// ```
   sleep: duration :: Integer -> Nil =>
     // ── Replay path ──
-    self.isReplaying
-      ifTrue: [
-        #[firstType, secondType, firstIdx, secondIdx] := WorkflowContext peekEventPair: self.replayCursor history: self.eventHistory
-        // Full replay: both TimerStarted + TimerFired present — skip immediately
-        (firstType =:= #TimerStarted and: [secondType =:= #TimerFired])
-          ifTrue: [
-            self.replayCursor := secondIdx
-            replaySignals := WorkflowContext collectReplaySignalsFrom: secondIdx + 1 history: self.eventHistory
-            skipCount := WorkflowContext countSkippableEventsFrom: secondIdx + 1 history: self.eventHistory
-            self.replayCursor := secondIdx + skipCount
-            self.deliveredSignals := self.deliveredSignals ++ replaySignals
-            self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
-            ^nil
-          ]
-        // Partial replay: TimerStarted but no TimerFired — reconstruct pending timer
-        firstType =:= #TimerStarted
-          ifTrue: [
-            startedEvent := self.eventHistory at: firstIdx
-            payload := startedEvent payload
-            fireAtDefault := startedEvent timestamp + duration
-            fireAt := (payload at: #fireAt ifAbsent: [fireAtDefault]) match: [
-              f :: Integer -> f;
-              _ -> fireAtDefault
-            ]
-            storedDuration := (payload at: #duration ifAbsent: [
-              duration
-            ]) match: [
-              d :: Integer -> d;
-              _ -> duration
-            ]
-            self.isReplaying := false
-            remaining := self.engine
-              reconstructTimer: storedDuration
-              fireAt: fireAt
-              workflowId: self.workflowId
-            remaining > 0 ifTrue: [Timer sleep: remaining]
-            self.engine isAlive ifFalse: [^nil]
-            self.engine recordTimerFired: storedDuration workflowId: self.workflowId
-            self.replayCursor := firstIdx + 1
-            signals := self.engine drainSignals: self.workflowId
-            signals size > 0 ifTrue: [
-              self.deliveredSignals := self.deliveredSignals ++ signals
-            ]
-            self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
-            ^nil
-          ]
+    self.isReplaying ifTrue: [
+      #[firstType, secondType, firstIdx, secondIdx] := WorkflowContext
+        peekEventPair: self.replayCursor
+        history: self.eventHistory
+      // Full replay: both TimerStarted + TimerFired present — skip immediately
+      (firstType =:= #TimerStarted and: [secondType =:= #TimerFired]) ifTrue: [
+        self.replayCursor := secondIdx
+        replaySignals := WorkflowContext
+          collectReplaySignalsFrom: secondIdx + 1
+          history: self.eventHistory
+        skipCount := WorkflowContext
+          countSkippableEventsFrom: secondIdx + 1
+          history: self.eventHistory
+        self.replayCursor := secondIdx + skipCount
+        self.deliveredSignals := self.deliveredSignals ++ replaySignals
+        self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
+        ^nil
       ]
+      // Partial replay: TimerStarted but no TimerFired — reconstruct pending timer
+      firstType =:= #TimerStarted ifTrue: [
+        startedEvent := self.eventHistory at: firstIdx
+        payload := startedEvent payload
+        fireAtDefault := startedEvent timestamp + duration
+        fireAt := (payload at: #fireAt ifAbsent: [fireAtDefault]) match: [
+          f :: Integer -> f;
+          _ -> fireAtDefault
+        ]
+        storedDuration := (payload at: #duration ifAbsent: [duration]) match: [
+          d :: Integer -> d;
+          _ -> duration
+        ]
+        self.isReplaying := false
+        remaining := self.engine
+          reconstructTimer: storedDuration
+          fireAt: fireAt
+          workflowId: self.workflowId
+        remaining > 0 ifTrue: [Timer sleep: remaining]
+        self.engine isAlive ifFalse: [^nil]
+        self.engine recordTimerFired: storedDuration workflowId: self.workflowId
+        self.replayCursor := firstIdx + 1
+        signals := self.engine drainSignals: self.workflowId
+        signals size > 0 ifTrue: [self.deliveredSignals := self.deliveredSignals ++ signals]
+        self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
+        ^nil
+      ]
+    ]
     // ── Live execution ──
     self.isReplaying := false
     self.engine scheduleTimer: duration workflowId: self.workflowId
@@ -389,26 +380,22 @@ typed Actor subclass: WorkflowContext
     self.replayCursor := self.replayCursor + 2
     // Safe point: drain signals, snapshot, check cancellation
     signals := self.engine drainSignals: self.workflowId
-    signals size > 0 ifTrue: [
-      self.deliveredSignals := self.deliveredSignals ++ signals
-    ]
+    signals size > 0 ifTrue: [self.deliveredSignals := self.deliveredSignals ++ signals]
     self.eventsSinceSnapshot := self.eventsSinceSnapshot + 2
-    self.eventsSinceSnapshot >= self.snapshotInterval
-      ifTrue: [
-        self.engine
-          saveSnapshot: self.workflowId
-          state: (ReplaySnapshot
-            new: #{
-              #replayCursor => self.replayCursor,
-              #deliveredSignals => self.deliveredSignals
-            })
-          eventId: self.replayCursor
-        self.eventsSinceSnapshot := 0
-      ]
-    self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
-    (self.engine isCancelled: self.workflowId) ifTrue: [
-      CancellationError signal: "Workflow cancelled"
+    self.eventsSinceSnapshot >= self.snapshotInterval ifTrue: [
+      self.engine
+        saveSnapshot: self.workflowId
+        state: (ReplaySnapshot new: #{
+          #replayCursor => self.replayCursor,
+          #deliveredSignals => self.deliveredSignals
+        }
+        )
+        eventId: self.replayCursor
+      self.eventsSinceSnapshot := 0
     ]
+    self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
+    (self.engine isCancelled: self.workflowId)
+      ifTrue: [CancellationError signal: "Workflow cancelled"]
     nil
 
   /// Start a child workflow and return a ChildWorkflowHandle.
@@ -417,12 +404,10 @@ typed Actor subclass: WorkflowContext
   /// ```beamtalk
   /// handle := ctx startChildWorkflow: ProcessItem method: #run: with: #("data")
   /// ```
-  startChildWorkflow: workflowClass :: Workflow class method: selector :: Symbol with: args :: List(Object) -> ChildWorkflowHandle =>
-    self
-      startChildWorkflow: workflowClass
-      method: selector
-      with: args
-      options: #{}
+  startChildWorkflow: workflowClass :: Workflow class
+      method: selector :: Symbol
+      with: args :: List(Object) -> ChildWorkflowHandle =>
+    self startChildWorkflow: workflowClass method: selector with: args options: #{}
 
   /// Start a child workflow with options, or return cached result during replay.
   ///
@@ -431,31 +416,36 @@ typed Actor subclass: WorkflowContext
   /// handle := ctx startChildWorkflow: ProcessItem method: #run: with: #("data")
   ///   options: #{#parentClosePolicy => #abandon}
   /// ```
-  startChildWorkflow: workflowClass :: Workflow class method: _selector :: Symbol with: args :: List(Object) options: options :: Dictionary(Symbol, Object) -> ChildWorkflowHandle =>
+  startChildWorkflow: workflowClass :: Workflow class
+      method: _selector :: Symbol
+      with: args :: List(Object)
+      options: options :: Dictionary(Symbol, Object) -> ChildWorkflowHandle =>
     // ── Replay path ──
-    self.isReplaying
-      ifTrue: [
-        #[firstType, secondType, firstIdx, secondIdx] := WorkflowContext peekEventPair: self.replayCursor history: self.eventHistory
-        (firstType =:= #ChildWorkflowStarted and: [
-          secondType =:= #ChildWorkflowCompleted
-        ])
-          ifTrue: [
-            startedEvent := self.eventHistory at: firstIdx
-            completedEvent := self.eventHistory at: secondIdx
-            self.replayCursor := secondIdx
-            replaySignals := WorkflowContext collectReplaySignalsFrom: secondIdx + 1 history: self.eventHistory
-            skipCount := WorkflowContext countSkippableEventsFrom: secondIdx + 1 history: self.eventHistory
-            self.replayCursor := secondIdx + skipCount
-            self.deliveredSignals := self.deliveredSignals ++ replaySignals
-            self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
-            childId := (startedEvent payload at: #childWorkflowId) match: [
-              c :: String -> c;
-              _ -> self error: "childWorkflowId payload is not a String"
-            ]
-            cachedResult := completedEvent payload at: #result
-            ^ChildWorkflowHandle forReplay: childId result: cachedResult
-          ]
+    self.isReplaying ifTrue: [
+      #[firstType, secondType, firstIdx, secondIdx] := WorkflowContext
+        peekEventPair: self.replayCursor
+        history: self.eventHistory
+      (firstType =:= #ChildWorkflowStarted and: [secondType =:= #ChildWorkflowCompleted]) ifTrue: [
+        startedEvent := self.eventHistory at: firstIdx
+        completedEvent := self.eventHistory at: secondIdx
+        self.replayCursor := secondIdx
+        replaySignals := WorkflowContext
+          collectReplaySignalsFrom: secondIdx + 1
+          history: self.eventHistory
+        skipCount := WorkflowContext
+          countSkippableEventsFrom: secondIdx + 1
+          history: self.eventHistory
+        self.replayCursor := secondIdx + skipCount
+        self.deliveredSignals := self.deliveredSignals ++ replaySignals
+        self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
+        childId := (startedEvent payload at: #childWorkflowId) match: [
+          c :: String -> c;
+          _ -> self error: "childWorkflowId payload is not a String"
+        ]
+        cachedResult := completedEvent payload at: #result
+        ^ChildWorkflowHandle forReplay: childId result: cachedResult
       ]
+    ]
     // ── Live execution ──
     self.isReplaying := false
     childId := "{self.workflowId}-child-{self.replayCursor + 1}"
@@ -469,13 +459,10 @@ typed Actor subclass: WorkflowContext
     // Safe point: drain signals, snapshot, check cancellation
     self.engine isAlive ifFalse: [^handle]
     signals := self.engine drainSignals: self.workflowId
-    signals size > 0 ifTrue: [
-      self.deliveredSignals := self.deliveredSignals ++ signals
-    ]
+    signals size > 0 ifTrue: [self.deliveredSignals := self.deliveredSignals ++ signals]
     self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
-    (self.engine isCancelled: self.workflowId) ifTrue: [
-      CancellationError signal: "Workflow cancelled"
-    ]
+    (self.engine isCancelled: self.workflowId)
+      ifTrue: [CancellationError signal: "Workflow cancelled"]
     handle
 
   /// Return the version to use for a named code change.
@@ -489,31 +476,30 @@ typed Actor subclass: WorkflowContext
   /// ```beamtalk
   /// v := ctx version: "payment-flow" defaultVersion: 1 maxVersion: 2
   /// ```
-  version: name :: String defaultVersion: defaultVer :: Integer maxVersion: _maxVer :: Integer -> Integer =>
+  version: name :: String
+      defaultVersion: defaultVer :: Integer
+      maxVersion: _maxVer :: Integer -> Integer =>
     // ── Replay path ──
-    self.isReplaying
-      ifTrue: [
-        #[firstType, _secondType, firstIdx, _secondIdx] := WorkflowContext peekEventPair: self.replayCursor history: self.eventHistory
-        firstType =:= #VersionMarker
-          ifTrue: [
-            markerEvent := self.eventHistory at: firstIdx
-            // The payload is a JsonValue read back from persisted history;
-            // narrow it so a corrupt marker fails loudly instead of leaking
-            // a non-Integer to the workflow's branching logic.
-            recorded := (markerEvent payload at: #version) match: [
-              v :: Integer -> v;
-              _ -> self error: "VersionMarker version payload is not an Integer"
-            ]
-            self.replayCursor := firstIdx
-            ^recorded
-          ]
+    self.isReplaying ifTrue: [
+      #[firstType, _secondType, firstIdx, _secondIdx] := WorkflowContext
+        peekEventPair: self.replayCursor
+        history: self.eventHistory
+      firstType =:= #VersionMarker ifTrue: [
+        markerEvent := self.eventHistory at: firstIdx
+        // The payload is a JsonValue read back from persisted history;
+        // narrow it so a corrupt marker fails loudly instead of leaking
+        // a non-Integer to the workflow's branching logic.
+        recorded := (markerEvent payload at: #version) match: [
+          v :: Integer -> v;
+          _ -> self error: "VersionMarker version payload is not an Integer"
+        ]
+        self.replayCursor := firstIdx
+        ^recorded
       ]
+    ]
     // ── Live execution ──
     self.isReplaying := false
-    self.engine
-      recordVersionMarker: name
-      version: defaultVer
-      workflowId: self.workflowId
+    self.engine recordVersionMarker: name version: defaultVer workflowId: self.workflowId
     self.replayCursor := self.replayCursor + 1
     defaultVer
 
@@ -530,46 +516,40 @@ typed Actor subclass: WorkflowContext
   waitForSignal: name :: String timeout: ms :: Integer -> Object | Nil =>
     deadline := (Time nowMs) + ms
     found := WorkflowContext findSignal: name in: self.deliveredSignals
-    found found
-      ifTrue: [
-        self.deliveredSignals := found remaining
-        self.receivedSignals := self.receivedSignals ++ #(found signal)
-        ^found signal payload
-      ]
-    [true]
-      whileTrue: [
-        (Time nowMs) >= deadline ifTrue: [
-          self error: "waitForSignal timed out after {ms}ms"
+    found found ifTrue: [
+      self.deliveredSignals := found remaining
+      self.receivedSignals := self.receivedSignals ++ #(found signal)
+      ^found signal payload
+    ]
+    [true] whileTrue: [
+      (Time nowMs) >= deadline ifTrue: [self error: "waitForSignal timed out after {ms}ms"]
+      newSignals := self.isReplaying
+        ifTrue: [
+          WorkflowContext collectReplaySignalsFrom: self.replayCursor + 1 history: self.eventHistory
         ]
-        newSignals := self.isReplaying
-          ifTrue: [
-            WorkflowContext collectReplaySignalsFrom: self.replayCursor + 1 history: self.eventHistory
+        ifFalse: [self.engine drainSignals: self.workflowId]
+      cursorAdvance := self.isReplaying ifTrue: [newSignals size] ifFalse: [0]
+      self.replayCursor := self.replayCursor + cursorAdvance
+      self.deliveredSignals := self.deliveredSignals ++ newSignals
+      self.workflowVars := self.deliveredSignals
+        inject: self.workflowVars
+        into: [:vars :sig |
+          (self.signalHandlers at: sig name ifAbsent: [nil]) match: [
+            nil -> vars;
+            h -> h value: sig payload value: vars
           ]
-          ifFalse: [self.engine drainSignals: self.workflowId]
-        cursorAdvance := self.isReplaying ifTrue: [newSignals size] ifFalse: [0]
-        self.replayCursor := self.replayCursor + cursorAdvance
-        self.deliveredSignals := self.deliveredSignals ++ newSignals
-        self.workflowVars := self.deliveredSignals
-          inject: self.workflowVars
-          into: [:vars :sig |
-            (self.signalHandlers at: sig name ifAbsent: [nil]) match: [
-              nil -> vars;
-              h -> h value: sig payload value: vars
-            ]
-          ]
-        found2 := WorkflowContext findSignal: name in: self.deliveredSignals
-        found2 found
-          ifTrue: [
-            self.deliveredSignals := found2 remaining
-            self.receivedSignals := self.receivedSignals ++ #(found2 signal)
-            ^found2 signal payload
-          ]
-        (self.engine isCancelled: self.workflowId) ifTrue: [
-          CancellationError signal: "Workflow cancelled"
         ]
-        self.deliveredSignals := #()
-        Timer sleep: 50
+      found2 := WorkflowContext findSignal: name in: self.deliveredSignals
+      found2 found ifTrue: [
+        self.deliveredSignals := found2 remaining
+        self.receivedSignals := self.receivedSignals ++ #(found2 signal)
+        ^found2 signal payload
       ]
+      (self.engine isCancelled: self.workflowId)
+        ifTrue: [CancellationError signal: "Workflow cancelled"]
+      self.deliveredSignals := #()
+      Timer sleep: 50
+    ]
 
   /// Block until the condition block evaluates to true or timeout expires.
   ///
@@ -577,38 +557,35 @@ typed Actor subclass: WorkflowContext
   /// ```beamtalk
   /// ctx waitForCondition: [:vars | vars at: #approved] timeout: 86400000
   /// ```
-  waitForCondition: block :: Block(Dictionary(Symbol, Object), Object) timeout: ms :: Integer -> Nil =>
+  waitForCondition: block :: Block(Dictionary(Symbol, Object), Object)
+      timeout: ms :: Integer -> Nil =>
     deadline := (Time nowMs) + ms
     ((block value: self.workflowVars) =:= true) ifTrue: [^nil]
-    [true]
-      whileTrue: [
-        (Time nowMs) >= deadline ifTrue: [
-          self error: "waitForCondition timed out after {ms}ms"
+    [true] whileTrue: [
+      (Time nowMs) >= deadline ifTrue: [self error: "waitForCondition timed out after {ms}ms"]
+      newSignals := self.isReplaying
+        ifTrue: [
+          WorkflowContext collectReplaySignalsFrom: self.replayCursor + 1 history: self.eventHistory
         ]
-        newSignals := self.isReplaying
-          ifTrue: [
-            WorkflowContext collectReplaySignalsFrom: self.replayCursor + 1 history: self.eventHistory
+        ifFalse: [self.engine drainSignals: self.workflowId]
+      cursorAdvance := self.isReplaying ifTrue: [newSignals size] ifFalse: [0]
+      self.replayCursor := self.replayCursor + cursorAdvance
+      self.deliveredSignals := self.deliveredSignals ++ newSignals
+      self.workflowVars := self.deliveredSignals
+        inject: self.workflowVars
+        into: [:vars :sig |
+          (self.signalHandlers at: sig name ifAbsent: [nil]) match: [
+            nil -> vars;
+            h -> h value: sig payload value: vars
           ]
-          ifFalse: [self.engine drainSignals: self.workflowId]
-        cursorAdvance := self.isReplaying ifTrue: [newSignals size] ifFalse: [0]
-        self.replayCursor := self.replayCursor + cursorAdvance
-        self.deliveredSignals := self.deliveredSignals ++ newSignals
-        self.workflowVars := self.deliveredSignals
-          inject: self.workflowVars
-          into: [:vars :sig |
-            (self.signalHandlers at: sig name ifAbsent: [nil]) match: [
-              nil -> vars;
-              h -> h value: sig payload value: vars
-            ]
-          ]
-        self.receivedSignals := self.receivedSignals ++ self.deliveredSignals
-        self.deliveredSignals := #()
-        ((block value: self.workflowVars) =:= true) ifTrue: [^nil]
-        (self.engine isCancelled: self.workflowId) ifTrue: [
-          CancellationError signal: "Workflow cancelled"
         ]
-        Timer sleep: 50
-      ]
+      self.receivedSignals := self.receivedSignals ++ self.deliveredSignals
+      self.deliveredSignals := #()
+      ((block value: self.workflowVars) =:= true) ifTrue: [^nil]
+      (self.engine isCancelled: self.workflowId)
+        ifTrue: [CancellationError signal: "Workflow cancelled"]
+      Timer sleep: 50
+    ]
 
   // ═══════════════════════════════════════════════════════════════════
   // Signal accessors
@@ -630,9 +607,7 @@ typed Actor subclass: WorkflowContext
   pollSignals -> List(Signal) =>
     self.isReplaying ifTrue: [^self drainAndClearSignals]
     signals := self.engine drainSignals: self.workflowId
-    signals size > 0 ifTrue: [
-      self.deliveredSignals := self.deliveredSignals ++ signals
-    ]
+    signals size > 0 ifTrue: [self.deliveredSignals := self.deliveredSignals ++ signals]
     self drainAndClearSignals
 
   /// Request continue-as-new: record the event and return a ContinueAsNewRequest.

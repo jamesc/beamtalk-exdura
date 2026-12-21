@@ -14,11 +14,10 @@ TestCase subclass: ContinueAsNewTest
     self
 
   tearDown =>
-    self.client isNil
-      ifFalse: [
-        [self.client destroy] on: Error do: [:e | nil]
-        [self.client stop] on: Error do: [:e | nil]
-      ]
+    self.client isNil ifFalse: [
+      [self.client destroy] on: Error do: [:e | nil]
+      [self.client stop] on: Error do: [:e | nil]
+    ]
     self.client := nil
 
   // === ContinueAsNewRequest sentinel ===

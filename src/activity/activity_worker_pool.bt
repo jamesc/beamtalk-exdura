@@ -105,7 +105,10 @@ typed Actor subclass: ActivityWorkerPool
   /// pool executeActivity: TestActivities selector: #doubleIt:
   ///   args: #(5) timeout: nil
   /// ```
-  executeActivity: activityClass :: Activity class selector: selector :: Symbol args: args :: List timeout: timeout :: Integer | Nil -> ActivityOutcome =>
+  executeActivity: activityClass :: Activity class
+      selector: selector :: Symbol
+      args: args :: List
+      timeout: timeout :: Integer | Nil -> ActivityOutcome =>
     // Enforce concurrency limit
     self.activeCount >= self.maxConcurrent ifTrue: [^ActivityOutcome rejected]
     self.activeCount := self.activeCount + 1
@@ -114,16 +117,12 @@ typed Actor subclass: ActivityWorkerPool
     // surface the failure as a rejection. Mutating Actor state inside a
     // closure is disallowed, so check the Result out-of-line.
     startResult := self.supervisor startChild
-    startResult isError
-      ifTrue: [
-        self.activeCount := self.activeCount - 1
-        ^ActivityOutcome rejected
-      ]
+    startResult isError ifTrue: [
+      self.activeCount := self.activeCount - 1
+      ^ActivityOutcome rejected
+    ]
     worker := startResult unwrap
-    worker
-      initWith: activityClass
-      selector: selector
-      args: args
+    worker initWith: activityClass selector: selector args: args
     // Set up timeout: kill worker process after timeout ms. Uses Pid kill to
     // force immediate process termination, which causes the pending
     // gen_server call to fail instantly. When timeout is nil, a NullTimer
@@ -150,9 +149,9 @@ typed Actor subclass: ActivityWorkerPool
         // child of this pool's ActivityWorkerSupervisor. A
         // timeout-killed worker is already dead; stop then just no-ops/errors.
         [worker stop] on: Error do: [:e2 | nil]
-        firedByTimeout ifTrue: [
-          ^ActivityOutcome timedOut
-        ] ifFalse: [^ActivityOutcome failed: e message]
+        firedByTimeout
+          ifTrue: [^ActivityOutcome timedOut]
+          ifFalse: [^ActivityOutcome failed: e message]
       ]
     // Success: wrap result unconditionally
     self.activeCount := self.activeCount - 1

@@ -14,9 +14,7 @@ TestCase subclass: WorkflowOptionsTest
 
   setUp =>
     // Clean on-disk event/snapshot files from previous runs
-    (File isDirectory: "data") ifTrue: [
-      [File deleteAll: "data"] on: Error do: [:e | nil]
-    ]
+    (File isDirectory: "data") ifTrue: [[File deleteAll: "data"] on: Error do: [:e | nil]]
     // Create fresh actors
     self.store := EventStore spawn
     self.engine := WorkflowEngine withStore: self.store
@@ -32,11 +30,10 @@ TestCase subclass: WorkflowOptionsTest
 
   tearDown =>
     self.engine isNil ifFalse: [[self.engine stop] on: Error do: [:e | nil]]
-    self.store isNil
-      ifFalse: [
-        [self.store destroy] on: Error do: [:e | nil]
-        [self.store stop] on: Error do: [:e | nil]
-      ]
+    self.store isNil ifFalse: [
+      [self.store destroy] on: Error do: [:e | nil]
+      [self.store stop] on: Error do: [:e | nil]
+    ]
     [self.counterTable delete] on: Error do: [:e | nil]
 
   // ── Helpers ──
@@ -51,41 +48,32 @@ TestCase subclass: WorkflowOptionsTest
   /// Polls every 50ms up to the given timeout in milliseconds.
   awaitWorkflow: workflowId timeout: timeoutMs :: Integer =>
     deadline := Time nowMs + timeoutMs
-    [true]
-      whileTrue: [
-        exec := self.store getExecution: workflowId
-        (exec isNil not
-          and: [
-            exec status =:= #completed or: [
-              exec status =:= #failed or: [exec status =:= #cancelled]
-            ]
-          ]) ifTrue: [^exec]
-        Time nowMs >= deadline ifTrue: [
-          self error: "Timed out waiting for {workflowId}"
-        ]
-        Timer sleep: 50
+    [true] whileTrue: [
+      exec := self.store getExecution: workflowId
+      (exec isNil not and: [
+        exec status =:= #completed or: [exec status =:= #failed or: [exec status =:= #cancelled]]
       ]
+      )
+        ifTrue: [^exec]
+      Time nowMs >= deadline ifTrue: [self error: "Timed out waiting for {workflowId}"]
+      Timer sleep: 50
+    ]
 
   // ── Retry Tests ──
 
   /// Activity succeeds after N failures with retry policy.
   testRetrySuccessAfterFailures =>
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-retry-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-retry-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     self.store createExecution: exec
 
     options := #{
-      #retryPolicy => #{
-        #initialInterval => 10,
-        #backoffCoefficient => 1.0,
-        #maximumAttempts => 5
-      }
+      #retryPolicy => #{#initialInterval => 10, #backoffCoefficient => 1.0, #maximumAttempts => 5}
     }
 
     result := self.engine
@@ -106,22 +94,17 @@ TestCase subclass: WorkflowOptionsTest
 
   /// Retry exhaustion propagates error.
   testRetryExhaustion =>
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-retry-2",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-retry-2",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     self.store createExecution: exec
 
     options := #{
-      #retryPolicy => #{
-        #initialInterval => 10,
-        #backoffCoefficient => 1.0,
-        #maximumAttempts => 2
-      }
+      #retryPolicy => #{#initialInterval => 10, #backoffCoefficient => 1.0, #maximumAttempts => 2}
     }
 
     // Activity fails 5 times, but we only allow 2 attempts — should fail
@@ -144,14 +127,13 @@ TestCase subclass: WorkflowOptionsTest
 
   /// Non-retryable error skips retry and propagates immediately.
   testNonRetryableErrorSkipsRetry =>
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-nonretry-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-nonretry-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     self.store createExecution: exec
 
     options := #{
@@ -183,14 +165,13 @@ TestCase subclass: WorkflowOptionsTest
 
   /// Default retry policy (no options) succeeds on first attempt.
   testDefaultOptionsNoRetry =>
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-default-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-default-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     self.store createExecution: exec
 
     result := self.engine
@@ -207,23 +188,18 @@ TestCase subclass: WorkflowOptionsTest
 
   /// maximumAttempts: 0 means unlimited retries (per SPEC §4.1.4).
   testMaxAttemptsZeroMeansUnlimited =>
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-unlimited-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-unlimited-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     self.store createExecution: exec
 
     // maximumAttempts: 0 should retry until success (activity fails 3 times)
     options := #{
-      #retryPolicy => #{
-        #initialInterval => 10,
-        #backoffCoefficient => 1.0,
-        #maximumAttempts => 0
-      }
+      #retryPolicy => #{#initialInterval => 10, #backoffCoefficient => 1.0, #maximumAttempts => 0}
     }
 
     result := self.engine
@@ -281,17 +257,13 @@ TestCase subclass: WorkflowOptionsTest
 
     replayHistory := self.store readEvents: "wf-sleep-replay-1" fromSeq: 1
     workflow := SleepWorkflow
-    #[runner, semName] := WorkflowRunner
-      spawnForAwait: #{
-        #workflow => workflow,
-        #engine => self.engine,
-        #workflowId => "wf-sleep-replay-1",
-        #input => #{
-          #input => "world",
-          #counterTableName => self.counterTableName
-        },
-        #history => replayHistory
-      }
+    #[runner, semName] := WorkflowRunner spawnForAwait: #{
+      #workflow => workflow,
+      #engine => self.engine,
+      #workflowId => "wf-sleep-replay-1",
+      #input => #{#input => "world", #counterTableName => self.counterTableName},
+      #history => replayHistory
+    }
 
     // Measure time — replay should be near-instant (no 50ms sleep)
     startTime := Time nowMs
@@ -305,29 +277,21 @@ TestCase subclass: WorkflowOptionsTest
 
   /// Options are passed through WorkflowContext to engine.
   testRunActivityWithOptionsThroughContext =>
-    exec := WorkflowExecution
-      new: #{
-        #workflowId => "wf-ctx-opts-1",
-        #runId => "run-1",
-        #workflowType => "TestWorkflow",
-        #taskQueue => "default",
-        #startedAt => 1710000000
-      }
+    exec := WorkflowExecution new: #{
+      #workflowId => "wf-ctx-opts-1",
+      #runId => "run-1",
+      #workflowType => "TestWorkflow",
+      #taskQueue => "default",
+      #startedAt => 1710000000
+    }
     self.store createExecution: exec
 
     // Create a context and call runActivity:method:with:options:
     ctx := WorkflowContext spawnWith: #{#engine => self.engine}
-    ctx
-      initWith: self.engine
-      workflowId: "wf-ctx-opts-1"
-      history: #()
+    ctx initWith: self.engine workflowId: "wf-ctx-opts-1" history: #()
 
     options := #{
-      #retryPolicy => #{
-        #initialInterval => 10,
-        #backoffCoefficient => 1.0,
-        #maximumAttempts => 5
-      }
+      #retryPolicy => #{#initialInterval => 10, #backoffCoefficient => 1.0, #maximumAttempts => 5}
     }
 
     result :: Dictionary := ctx

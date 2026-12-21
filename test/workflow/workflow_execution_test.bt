@@ -18,15 +18,14 @@ TestCase subclass: WorkflowExecutionTest
     self assert: wf searchAttributes equals: #{}
 
   testNewWithMap =>
-    wf := WorkflowExecution
-      new: #{
-        #workflowId => "order-123",
-        #runId => "run-abc",
-        #workflowType => "OrderWorkflow",
-        #taskQueue => "default",
-        #args => #("arg1", "arg2"),
-        #startedAt => 1710000000
-      }
+    wf := WorkflowExecution new: #{
+      #workflowId => "order-123",
+      #runId => "run-abc",
+      #workflowType => "OrderWorkflow",
+      #taskQueue => "default",
+      #args => #("arg1", "arg2"),
+      #startedAt => 1710000000
+    }
     self assert: wf workflowId equals: "order-123"
     self assert: wf runId equals: "run-abc"
     self assert: wf workflowType equals: "OrderWorkflow"
@@ -48,18 +47,21 @@ TestCase subclass: WorkflowExecutionTest
 
   // BT-5139: JSON wire shape must not change.
   testJsonShapeDefault =>
-    self assert: (Json generate: WorkflowExecution new) equals: "\{""closedAt"":null,""error"":null,""result"":null,""runId"":"""",""startedAt"":0,""status"":""running"",""taskQueue"":"""",""workflowId"":"""",""workflowType"":""""}"
+    self
+      assert: (Json generate: WorkflowExecution new)
+      equals: "\{""closedAt"":null,""error"":null,""result"":null,""runId"":"""",""startedAt"":0,""status"":""running"",""taskQueue"":"""",""workflowId"":"""",""workflowType"":""""}"
 
   testJsonShapePopulated =>
-    wf := WorkflowExecution
-      new: #{
-        #workflowId => "wf-1",
-        #runId => "r",
-        #workflowType => "T",
-        #taskQueue => "q",
-        #status => #completed,
-        #result => 5,
-        #startedAt => 7,
-        #closedAt => 9
-      }
-    self assert: (Json generate: wf) equals: "\{""closedAt"":9,""error"":null,""result"":5,""runId"":""r"",""startedAt"":7,""status"":""completed"",""taskQueue"":""q"",""workflowId"":""wf-1"",""workflowType"":""T""}"
+    wf := WorkflowExecution new: #{
+      #workflowId => "wf-1",
+      #runId => "r",
+      #workflowType => "T",
+      #taskQueue => "q",
+      #status => #completed,
+      #result => 5,
+      #startedAt => 7,
+      #closedAt => 9
+    }
+    self
+      assert: (Json generate: wf)
+      equals: "\{""closedAt"":9,""error"":null,""result"":5,""runId"":""r"",""startedAt"":7,""status"":""completed"",""taskQueue"":""q"",""workflowId"":""wf-1"",""workflowType"":""T""}"

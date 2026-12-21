@@ -15,11 +15,10 @@ TestCase subclass: ExduraSupervisorTest
   setUp => self
 
   tearDown =>
-    self.client isNil
-      ifFalse: [
-        [self.client destroy] on: Error do: [:e | nil]
-        [self.client stop] on: Error do: [:e | nil]
-      ]
+    self.client isNil ifFalse: [
+      [self.client destroy] on: Error do: [:e | nil]
+      [self.client stop] on: Error do: [:e | nil]
+    ]
     self.client := nil
     // This class relies on EventStore's default (shared, relative-to-cwd)
     // "data" dir — ExduraSupervisor's own EventStore child spec has no
@@ -35,20 +34,16 @@ TestCase subclass: ExduraSupervisorTest
   /// Polls every 50ms up to the given timeout in milliseconds.
   awaitWorkflow: workflowId :: String timeout: timeoutMs :: Integer -> WorkflowExecution =>
     deadline := Time nowMs + timeoutMs
-    [true]
-      whileTrue: [
-        exec := self.client eventStore getExecution: workflowId
-        (exec isNil not
-          and: [
-            exec status =:= #completed or: [
-              exec status =:= #failed or: [exec status =:= #cancelled]
-            ]
-          ]) ifTrue: [^exec]
-        Time nowMs >= deadline ifTrue: [
-          self error: "Timed out waiting for {workflowId}"
-        ]
-        Timer sleep: 50
+    [true] whileTrue: [
+      exec := self.client eventStore getExecution: workflowId
+      (exec isNil not and: [
+        exec status =:= #completed or: [exec status =:= #failed or: [exec status =:= #cancelled]]
       ]
+      )
+        ifTrue: [^exec]
+      Time nowMs >= deadline ifTrue: [self error: "Timed out waiting for {workflowId}"]
+      Timer sleep: 50
+    ]
     self error: "unreachable"
 
   // === ExduraSupervisor config (instance-side, ADR 0135) ===
@@ -93,12 +88,7 @@ TestCase subclass: ExduraSupervisorTest
 
     // Run a two-activity workflow through the supervised engine
     wfId2 := "sup-wf-2-" ++ Time nowMs asString
-    self.client
-      start: TwoActivityWorkflow
-      id: wfId2
-      args: #(5)
-      taskQueue: "default"
-      options: #{}
+    self.client start: TwoActivityWorkflow id: wfId2 args: #(5) taskQueue: "default" options: #{}
     exec := self awaitWorkflow: wfId2 timeout: 10000
     self assert: exec notNil
     self assert: exec result equals: 20
@@ -137,12 +127,7 @@ TestCase subclass: ExduraSupervisorTest
     // A workflow using an activity (exercises WorkflowEngine's EventStore
     // and ActivityWorkerPool) must still complete after the restart.
     wfId := "cascade-restart-" ++ Time nowMs asString
-    self.client
-      start: TwoActivityWorkflow
-      id: wfId
-      args: #(5)
-      taskQueue: "default"
-      options: #{}
+    self.client start: TwoActivityWorkflow id: wfId args: #(5) taskQueue: "default" options: #{}
     exec := self awaitWorkflow: wfId timeout: 10000
     self assert: exec notNil
     self assert: exec result equals: 20
@@ -168,12 +153,13 @@ TestCase subclass: ExduraSupervisorTest
     baseUrl := "http://localhost:" ++ http port asString
     resp := (HTTPClient
       post: baseUrl ++ "/api/v1/workflows"
-      body: (Json
-        generate: #{
-          "workflowType" => "PassthroughWorkflow",
-          "id" => "sup-http-1",
-          "args" => #("hello")
-        })) unwrap
+      body: (Json generate: #{
+        "workflowType" => "PassthroughWorkflow",
+        "id" => "sup-http-1",
+        "args" => #("hello")
+      }
+      )
+    ) unwrap
     self assert: resp status equals: 202
 
   // === A rest_for_one cascade restart brings ExduraHttpServer back up,
@@ -222,12 +208,13 @@ TestCase subclass: ExduraSupervisorTest
     baseUrl := "http://localhost:" ++ httpAfter port asString
     resp := (HTTPClient
       post: baseUrl ++ "/api/v1/workflows"
-      body: (Json
-        generate: #{
-          "workflowType" => "PassthroughWorkflow",
-          "id" => "cascade-http-" ++ Time nowMs asString,
-          "args" => #("hello")
-        })) unwrap
+      body: (Json generate: #{
+        "workflowType" => "PassthroughWorkflow",
+        "id" => "cascade-http-" ++ Time nowMs asString,
+        "args" => #("hello")
+      }
+      )
+    ) unwrap
     self assert: resp status equals: 202
 
     // The OLD, pre-cascade instance is not part of the tree anymore and

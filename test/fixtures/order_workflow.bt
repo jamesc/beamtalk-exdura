@@ -15,16 +15,11 @@ Workflow subclass: OrderWorkflow
     ctx setState: #status to: "pending";
       setState: #orderId to: "";
       onQuery: "getStatus" do: [:snap | snap status]
-    ctx onQuery: "getOrder" do: [:snap |
-      #{#orderId => snap orderId, #status => snap status}
-    ]
+    ctx onQuery: "getOrder" do: [:snap | #{#orderId => snap orderId, #status => snap status}]
 
   /// Process an order: set status through stages with activities between.
   class run: orderId :: String ctx: ctx :: WorkflowContext -> Dictionary =>
     ctx setState: #orderId to: orderId; setState: #status to: "processing"
-    ctx
-      runActivity: TestActivities
-      method: #doubleIt:
-      with: #(42)
+    ctx runActivity: TestActivities method: #doubleIt: with: #(42)
     ctx setState: #status to: "completed"
     #{#orderId => orderId, #status => "completed"}

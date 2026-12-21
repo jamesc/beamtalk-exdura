@@ -8,11 +8,6 @@
 Workflow subclass: PollerWorkflow
 
   class run: cursor :: String ctx: ctx :: WorkflowContext -> String =>
-    result :: Dictionary := ctx
-      runActivity: BatchActivities
-      method: #fetchBatch:
-      with: #(cursor)
+    result :: Dictionary := ctx runActivity: BatchActivities method: #fetchBatch: with: #(cursor)
     nextCursor := result at: #nextCursor
-    nextCursor isNil ifTrue: [
-      "done"
-    ] ifFalse: [ctx continueAsNew: #(nextCursor)]
+    nextCursor isNil ifTrue: ["done"] ifFalse: [ctx continueAsNew: #(nextCursor)]

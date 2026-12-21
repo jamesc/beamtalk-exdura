@@ -36,13 +36,10 @@ typed Actor subclass: TimerManager
     // If started > fired, the last (started - fired) timers are pending.
     startedCount := 0
     firedCount := 0
-    events
-      do: [:evt |
-        evt eventType =:= #TimerStarted ifTrue: [
-          startedCount := startedCount + 1
-        ]
-        evt eventType =:= #TimerFired ifTrue: [firedCount := firedCount + 1]
-      ]
+    events do: [:evt |
+      evt eventType =:= #TimerStarted ifTrue: [startedCount := startedCount + 1]
+      evt eventType =:= #TimerFired ifTrue: [firedCount := firedCount + 1]
+    ]
     pendingCount := startedCount - firedCount
     pendingCount <= 0 ifTrue: [^#()]
     // Collect all TimerStarted events, take the last pendingCount.
@@ -50,21 +47,20 @@ typed Actor subclass: TimerManager
     started := events select: [:e | e eventType =:= #TimerStarted]
     diff := started size - pendingCount
     dropCount := diff > 0 ifTrue: [diff] ifFalse: [0]
-    (started drop: dropCount)
-      collect: [:e |
-        p := e payload
-        durDefault := 0
-        dur := (p at: #duration ifAbsent: [durDefault]) match: [
-          d :: Integer -> d;
-          _ -> durDefault
-        ]
-        fireAtDefault := e timestamp + dur
-        fireAt := (p at: #fireAt ifAbsent: [fireAtDefault]) match: [
-          f :: Integer -> f;
-          _ -> fireAtDefault
-        ]
-        TimerInfo new: #{#duration => dur, #fireAt => fireAt}
+    (started drop: dropCount) collect: [:e |
+      p := e payload
+      durDefault := 0
+      dur := (p at: #duration ifAbsent: [durDefault]) match: [
+        d :: Integer -> d;
+        _ -> durDefault
       ]
+      fireAtDefault := e timestamp + dur
+      fireAt := (p at: #fireAt ifAbsent: [fireAtDefault]) match: [
+        f :: Integer -> f;
+        _ -> fireAtDefault
+      ]
+      TimerInfo new: #{#duration => dur, #fireAt => fireAt}
+    ]
 
   /// Return the current status of the timer manager.
   ///
@@ -115,20 +111,18 @@ typed Actor subclass: TimerManager
     store := self eventStore
     engine := self engine
     count := 0
-    workflowIds
-      do: [:wfId |
-        pending := TimerManager findPendingTimers: (store readEvents: wfId fromSeq: 1)
-        pending
-          do: [:timerInfo |
-            remaining := engine
-              reconstructTimer: timerInfo duration
-              fireAt: timerInfo fireAt
-              workflowId: wfId
-            remaining > 0 ifTrue: [Timer sleep: remaining]
-            engine recordTimerFired: timerInfo duration workflowId: wfId
-          ]
-        count := count + pending size
+    workflowIds do: [:wfId |
+      pending := TimerManager findPendingTimers: (store readEvents: wfId fromSeq: 1)
+      pending do: [:timerInfo |
+        remaining := engine
+          reconstructTimer: timerInfo duration
+          fireAt: timerInfo fireAt
+          workflowId: wfId
+        remaining > 0 ifTrue: [Timer sleep: remaining]
+        engine recordTimerFired: timerInfo duration workflowId: wfId
       ]
+      count := count + pending size
+    ]
     self.pendingCount := count
     self.status := #ready
     count

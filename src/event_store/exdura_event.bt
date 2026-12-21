@@ -27,9 +27,7 @@ typed Value subclass: ExduraEvent
   class jsonMapping -> JsonMapping =>
     JsonMapping new
       |> mapField: #eventId
-      |> mapField: #eventType
-         to: "eventType"
-         using: [:t :: Symbol | t asString]
+      |> mapField: #eventType to: "eventType" using: [:t :: Symbol | t asString]
       |> mapField: #timestamp
       |> mapField: #payload
 

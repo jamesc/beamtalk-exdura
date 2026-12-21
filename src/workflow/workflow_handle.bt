@@ -34,21 +34,19 @@ typed Value subclass: WorkflowHandle
   /// result := handle result   // blocks until done
   /// ```
   result -> Object =>
-    [true]
-      whileTrue: [
-        exec := self client getExecution: self workflowId
-        exec isNil
-          ifFalse: [
-            exec status matchExhaustive: [
-              #running -> nil;
-              #completed -> [^exec result] value;
-              #failed -> self error: "Workflow failed: {exec result}";
-              #cancelled -> self error: "Workflow cancelled: {self workflowId}";
-              #continued_as_new -> nil
-            ]
-          ]
-        Timer sleep: 100
+    [true] whileTrue: [
+      exec := self client getExecution: self workflowId
+      exec isNil ifFalse: [
+        exec status matchExhaustive: [
+          #running -> nil;
+          #completed -> [^exec result] value;
+          #failed -> self error: "Workflow failed: {exec result}";
+          #cancelled -> self error: "Workflow cancelled: {self workflowId}";
+          #continued_as_new -> nil
+        ]
       ]
+      Timer sleep: 100
+    ]
 
   /// Block until the workflow completes or the timeout (ms) expires.
   ///
@@ -58,21 +56,17 @@ typed Value subclass: WorkflowHandle
   /// ```
   result: timeout :: Integer -> Object =>
     deadline := (Time nowMs) + timeout
-    [true]
-      whileTrue: [
-        exec := self client getExecution: self workflowId
-        exec isNil
-          ifFalse: [
-            exec status matchExhaustive: [
-              #running -> nil;
-              #completed -> [^exec result] value;
-              #failed -> self error: "Workflow failed: {exec result}";
-              #cancelled -> self error: "Workflow cancelled: {self workflowId}";
-              #continued_as_new -> nil
-            ]
-          ]
-        (Time nowMs) >= deadline ifTrue: [
-          self error: "Workflow result timed out after {timeout}ms"
+    [true] whileTrue: [
+      exec := self client getExecution: self workflowId
+      exec isNil ifFalse: [
+        exec status matchExhaustive: [
+          #running -> nil;
+          #completed -> [^exec result] value;
+          #failed -> self error: "Workflow failed: {exec result}";
+          #cancelled -> self error: "Workflow cancelled: {self workflowId}";
+          #continued_as_new -> nil
         ]
-        Timer sleep: 100
       ]
+      (Time nowMs) >= deadline ifTrue: [self error: "Workflow result timed out after {timeout}ms"]
+      Timer sleep: 100
+    ]

@@ -15,9 +15,8 @@ TestCase subclass: VersioningTest
 
   setUp =>
     // Clean data dir if needed
-    (File isDirectory: self.testDir) ifTrue: [
-      [File deleteAll: self.testDir] on: Error do: [:e | nil]
-    ]
+    (File isDirectory: self.testDir)
+      ifTrue: [[File deleteAll: self.testDir] on: Error do: [:e | nil]]
     // Create fresh actors
     self.store := EventStore spawnWith: #{#dataDir => self.testDir}
     self.engine := WorkflowEngine withStore: self.store
@@ -31,11 +30,10 @@ TestCase subclass: VersioningTest
 
   tearDown =>
     self.engine isNil ifFalse: [[self.engine stop] on: Error do: [:e | nil]]
-    self.store isNil
-      ifFalse: [
-        [self.store destroy] on: Error do: [:e | nil]
-        [self.store stop] on: Error do: [:e | nil]
-      ]
+    self.store isNil ifFalse: [
+      [self.store destroy] on: Error do: [:e | nil]
+      [self.store stop] on: Error do: [:e | nil]
+    ]
     [self.counterTable delete] on: Error do: [:e | nil]
 
   // ── Helpers ──
@@ -49,29 +47,22 @@ TestCase subclass: VersioningTest
   /// Poll for a workflow to reach a terminal status.
   awaitWorkflow: workflowId timeout: timeoutMs :: Integer =>
     deadline := Time nowMs + timeoutMs
-    [true]
-      whileTrue: [
-        exec := self.store getExecution: workflowId
-        (exec notNil
-          and: [
-            exec status =:= #completed or: [
-              exec status =:= #failed or: [exec status =:= #cancelled]
-            ]
-          ]) ifTrue: [^exec]
-        Time nowMs >= deadline ifTrue: [
-          self error: "Timed out waiting for {workflowId}"
-        ]
-        Timer sleep: 50
+    [true] whileTrue: [
+      exec := self.store getExecution: workflowId
+      (exec notNil and: [
+        exec status =:= #completed or: [exec status =:= #failed or: [exec status =:= #cancelled]]
       ]
+      )
+        ifTrue: [^exec]
+      Time nowMs >= deadline ifTrue: [self error: "Timed out waiting for {workflowId}"]
+      Timer sleep: 50
+    ]
 
   // ── Tests ──
 
   /// First execution records a VersionMarker event and returns defaultVersion.
   testFirstExecutionRecordsVersionMarkerAndReturnsDefault =>
-    self.engine
-      startWorkflow: VersionedWorkflowV1
-      id: "wf-ver-1"
-      args: #("test")
+    self.engine startWorkflow: VersionedWorkflowV1 id: "wf-ver-1" args: #("test")
     self awaitWorkflow: "wf-ver-1" timeout: 10000
 
     // Verify workflow completed
@@ -94,10 +85,7 @@ TestCase subclass: VersioningTest
   /// BT-5330: a version read back from persisted history is an Integer
   /// (version:defaultVersion:maxVersion: is declared to return Integer).
   testPersistedVersionIsInteger =>
-    self.engine
-      startWorkflow: VersionedWorkflowV1
-      id: "wf-ver-int"
-      args: #("test")
+    self.engine startWorkflow: VersionedWorkflowV1 id: "wf-ver-int" args: #("test")
     self awaitWorkflow: "wf-ver-int" timeout: 10000
     events := self.store readEvents: "wf-ver-int" fromSeq: 1
     marker := (events select: [:e | e eventType =:= #VersionMarker]) at: 1
@@ -108,39 +96,22 @@ TestCase subclass: VersioningTest
   /// BT-5330: a corrupt (non-Integer) recorded version fails the replay
   /// instead of leaking a non-Integer into the workflow's branching.
   testCorruptVersionMarkerFailsReplay =>
-    self.engine
-      startWorkflow: VersionedWorkflowV1
-      id: "wf-ver-bad"
-      args: #("test")
+    self.engine startWorkflow: VersionedWorkflowV1 id: "wf-ver-bad" args: #("test")
     self awaitWorkflow: "wf-ver-bad" timeout: 10000
     history := self.store readEvents: "wf-ver-bad" fromSeq: 1
-    corrupt := history
-      collect: [:e |
-        e eventType =:= #VersionMarker ifTrue: [
-          e withPayload: #{#name => "payment-flow", #version => "1"}
-        ] ifFalse: [e]
-      ]
+    corrupt := history collect: [:e |
+      e eventType =:= #VersionMarker
+        ifTrue: [e withPayload: #{#name => "payment-flow", #version => "1"}]
+        ifFalse: [e]
+    ]
     ctx := WorkflowContext spawnWith: #{#engine => self.engine}
-    ctx
-      initWith: self.engine
-      workflowId: "wf-ver-bad"
-      history: corrupt
-    self
-      should: [
-        ctx
-          version: "payment-flow"
-          defaultVersion: 1
-          maxVersion: 2
-      ]
-      raise: #user_error
+    ctx initWith: self.engine workflowId: "wf-ver-bad" history: corrupt
+    self should: [ctx version: "payment-flow" defaultVersion: 1 maxVersion: 2] raise: #user_error
 
   /// Replay returns the recorded version, not the current defaultVersion.
   testReplayReturnsRecordedVersionNotCurrentDefault =>
     // Step 1: Run workflow with defaultVersion 1
-    self.engine
-      startWorkflow: VersionedWorkflowV1
-      id: "wf-ver-2"
-      args: #("test")
+    self.engine startWorkflow: VersionedWorkflowV1 id: "wf-ver-2" args: #("test")
     self awaitWorkflow: "wf-ver-2" timeout: 10000
 
     exec := self.store getExecution: "wf-ver-2"
@@ -150,14 +121,13 @@ TestCase subclass: VersioningTest
     // Step 2: Replay with VersionedWorkflowV2 (defaultVersion changed to 2)
     // The replay should still use version 1 from the recorded history
     replayHistory := self.store readEvents: "wf-ver-2" fromSeq: 1
-    #[runner, semName] := WorkflowRunner
-      spawnForAwait: #{
-        #workflow => VersionedWorkflowV2,
-        #engine => self.engine,
-        #workflowId => "wf-ver-2",
-        #input => "test",
-        #history => replayHistory
-      }
+    #[runner, semName] := WorkflowRunner spawnForAwait: #{
+      #workflow => VersionedWorkflowV2,
+      #engine => self.engine,
+      #workflowId => "wf-ver-2",
+      #input => "test",
+      #history => replayHistory
+    }
     runner go!
     WorkflowRunner await: semName timeout: 10000
 
@@ -170,10 +140,7 @@ TestCase subclass: VersioningTest
 
   /// Multiple version markers with different names coexist.
   testMultipleVersionMarkersCoexist =>
-    self.engine
-      startWorkflow: MultiVersionWorkflow
-      id: "wf-ver-3"
-      args: #("test")
+    self.engine startWorkflow: MultiVersionWorkflow id: "wf-ver-3" args: #("test")
     self awaitWorkflow: "wf-ver-3" timeout: 10000
 
     exec := self.store getExecution: "wf-ver-3"
@@ -195,20 +162,14 @@ TestCase subclass: VersioningTest
   /// Version branching pattern from SPEC section 6.4.
   testVersionBranchingPattern =>
     // Run with V1 workflow (defaultVersion: 1)
-    self.engine
-      startWorkflow: VersionedWorkflowV1
-      id: "wf-branch-1"
-      args: #("test")
+    self.engine startWorkflow: VersionedWorkflowV1 id: "wf-branch-1" args: #("test")
     self awaitWorkflow: "wf-branch-1" timeout: 10000
 
     exec1 := self.store getExecution: "wf-branch-1"
     self assert: exec1 result equals: "v1-result"
 
     // Run a NEW workflow with V2 workflow (defaultVersion: 2)
-    self.engine
-      startWorkflow: VersionedWorkflowV2
-      id: "wf-branch-2"
-      args: #("test")
+    self.engine startWorkflow: VersionedWorkflowV2 id: "wf-branch-2" args: #("test")
     self awaitWorkflow: "wf-branch-2" timeout: 10000
 
     exec2 := self.store getExecution: "wf-branch-2"
@@ -217,10 +178,7 @@ TestCase subclass: VersioningTest
   /// Replay with changed defaultVersion returns original version.
   testReplayWithChangedDefaultReturnsOriginal =>
     // Step 1: Original execution with defaultVersion 1
-    self.engine
-      startWorkflow: VersionedWorkflowV1
-      id: "wf-ver-replay"
-      args: #("test")
+    self.engine startWorkflow: VersionedWorkflowV1 id: "wf-ver-replay" args: #("test")
     self awaitWorkflow: "wf-ver-replay" timeout: 10000
 
     originalExec := self.store getExecution: "wf-ver-replay"
@@ -235,14 +193,13 @@ TestCase subclass: VersioningTest
     self assert: ((markers at: 1) payload at: #version) equals: 1
 
     // Step 3: Replay with V2 workflow (defaultVersion changed to 2)
-    #[runner, semName] := WorkflowRunner
-      spawnForAwait: #{
-        #workflow => VersionedWorkflowV2,
-        #engine => self.engine,
-        #workflowId => "wf-ver-replay",
-        #input => "data",
-        #history => replayHistory
-      }
+    #[runner, semName] := WorkflowRunner spawnForAwait: #{
+      #workflow => VersionedWorkflowV2,
+      #engine => self.engine,
+      #workflowId => "wf-ver-replay",
+      #input => "data",
+      #history => replayHistory
+    }
     runner go!
     WorkflowRunner await: semName timeout: 10000
 

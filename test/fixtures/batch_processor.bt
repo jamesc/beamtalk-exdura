@@ -11,10 +11,5 @@ Workflow subclass: BatchProcessor
 
   class run: items :: List(Integer) ctx: ctx :: WorkflowContext -> List =>
     handles := items
-      collect: [:item |
-        ctx
-          startChildWorkflow: ChildDoubler
-          method: #run:
-          with: #(item)
-      ]
+      collect: [:item | ctx startChildWorkflow: ChildDoubler method: #run: with: #(item)]
     handles collect: [:h | h result]

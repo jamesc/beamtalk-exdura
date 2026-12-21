@@ -15,14 +15,8 @@ Workflow subclass: CancellableParentWorkflow
   /// the child, the parent enters a long activity — this provides the
   /// window for cancellation during testing.
   class run: value :: Object ctx: ctx :: WorkflowContext -> Dictionary =>
-    handle := ctx
-      startChildWorkflow: SlowWorkflow
-      method: #run:
-      with: #(10000)
+    handle := ctx startChildWorkflow: SlowWorkflow method: #run: with: #(10000)
     // Do a long activity that creates a safe point for cancellation
-    ctx
-      runActivity: CancellationActivities
-      method: #longTask:
-      with: #(value)
+    ctx runActivity: CancellationActivities method: #longTask: with: #(value)
     result := handle result
     #{#value => value, #childResult => result}

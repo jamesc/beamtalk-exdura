@@ -11,14 +11,8 @@
 Object subclass: MultiVersionWorkflow
 
   class run: _args ctx: ctx :: WorkflowContext -> String =>
-    payV := ctx
-      version: "payment-flow"
-      defaultVersion: 1
-      maxVersion: 2
-    notifyV := ctx
-      version: "notification-flow"
-      defaultVersion: 2
-      maxVersion: 3
+    payV := ctx version: "payment-flow" defaultVersion: 1 maxVersion: 2
+    notifyV := ctx version: "notification-flow" defaultVersion: 2 maxVersion: 3
     payLabel := payV == 1 ifTrue: ["pay-v1"] ifFalse: ["pay-v2"]
     notifyLabel := notifyV == 2 ifTrue: ["notify-v2"] ifFalse: ["notify-v3"]
     "{payLabel}:{notifyLabel}"

@@ -13,11 +13,10 @@ TestCase subclass: ExduraClientTest
     self
 
   tearDown =>
-    self.client isNil
-      ifFalse: [
-        [self.client destroy] on: Error do: [:e | nil]
-        [self.client stop] on: Error do: [:e | nil]
-      ]
+    self.client isNil ifFalse: [
+      [self.client destroy] on: Error do: [:e | nil]
+      [self.client stop] on: Error do: [:e | nil]
+    ]
     self.client := nil
 
   // ── Helpers ──
@@ -26,20 +25,16 @@ TestCase subclass: ExduraClientTest
   /// Polls every 50ms up to the given timeout in milliseconds.
   awaitWorkflow: workflowId :: String timeout: timeoutMs :: Integer -> WorkflowExecution =>
     deadline := Time nowMs + timeoutMs
-    [true]
-      whileTrue: [
-        exec := self.client eventStore getExecution: workflowId
-        (exec isNil not
-          and: [
-            exec status =:= #completed or: [
-              exec status =:= #failed or: [exec status =:= #cancelled]
-            ]
-          ]) ifTrue: [^exec]
-        Time nowMs >= deadline ifTrue: [
-          self error: "Timed out waiting for {workflowId}"
-        ]
-        Timer sleep: 50
+    [true] whileTrue: [
+      exec := self.client eventStore getExecution: workflowId
+      (exec isNil not and: [
+        exec status =:= #completed or: [exec status =:= #failed or: [exec status =:= #cancelled]]
       ]
+      )
+        ifTrue: [^exec]
+      Time nowMs >= deadline ifTrue: [self error: "Timed out waiting for {workflowId}"]
+      Timer sleep: 50
+    ]
     self error: "unreachable"
 
   // === ExduraClient connect: ===
@@ -141,32 +136,20 @@ TestCase subclass: ExduraClientTest
     self awaitWorkflow: "client-type-1" timeout: 10000
     filtered := self.client list: #{#workflowType => "PassthroughWorkflow"}
     self assert: filtered size >= 1
-    filtered do: [:e |
-      self assert: e workflowType equals: "PassthroughWorkflow"
-    ]
+    filtered do: [:e | self assert: e workflowType equals: "PassthroughWorkflow"]
 
   // === Signal/query/cancel ===
   testSignalReturnsNil =>
-    result := self.client
-      signal: "wf-1"
-      name: "test"
-      payload: #{}
+    result := self.client signal: "wf-1" name: "test" payload: #{}
     self assert: result equals: nil
 
   testQueryWithNoHandlersRaisesError =>
-    result := [
-      self.client query: "wf-1" name: "getStatus"
-    ] on: Error do: [:e | #error]
+    result := [self.client query: "wf-1" name: "getStatus"] on: Error do: [:e | #error]
     self assert: result equals: #error
 
   testCancelReturnsNil =>
     // Start a workflow so cancel: has a valid target
-    self.client
-      start: SlowWorkflow
-      id: "cancel-wf-1"
-      args: #(500)
-      taskQueue: "default"
-      options: #{}
+    self.client start: SlowWorkflow id: "cancel-wf-1" args: #(500) taskQueue: "default" options: #{}
     // Wait for workflow to complete
     self awaitWorkflow: "cancel-wf-1" timeout: 10000
     // Cancel a completed workflow returns nil

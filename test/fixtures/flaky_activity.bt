@@ -26,6 +26,6 @@ Activity subclass: FlakyActivity
     counter := Ets named: #flaky_activity_state
     current := counter at: key ifAbsent: [0]
     counter at: key put: current + 1
-    current < failCount ifTrue: [
-      self error: "FlakyActivity failed (attempt {current + 1})"
-    ] ifFalse: [#{#result => "success", #attempts => current + 1}]
+    current < failCount
+      ifTrue: [self error: "FlakyActivity failed (attempt {current + 1})"]
+      ifFalse: [#{#result => "success", #attempts => current + 1}]

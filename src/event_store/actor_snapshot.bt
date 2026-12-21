@@ -32,9 +32,9 @@ typed Actor subclass: ActorSnapshot
   /// snap capturedFieldNames   // => #(#status, #orderId, ...)
   /// ```
   class of: actor :: Actor -> ActorSnapshot =>
-    data := actor fieldNames inject: #{} into: [:acc :name |
-      acc at: name put: (actor fieldAt: name)
-    ]
+    data := actor fieldNames
+      inject: #{}
+      into: [:acc :name | acc at: name put: (actor fieldAt: name)]
     self spawnWith: #{#fields => data}
 
   /// Return the captured field names as a list of symbols.
@@ -58,6 +58,4 @@ typed Actor subclass: ActorSnapshot
   /// snap bogusField   // => Error: "ActorSnapshot: no field 'bogusField'"
   /// ```
   doesNotUnderstand: selector :: Symbol args: _arguments :: List -> Object =>
-    self.fields at: selector ifAbsent: [
-      self error: "ActorSnapshot: no field '{selector}'"
-    ]
+    self.fields at: selector ifAbsent: [self error: "ActorSnapshot: no field '{selector}'"]

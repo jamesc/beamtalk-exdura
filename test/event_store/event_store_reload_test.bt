@@ -4,23 +4,20 @@ TestCase subclass: EventStoreReloadTest
   field: dataDir = "_build/bt-test-tmp/es-reload"
 
   setUp =>
-    (File isDirectory: self.dataDir) ifTrue: [
-      [File deleteAll: self.dataDir] on: Error do: [:e | nil]
-    ]
+    (File isDirectory: self.dataDir)
+      ifTrue: [[File deleteAll: self.dataDir] on: Error do: [:e | nil]]
     File mkdirAll: self.dataDir ++ "/events"
     File mkdirAll: self.dataDir ++ "/snapshots"
     self
 
   tearDown =>
-    self.store isNil
-      ifFalse: [
-        [self.store destroy] on: Error do: [:e | nil]
-        [self.store stop] on: Error do: [:e | nil]
-      ]
-    self.store := nil
-    (File isDirectory: self.dataDir) ifTrue: [
-      [File deleteAll: self.dataDir] on: Error do: [:e | nil]
+    self.store isNil ifFalse: [
+      [self.store destroy] on: Error do: [:e | nil]
+      [self.store stop] on: Error do: [:e | nil]
     ]
+    self.store := nil
+    (File isDirectory: self.dataDir)
+      ifTrue: [[File deleteAll: self.dataDir] on: Error do: [:e | nil]]
 
   /// Write an event as ETF to disk.
   writeEtfEvent: workflowId :: String event: evtDict :: Dictionary =>
@@ -51,28 +48,13 @@ TestCase subclass: EventStoreReloadTest
   testReloadsMultipleWorkflows =>
     self
       writeEtfEvent: "wf-a"
-      event: #{
-        #eventId => 1,
-        #eventType => #WorkflowStarted,
-        #timestamp => 100,
-        #payload => #{}
-      }
+      event: #{#eventId => 1, #eventType => #WorkflowStarted, #timestamp => 100, #payload => #{}}
     self
       writeEtfEvent: "wf-b"
-      event: #{
-        #eventId => 1,
-        #eventType => #WorkflowStarted,
-        #timestamp => 200,
-        #payload => #{}
-      }
+      event: #{#eventId => 1, #eventType => #WorkflowStarted, #timestamp => 200, #payload => #{}}
     self
       writeEtfEvent: "wf-b"
-      event: #{
-        #eventId => 2,
-        #eventType => #ActivityScheduled,
-        #timestamp => 300,
-        #payload => #{}
-      }
+      event: #{#eventId => 2, #eventType => #ActivityScheduled, #timestamp => 300, #payload => #{}}
     self.store := EventStore spawnWith: #{#dataDir => self.dataDir}
     eventsA := self.store readEvents: "wf-a" fromSeq: 1
     eventsB := self.store readEvents: "wf-b" fromSeq: 1
@@ -82,20 +64,13 @@ TestCase subclass: EventStoreReloadTest
   testAppendAfterReloadContinuesIds =>
     self
       writeEtfEvent: "wf-c"
-      event: #{
-        #eventId => 1,
-        #eventType => #WorkflowStarted,
-        #timestamp => 100,
-        #payload => #{}
-      }
+      event: #{#eventId => 1, #eventType => #WorkflowStarted, #timestamp => 100, #payload => #{}}
     self.store := EventStore spawnWith: #{#dataDir => self.dataDir}
     self.store
       appendEvents: "wf-c"
-      events: #(ExduraEvent new: #{
-        #eventType => #ActivityScheduled,
-        #timestamp => 200,
-        #payload => #{}
-      })
+      events: #(
+        ExduraEvent new: #{#eventType => #ActivityScheduled, #timestamp => 200, #payload => #{}}
+      )
     events := self.store readEvents: "wf-c" fromSeq: 1
     self assert: events size equals: 2
     self assert: (events at: 2) eventId equals: 2
@@ -139,13 +114,12 @@ TestCase subclass: EventStoreReloadTest
     self assert: events size equals: 0
 
   testPartiallyCorruptRecoversParsableEvents =>
-    validBin := Binary
-      serialize: #{
-        #eventId => 1,
-        #eventType => #WorkflowStarted,
-        #timestamp => 100,
-        #payload => #{}
-      }
+    validBin := Binary serialize: #{
+      #eventId => 1,
+      #eventType => #WorkflowStarted,
+      #timestamp => 100,
+      #payload => #{}
+    }
     garbageBin := Erlang erlang list_to_binary: #(255, 255, 0, 1, 2, 3)
     combined := Binary fromIolist: #(validBin, garbageBin)
     File writeBinary: (self.dataDir ++ "/events/wf-partial.etf") contents: combined

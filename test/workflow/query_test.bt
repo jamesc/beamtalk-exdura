@@ -13,20 +13,16 @@ TestCase subclass: QueryTest
     self
 
   tearDown =>
-    self.client isNil
-      ifFalse: [
-        [self.client destroy] on: Error do: [:e | nil]
-        [self.client stop] on: Error do: [:e | nil]
-      ]
+    self.client isNil ifFalse: [
+      [self.client destroy] on: Error do: [:e | nil]
+      [self.client stop] on: Error do: [:e | nil]
+    ]
     self.client := nil
 
   // === onQuery:do: registers handler with block receiving snapshot argument ===
   testOnQueryDoRegistersHandler =>
     ctx := WorkflowContext spawnWith: #{#engine => self.client engine}
-    ctx
-      initWith: (self.client engine)
-      workflowId: "wf-test"
-      history: #()
+    ctx initWith: (self.client engine) workflowId: "wf-test" history: #()
     ctx onQuery: "getStatus" do: [:snap | snap status]
     handlers := ctx queryHandlers
     self assert: handlers size equals: 1
@@ -35,10 +31,7 @@ TestCase subclass: QueryTest
   // === Multiple query handlers can be registered ===
   testMultipleQueryHandlers =>
     ctx := WorkflowContext spawnWith: #{#engine => self.client engine}
-    ctx
-      initWith: (self.client engine)
-      workflowId: "wf-test"
-      history: #()
+    ctx initWith: (self.client engine) workflowId: "wf-test" history: #()
     ctx onQuery: "getStatus" do: [:snap | snap status]
     ctx onQuery: "getOrder" do: [:snap | #{#status => snap status}]
     handlers := ctx queryHandlers
