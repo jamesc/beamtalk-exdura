@@ -1,0 +1,17 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Run on a second, freshly started node to open an `EventStore` over a data
+/// directory another node wrote.
+typed Object subclass: FreshNodeReader
+
+  /// Reload `dataDir` with a new store and answer the history of
+  /// `workflowId`. Raises if the store cannot start or be read.
+  ///
+  ///   FreshNodeReader read: "data" workflowId: "wf-1"   // => #(ExduraEvent(1: ...))
+  class read: dataDir :: String workflowId: workflowId :: String -> List(ExduraEvent) =>
+    store := EventStore spawnWith: #{#dataDir => dataDir}
+    events := store readEvents: workflowId fromSeq: 1
+    store destroy
+    store stop
+    events
