@@ -1,13 +1,17 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// The `waitForSignal:timeout:` (`kind` is `#signal`) or
-/// `waitForCondition:timeout:` (`#condition`) an execution is parked in
-/// (SPEC.md §4.5).
+/// What a `WaitStep` waits for.
+type WaitKind = #signal | #condition | #child
+
+/// The `waitForSignal:timeout:` (`kind` is `#signal`),
+/// `waitForCondition:timeout:` (`#condition`) or `ChildExecutionHandle
+/// result` (`#child`) an execution is parked in (SPEC.md §4.5, §4.7).
 ///
 /// A wait without a deadline is not recorded, so its `commandId` and
-/// `deadline` are nil. `name` is the signal's name, and `condition` the
-/// block of a condition; the other one is nil.
+/// `deadline` are nil. `name` is the signal's name or the child's workflow
+/// id, and nil for a condition. `condition` is the block of a condition, and
+/// nil for the others.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -15,7 +19,7 @@
 /// ```
 typed Value subclass: WaitStep
   field: commandId :: Integer | Nil = nil
-  field: kind :: Symbol
+  field: kind :: WaitKind
   field: name :: String | Nil = nil
   field: condition :: Block(Dictionary(Symbol, Dynamic), Object) | Nil = nil
   field: deadline :: Integer | Nil = nil
@@ -23,7 +27,7 @@ typed Value subclass: WaitStep
   field: token :: Reference
 
   /// The events that tell what became of this step. A satisfied wait has
-  /// none: the signal that satisfied it is in the history.
+  /// none: the input that satisfied it is in the history.
   ///
   ///   step outcomeTypes   // => #(#WaitTimedOut)
   outcomeTypes -> List(Symbol) => #(#WaitTimedOut)
@@ -32,4 +36,8 @@ typed Value subclass: WaitStep
   ///
   ///   step awaited   // => "signal \"approve\""
   awaited -> String =>
-    self.kind =:= #signal ifTrue: ["signal {self.name printString}"] ifFalse: ["a condition"]
+    self.kind matchExhaustive: [
+      #signal -> "signal {self.name printString}";
+      #condition -> "a condition";
+      #child -> "child workflow {self.name}"
+    ]

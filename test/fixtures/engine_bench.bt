@@ -134,6 +134,12 @@ typed Value subclass: EngineBench
     process :: ExecutionProcess := self core registry processOf: id
     process
 
+  /// The process of an execution, or nil if none runs.
+  ///
+  ///   bench processOfOrNil: "wf-1"
+  processOfOrNil: id :: String -> ExecutionProcess | Nil =>
+    self core registry processOf: id
+
   /// Give `id` a history that begins with the start of a `ScriptedWorkflow`,
   /// and run it from there. Answers its record once it ends.
   ///
@@ -162,14 +168,44 @@ typed Value subclass: EngineBench
 
   /// Replay the history of a closed execution without its last event, under
   /// the id `copy`, and answer the new record. A faithful replay ends in the
-  /// same way, and adds the one event that was left out.
+  /// same way, and adds the one event that was left out. The copy of a child
+  /// has no parent, because the parent may have closed.
   ///
   ///   (bench replay: "wf-1" as: "wf-1b") result
   replay: id :: String as: copy :: String -> ExecutionRecord =>
     history := self history: id
-    self write: copy history: (history take: history size - 1)
+    started := history first
+    orphan := started
+      withPayload: (started payload merge: #{#parentWorkflowId => nil, #parentClosePolicy => nil})
+    self write: copy history: ((history rest take: history size - 2) addFirst: orphan)
     ScratchCore resume: copy in: self core named: self.name
     self await: copy
+
+  /// The `ChildWorkflowStarted` events in a history.
+  childrenIn: id :: String -> List(ExduraEvent) =>
+    (self history: id) select: [:e | e eventType =:= #ChildWorkflowStarted]
+
+  /// The ids of the children an execution has started so far.
+  ///
+  ///   bench childIdsOf: "wf-1"
+  childIdsOf: id :: String -> List(String) =>
+    (self childrenIn: id) collect: [:e |
+      childId :: String := e payload at: #childWorkflowId
+      childId
+    ]
+
+  /// Wait until an execution has started `count` children and all of them
+  /// have a history, and answer their ids.
+  ///
+  ///   bench awaitChildren: 1 of: "wf-1"
+  awaitChildren: count :: Integer of: id :: String -> List(String) =>
+    ScratchCore
+      waitFor: "{count} children of {id}"
+      until: [
+        ids := self childIdsOf: id
+        ids size =:= count and: [ids allSatisfy: [:childId | (self typesOf: childId) isEmpty not]]
+      ]
+    self childIdsOf: id
 
   /// Everything a replay must reproduce: how an execution ended, and the
   /// types of its events.
@@ -181,7 +217,24 @@ typed Value subclass: EngineBench
 
   /// The outcome of replaying an execution's history under another id.
   ///
+  /// A resumed parent collects the children that have closed since. If the
+  /// original closed before a child did, its history does not have that
+  /// close, and it is left out here.
+  ///
   ///   (bench replayedOutcomeOf: "wf-1") =:= (bench outcomeOf: "wf-1")   // => true
   replayedOutcomeOf: id :: String -> List =>
-    self replay: id as: "{id}-again"
-    self outcomeOf: "{id}-again"
+    self replay: id as: (self copyOf: id)
+    outcome := self outcomeOf: (self copyOf: id)
+    late := (self closesIn: (self copyOf: id)) size - (self closesIn: id) size
+    late =:= 0 ifTrue: [^outcome]
+    types :: List(Symbol) := outcome last
+    (outcome take: 4) add: (types take: types size - late - 1) ++ (types drop: types size - 1)
+
+  /// The id that `replayedOutcomeOf:` gives the copy of an execution.
+  ///
+  ///   bench copyOf: "wf-1"   // => "wf-1-again"
+  copyOf: id :: String -> String => "{id replaceAll: "#" with: "-"}-again"
+
+  closesIn: id :: String -> List(Symbol) =>
+    (self typesOf: id)
+      select: [:type | #(#ChildWorkflowCompleted, #ChildWorkflowFailed) includes: type]
