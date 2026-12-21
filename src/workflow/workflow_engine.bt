@@ -732,10 +732,10 @@ typed Actor subclass: WorkflowEngine
   /// Handle continue-as-new: mark old execution as continued_as_new
   /// and start a fresh execution with the same workflow_id but a new run_id.
   ///
-  /// The old execution's status is set to #continued_as_new. A new
-  /// WorkflowExecution is created with a fresh event history and the
-  /// provided args. The new execution starts from scratch with no replay
-  /// of old events.
+  /// The old run's history is replaced, on disk and in memory, by the new
+  /// run's WorkflowStarted event (see `EventStore startNewRun:events:`),
+  /// so a reload returns the current run only. The execution record stays
+  /// #running throughout.
   ///
   /// ## Examples
   /// ```beamtalk
@@ -745,13 +745,6 @@ typed Actor subclass: WorkflowEngine
       workflowClass: workflowClass :: Workflow class
       args: args :: List -> WorkflowRunner =>
     Tracing setContext: #{#workflowId => workflowId, #workflowType => workflowClass name asString}
-    // Mark old execution as continued_as_new
-    self eventStore updateExecution: workflowId status: #continued_as_new result: nil
-
-    // Delete old event history from ETS so appendEvents work
-    // on a clean slate with the same workflowId
-    self eventStore clearEvents: workflowId
-
     // Clean up old query snapshot to prevent stale query results
     (self.workflowSnapshots includesKey: workflowId) ifTrue: [
       oldSnap := self.workflowSnapshots at: workflowId
@@ -762,18 +755,20 @@ typed Actor subclass: WorkflowEngine
     // Clean up old query handlers
     self.workflowQueryHandlers := self.workflowQueryHandlers removeKey: workflowId
 
-    // Update the existing execution record to running for the new attempt
     now := Time nowMs div: 1000
     wfType := workflowClass name asString
-    self eventStore updateExecution: workflowId status: #running result: nil
-
-    // Record WorkflowStarted event for the new execution
     startEvent := ExduraEvent new: #{
       #eventType => #WorkflowStarted,
       #timestamp => now,
       #payload => #{#workflowId => workflowId, #workflowType => wfType, #args => args}
     }
-    self eventStore appendEvents: workflowId events: #(startEvent)
+
+    // Swap the new run's history in atomically (temp file, fsync, rename),
+    // and only then update the record: a crash in between leaves a
+    // #running record over the new run's history, never a closed record
+    // over a history with no closing event.
+    self eventStore startNewRun: workflowId events: #(startEvent)
+    self eventStore updateExecution: workflowId status: #running result: nil
 
     // Load fresh history and start the new workflow
     history := self eventStore readEvents: workflowId fromSeq: 1
