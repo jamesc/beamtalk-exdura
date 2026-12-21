@@ -76,17 +76,17 @@ jobs:
           # Config-only PRs get the cheaper Haiku model; anything touching code OR docs
           # stays on Sonnet. Unknown extensions default to Sonnet — never silently
           # downgrade a substantive change.
-          # Sonnet 5 uses a new tokenizer (~30% more tokens for the same text than
+          # Sonnet 5.x uses a new tokenizer (~30% more tokens for the same text than
           # Sonnet 4.6) — the pre-computed diffs and -U20 context above are what keep
           # that in check, so don't widen them without re-checking review cost.
-          model='claude-sonnet-5'
+          model='claude-sonnet-5-5'
           files="$(git diff --name-only "${FULL_RANGE}")"
           # A file is "config" if it matches this pattern. If grep finds any changed file
           # that does NOT match (and is non-empty), the PR touches code/docs → Sonnet.
           # If every changed file is config → Haiku. Empty file list also stays Sonnet.
           config_re='\.(toml|ya?ml|json|lock|cfg|ini|conf|config)$|(^|/)\.(gitignore|gitattributes|editorconfig|dockerignore)$|^$'
           if [ -n "${files}" ] && ! printf '%s\n' "${files}" | grep -qvE "${config_re}"; then
-            model='claude-haiku-4-5'
+            model='claude-haiku-5-5'
           fi
           echo "Selected model: ${model}"
           echo "model=${model}" >> "$GITHUB_OUTPUT"
