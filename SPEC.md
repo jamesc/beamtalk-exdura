@@ -166,6 +166,11 @@ attempt that does not heartbeat within the interval is killed and counts as time
 last details are recorded (`ActivityHeartbeat`), so they survive a restart; replay ignores
 them. A heartbeat after the workflow was cancelled raises `CancellationError` in the activity.
 
+Every heartbeat resets the timeout, but not every one is written to the history. While an
+attempt runs, `ActivityHeartbeat` is recorded at most once every 5 seconds, and the last details
+are recorded when the attempt ends. If the node dies mid-attempt, the details from up to the
+last 5 seconds can be lost.
+
 ### 4.4 Timers
 
 `ctx sleep: ms` parks the body for `ms` milliseconds. The fire time is recorded, so after a
@@ -396,9 +401,9 @@ An event has `eventId` (1-based position in its history), `eventType`, `timestam
 | `ActivityScheduled` | `activityClass`, `selector`, `args`, `options` | `runActivity:…` |
 | `ActivityCompleted` | `commandId`, `result` | the activity succeeds |
 | `ActivityFailed` | `commandId`, `error` | the last attempt fails |
-| `ActivityTimedOut` | `commandId` | the last attempt times out |
+| `ActivityTimedOut` | `commandId`, `reason` | the last attempt times out; `reason` is `#timeout` for the time limit or `#heartbeatTimeout` for a missed heartbeat |
 | `ActivityAttemptFailed` | `commandId`, `attempt`, `error` | an attempt fails and will be retried (§4.2) |
-| `ActivityHeartbeat` | `commandId`, `details` | heartbeat details are stored (§4.3) |
+| `ActivityHeartbeat` | `commandId`, `details` | heartbeat details are stored, at most once every 5 seconds per attempt and when it ends (§4.3) |
 | `TimerStarted` | `duration`, `fireAt` | `sleep:` |
 | `TimerFired` | `commandId`, `duration` | the timer fires |
 | `WaitStarted` | `kind`, `name`, `deadline` | a wait with a finite deadline starts |
