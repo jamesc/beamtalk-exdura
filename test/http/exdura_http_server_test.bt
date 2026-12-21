@@ -79,6 +79,37 @@ TestCase subclass: ExduraHttpServerTest
     ) unwrap
     self assert: resp status equals: 400
 
+  // A wrong-shaped `id` or `args` is rejected before anything is written.
+  testStartWorkflowNonStringIdReturns400 =>
+    #(42, true, #("a")) do: [:badId :: Object |
+      resp := (HTTPClient
+        post: self.baseUrl ++ "/api/v1/workflows"
+        body: (Json generate: #{"workflowType" => "PassthroughWorkflow", "id" => badId})
+      ) unwrap
+      self assert: resp status equals: 400
+      body :: Dictionary := resp bodyAsJson unwrap
+      self assert: (body at: "error") equals: "id must be a string"
+    ]
+    self assert: (self.client eventStore listExecutions: #{}) isEmpty
+
+  testStartWorkflowNonListArgsReturns400AndLeavesNoExecution =>
+    #("xyz", "", 5, #{}, #{"a" => 1}, nil) eachWithIndex: [:badArgs :: Object :i :: Integer |
+      workflowId := "http-bad-args-{i}"
+      resp := (HTTPClient
+        post: self.baseUrl ++ "/api/v1/workflows"
+        body: (Json generate: #{
+          "workflowType" => "PassthroughWorkflow",
+          "id" => workflowId,
+          "args" => badArgs
+        }
+        )
+      ) unwrap
+      self assert: resp status equals: 400
+      body :: Dictionary := resp bodyAsJson unwrap
+      self assert: (body at: "error") equals: "args must be an array"
+      self assert: (self.client eventStore getExecution: workflowId) isNil
+    ]
+
   // === GET /api/v1/workflows/:id ===
   testGetWorkflowReturnsStatus =>
     _exec := self.client engine startWorkflow: PassthroughWorkflow id: "http-get-1" args: #("data")

@@ -137,7 +137,10 @@ typed Actor subclass: ExduraHttpServer
       workflowClass := registry at: workflowType ifAbsent: [nil]
       workflowClass isNil
         ifTrue: [^self errorResponse: 400 message: "unknown workflowType: {workflowType}"]
+      (workflowId isKindOf: String)
+        ifFalse: [^self errorResponse: 400 message: "id must be a string"]
       args := data at: "args" ifAbsent: [#()]
+      (args isKindOf: List) ifFalse: [^self errorResponse: 400 message: "args must be an array"]
       engine startWorkflow: workflowClass id: workflowId args: args
       self jsonResponse: 202 body: #{"workflowId" => workflowId, "status" => "running"}
     ] on: Error do: [:e | self errorResponse: 400 message: e message]
