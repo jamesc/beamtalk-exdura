@@ -150,3 +150,18 @@ typed Value subclass: EngineBench
     self write: copy history: (history take: history size - 1)
     ScratchCore resume: copy in: self.core named: self.name
     self await: copy
+
+  /// Everything a replay must reproduce: how an execution ended, and the
+  /// types of its events.
+  ///
+  ///   bench outcomeOf: "wf-1"   // => #(nil, #completed, #(1), nil, #(...))
+  outcomeOf: id :: String -> List =>
+    record := self await: id
+    #(record suspended, record status, record result, record error, self typesOf: id)
+
+  /// The outcome of replaying an execution's history under another id.
+  ///
+  ///   (bench replayedOutcomeOf: "wf-1") =:= (bench outcomeOf: "wf-1")   // => true
+  replayedOutcomeOf: id :: String -> List =>
+    self replay: id as: "{id}-again"
+    self outcomeOf: "{id}-again"

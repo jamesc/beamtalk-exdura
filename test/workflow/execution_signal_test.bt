@@ -222,6 +222,61 @@ typed TestCase subclass: ExecutionSignalTest
     self engine release: "c"
     self results: #(nil, #held, 1, nil, #held, nil, nil, #(2)) events: events
 
+  testAnUnrecordedConditionLeavesLaterSignalsToTheNextStep -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        {#on, "a", #x},
+        {#on, "b", #y},
+        {#hold, "a"},
+        {#condition, #x, #infinity},
+        {#get, #y},
+        {#sleep, 1},
+        {#get, #y}
+      )
+    self engine awaitHold: "a"
+    self signal: "a" payload: 1
+    self signal: "b" payload: 2
+    self engine release: "a"
+    self
+      results: #(nil, nil, #held, nil, nil, nil, #(2))
+      events: #(#SignalReceived, #SignalReceived, #TimerStarted, #TimerFired)
+
+  // The signals arrive wherever they happen to: before a wait, in it, or
+  // between two steps. Whatever the body saw, its replay must see.
+  testARaceBetweenSignalsAndStepsReplaysTheSame -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    self engine open
+    ids do: [:id |
+      self engine
+        run: id
+        steps: #(
+          {#on, "a", #x},
+          {#on, "b", #y},
+          {#signal, "a", #infinity},
+          {#get, #x},
+          {#get, #y},
+          {#condition, #y, #infinity},
+          {#get, #x},
+          {#get, #y},
+          {#signal, "a", 5},
+          {#get, #x},
+          {#activity, id},
+          {#get, #x},
+          {#get, #y},
+          {#sleep, 1},
+          {#get, #x},
+          {#get, #y}
+        )
+    ]
+    #("a", "b", "a", "b", "a", "a", "b") eachWithIndex: [:name :n |
+      ids do: [:id | ScratchStore reasonFrom: [self engine core signal: id name: name payload: n]]
+    ]
+    ids do: [:id |
+      self assert: (self engine await: id) status equals: #completed
+      self assert: (self engine replayedOutcomeOf: id) equals: (self engine outcomeOf: id)
+    ]
+
   testASignalAfterAnUnrecordedWaitIsLeftToTheNextStep -> Nil =>
     self engine
       run: "wf-1"
@@ -327,6 +382,7 @@ typed TestCase subclass: ExecutionSignalTest
     self assert: (outcomes reject: [:reason | reason isNil]) unique equals: #({#notRunning, "wf-1"})
     recorded := (self engine typesOf: "wf-1") select: [:type | type =:= #SignalReceived]
     self assert: recorded size equals: accepted size
+    self assert: (self engine replayedOutcomeOf: "wf-1") equals: (self engine outcomeOf: "wf-1")
 
   // /dev/full refuses every write, as a full disk does.
   testASignalThatCannotBeWrittenHasAnUnknownOutcome -> Nil =>
