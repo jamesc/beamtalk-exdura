@@ -1,0 +1,25 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// What `EventFrame decode:` found in the bytes of a history file.
+///
+/// `events` are the events of the complete frames, `goodBytes` the length
+/// of those frames. `ending` says what follows them:
+///
+/// - `#complete`: nothing, the file ends with a frame.
+/// - `#torn`: a frame the file ends inside. An append was cut short, and was
+///   never acknowledged.
+/// - `#damaged`: a frame that is there but cannot be read, for the reason
+///   in `problem`. The events must not be used.
+///
+/// ## Examples
+/// ```beamtalk
+/// (EventFrame decode: bytes) ending   // => #complete
+/// ```
+type HistoryEnding = #complete | #torn | #damaged
+
+typed Value subclass: HistoryScan
+  field: events :: List(ExduraEvent) = #()
+  field: goodBytes :: Integer = 0
+  field: ending :: HistoryEnding = #complete
+  field: problem :: String | Nil = nil

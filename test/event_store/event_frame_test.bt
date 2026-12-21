@@ -1,0 +1,124 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The frame format of SPEC.md §9: what is written, and how each kind of
+/// unreadable frame is told apart.
+typed TestCase subclass: EventFrameTest
+
+  events -> List(ExduraEvent) =>
+    #(
+      ExduraEvent
+        eventId: 1
+        eventType: #WorkflowStarted
+        timestamp: 1700000000001
+        payload: #{#args => #("a", 2, nil)},
+      ExduraEvent
+        eventId: 2
+        eventType: #WorkflowCompleted
+        timestamp: 1700000000002
+        payload: #{#result => 42}
+    )
+
+  /// A frame around arbitrary bytes, with correct checksums.
+  frameAround: etf :: Binary -> Binary =>
+    size := etf size
+    lengthCrc := (Erlang erlang) crc32: <<size:32>>
+    etfCrc := (Erlang erlang) crc32: etf
+    <<size:32, lengthCrc:32, etfCrc:32, etf/binary>>
+
+  /// `bytes` with the byte at `offset` (0-based) changed.
+  flip: bytes :: Binary at: offset :: Integer -> Binary =>
+    before := bytes part: 0 size: offset
+    after := bytes part: offset + 1 size: bytes size - offset - 1
+    changed := (bytes byteAt: offset) bitXor: 1
+    <<before/binary, changed:8, after/binary>>
+
+  // The ETF of the integer 1 is 131, 97, 1. The checksums were computed
+  // with another CRC32 implementation (zlib).
+  testAFrameIsABigEndianHeaderAndTheEtf -> Nil =>
+    self
+      assert: (EventFrame encodeTerm: 1)
+      equals: <<3:32, 3092090534:32, 399709883:32, 131:8, 97:8, 1:8>>
+    self
+      assert: EventFrame headerSize
+      equals: 12
+
+  testEventsRoundTrip -> Nil =>
+    scan := EventFrame decode: (EventFrame encode: self events)
+    self assert: scan events equals: self events
+    self assert: scan ending equals: #complete
+    self assert: scan goodBytes equals: (EventFrame encode: self events) size
+
+  testNoBytesAreAnEmptyHistory -> Nil =>
+    scan := EventFrame decode: Binary empty
+    self assert: scan events isEmpty
+    self assert: scan ending equals: #complete
+
+  testAFileThatEndsInsideAFrameIsTorn -> Nil =>
+    all := EventFrame encode: self events
+    first := (EventFrame encode: #(self events first)) size
+    (first + 1 to: all size - 1) do: [:length |
+      scan := EventFrame decode: (all part: 0 size: length)
+      self assert: scan ending equals: #torn
+      self assert: scan events equals: #(self events first)
+      self assert: scan goodBytes equals: first
+    ]
+
+  // Any changed byte in a complete last frame is damage, never a torn frame.
+  testEveryChangedByteInACompleteFrameIsDamage -> Nil =>
+    all := EventFrame encode: self events
+    first := (EventFrame encode: #(self events first)) size
+    (first to: all size - 1) do: [:offset |
+      scan := EventFrame decode: (self flip: all at: offset)
+      self assert: scan ending equals: #damaged
+      self assert: scan goodBytes equals: first
+    ]
+
+  testDamageBeforeTheLastFrameIsDamage -> Nil =>
+    all := EventFrame encode: self events
+    self assert: (EventFrame decode: (self flip: all at: 20)) ending equals: #damaged
+
+  testAFrameThatDoesNotDecodeIsDamage -> Nil =>
+    #(<<0:8>>, <<131:8, 97:8>>, <<131:8, 97:8, 1:8, 0:8>>, Binary empty) do: [:etf :: Binary |
+      scan := EventFrame decode: (self frameAround: etf)
+      self assert: scan ending equals: #damaged
+      self assert: scan problem equals: "the event does not decode"
+    ]
+
+  testATermThatIsNotAnEventIsDamage -> Nil =>
+    scan := EventFrame decode: (EventFrame encodeTerm: #{#eventId => 1})
+    self assert: scan ending equals: #damaged
+
+  // After a restart the atoms in a payload may not exist yet. The event's
+  // own atoms do, so only the payload value is hand-built here, as the
+  // external format of a symbol nothing in this node has named.
+  testAnAtomThisNodeHasNotSeenDecodes -> Nil =>
+    known := EventFrame encodeTerm: #{
+      #eventId => 1,
+      #eventType => #TimerFired,
+      #timestamp => 5,
+      #payload => (Binary fromIolist: "nevernamedsymbol0001")
+    }
+    size := known size - 12
+    etf := known part: 12 size: size
+    // A binary is tag 109 with a 32-bit length; a small atom is tag 119
+    // with an 8-bit one.
+    parts :: List(Binary) := (Erlang binary)
+      split: etf
+      with: <<109:8, 20:32, "nevernamedsymbol0001">>
+    self assert: parts size equals: 2
+    #[head, tail] := parts asArray
+    unnamed := (Erlang string) lowercase: "NEVERNAMEDSYMBOL0002"
+    bytes := self frameAround: <<head/binary, 119:8, 20:8, unnamed/binary, tail/binary>>
+    self assert: (EventFrame decode: bytes) ending equals: #complete
+    #{#payload => symbol} := (EventFrame frameIn: bytes at: 0) match: [{#frame, term, _} -> term]
+    self assert: ((Erlang erlang) atom_to_binary: symbol) equals: unnamed
+
+  testHeadersSayWhetherAFrameIsWhole -> Nil =>
+    frame := EventFrame encode: #(self events first)
+    header := frame part: 0 size: 12
+    self assert: (EventFrame isWhole: header available: frame size)
+    self deny: (EventFrame isWhole: header available: frame size - 1)
+    self deny: (EventFrame isWhole: (frame part: 0 size: 11) available: 11)
+    // A corrupt length is not a torn frame.
+    self assert: (EventFrame isWhole: (self flip: header at: 3) available: 12)

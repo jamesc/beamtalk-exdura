@@ -1,0 +1,134 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// What reaches the disk, and when (SPEC.md §9): how often each operation
+/// writes and syncs, and that every step that fails is reported.
+///
+/// `erlang:trace_pattern` counts calls across the whole node, so this class
+/// runs alone.
+typed TestCase subclass: DurableFileTest
+  field: dir :: String = ""
+  field: store :: HistoryStore = HistoryStore new
+
+  class serial -> Boolean => true
+
+  setUp -> Self =>
+    self.dir := ScratchStore freshDirectory: "durable-file"
+    self.store := ScratchStore openIn: self.dir
+    self
+
+  pathOf: name :: String -> String => "{self.dir}/events/{name}"
+
+  event -> ExduraEvent => ScratchStore event: #TimerFired payload: #{}
+
+  link: name :: String to: target :: String -> Nil =>
+    (Erlang file) make_symlink: target with: (self pathOf: name)
+    nil
+
+  /// Run `block`, and answer how many times it called `file:write/2` and
+  /// `file:sync/1`.
+  countIn: block :: Block(Object) -> Tuple =>
+    writes := {#file, #write, 2}
+    syncs := {#file, #sync, 1}
+    #(writes, syncs) do: [:mfa | self count: mfa to: true]
+    block value
+    counted := {self callsTo: writes, self callsTo: syncs}
+    #(writes, syncs) do: [:mfa | self count: mfa to: false]
+    counted
+
+  count: mfa :: Tuple to: enabled :: Boolean -> Object =>
+    (Erlang erlang) trace_pattern: mfa with: enabled with: #(#call_count)
+
+  callsTo: mfa :: Tuple -> Integer =>
+    {_, count} := (Erlang erlang) trace_info: mfa with: #call_count
+    count
+
+  testABatchIsOneWriteAndOneSync -> Nil =>
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    batch := #(self event, self event, self event)
+    self assert: (self countIn: [self.store append: "wf-1" after: 1 events: batch]) equals: {1, 1}
+
+  // The second sync is the directory's.
+  testANewHistorySyncsItsDirectoryToo -> Nil =>
+    self
+      assert: (self
+        countIn: [self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")]
+      )
+      equals: {1, 2}
+
+  testASwapAndAMarkerSyncTheFileAndTheDirectory -> Nil =>
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    self
+      assert: (self countIn: [self.store startNextRun: "wf-1" events: #(self event)])
+      equals: {1, 2}
+    self
+      assert: (self
+        countIn: [self.store markCancelled: (ExecutionRecord new: #{#workflowId => "wf-1"})]
+      )
+      equals: {1, 2}
+
+  testReadingNeitherWritesNorSyncs -> Nil =>
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    self
+      assert: (self countIn: [
+        self.store read: "wf-1"
+        self.store hasExecution: "wf-1"
+        self.store recordFor: "wf-1"
+      ]
+      )
+      equals: {0, 0}
+
+  // /dev/full opens and then refuses every write, as a full disk does.
+  testAWriteThatFailsIsAnError -> Nil =>
+    System osPlatform =:= "linux" ifFalse: [^self skip: "needs Linux device files"]
+    self link: "wf-1.etf" to: "/dev/full"
+    self
+      assert: (ScratchStore reasonFrom: [self.store append: "wf-1" after: 1 events: #(self event)])
+      equals: {#io, self pathOf: "wf-1.etf", #enospc}
+
+  // /dev/null takes the write, and then cannot be synced.
+  testASyncThatFailsIsAnErrorAndIsNotRetried -> Nil =>
+    System osPlatform =:= "linux" ifFalse: [^self skip: "needs Linux device files"]
+    self link: "wf-1.etf" to: "/dev/null"
+    counted := self countIn: [
+      self
+        assert: (ScratchStore reasonFrom: [self.store append: "wf-1" after: 1 events: #(self event)]
+        )
+        equals: {#io, self pathOf: "wf-1.etf", #einval}
+    ]
+    self assert: counted equals: {1, 1}
+
+  testAnOpenThatFailsIsAnError -> Nil =>
+    path := self pathOf: "wf-1.etf"
+    (File mkdir: path) unwrap
+    self
+      assert: (ScratchStore reasonFrom: [self.store append: "wf-1" after: 1 events: #(self event)])
+      equals: {#io, path, #eisdir}
+    self
+      assert: (ScratchStore reasonFrom: [self.store read: "wf-1"])
+      equals: {#io, path, #eisdir}
+
+  testARenameThatFailsIsAnError -> Nil =>
+    path := self pathOf: "wf-1.etf"
+    (File mkdir: path) unwrap
+    reason := ScratchStore reasonFrom: [self.store startNextRun: "wf-1" events: #(self event)]
+    {#io, failedPath, _} := reason
+    self assert: failedPath equals: path
+
+  // One history is a pipe that nobody reads, so its append cannot finish.
+  // The other append must not wait for it.
+  testAppendsToTwoHistoriesDoNotWaitForEachOther -> Nil =>
+    (Erlang os find_executable: "mkfifo") =:= false ifTrue: [^self skip: "needs mkfifo"]
+    pipe := self pathOf: "wf-1.etf"
+    OS run: "mkfifo {pipe}"
+    store := self.store
+    event := self event
+    blocked := (Erlang erlang) spawn: [store append: "wf-1" after: 1 events: #(event)]
+    Timer sleep: 100
+    self assert: ((Erlang erlang) is_process_alive: blocked)
+    stored := store append: "wf-2" after: 0 events: #(ScratchStore started: "wf-2")
+    self assert: (store read: "wf-2") equals: stored
+    self assert: ((Erlang erlang) is_process_alive: blocked)
+    // Opening the pipe to read lets the blocked append go on, and end.
+    OS run: "head -c 1 {pipe}"
+    nil

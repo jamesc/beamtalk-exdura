@@ -1,0 +1,108 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Records built from histories, and the `.cancelled` marker (SPEC.md §5.3
+/// and §6.3).
+typed TestCase subclass: ExecutionRecordTest
+  field: dir :: String = ""
+  field: store :: HistoryStore = HistoryStore new
+
+  setUp -> Self =>
+    self.dir := ScratchStore freshDirectory: "execution-record"
+    self.store := ScratchStore openIn: self.dir
+    self
+
+  /// Store a history that starts a workflow and then has one more event,
+  /// and answer its record.
+  recordAfter: type :: Symbol payload: payload :: Dictionary -> ExecutionRecord =>
+    self.store
+      append: "wf-1"
+      after: 0
+      events: #(ScratchStore started: "wf-1", ScratchStore event: type payload: payload)
+    ExecutionRecord fromHistory: "wf-1" events: (self.store read: "wf-1")
+
+  testARunningExecution -> Nil =>
+    record := self recordAfter: #TimerFired payload: #{#commandId => 1}
+    self assert: record workflowId equals: "wf-1"
+    self assert: record workflowType equals: "OrderWorkflow"
+    self assert: record args equals: #("apples", 3)
+    self assert: record runToken equals: "0123456789abcdef0123456789abcdef"
+    self assert: record status equals: #running
+    self assert: record suspended isNil
+    self assert: record parentWorkflowId isNil
+    self assert: record startedAt equals: (self.store read: "wf-1") first timestamp
+    self assert: record closedAt isNil
+    self deny: record isClosed
+
+  testACompletedExecution -> Nil =>
+    record := self recordAfter: #WorkflowCompleted payload: #{#result => "ok"}
+    self assert: record status equals: #completed
+    self assert: record result equals: "ok"
+    self assert: record closedAt equals: (self.store read: "wf-1") last timestamp
+    self assert: record isClosed
+
+  testAFailedExecution -> Nil =>
+    record := self recordAfter: #WorkflowFailed payload: #{#error => "boom"}
+    self assert: record status equals: #failed
+    self assert: record error equals: "boom"
+
+  testACancelledExecution -> Nil =>
+    record := self recordAfter: #WorkflowCancelled payload: #{#workflowId => "wf-1"}
+    self assert: record status equals: #cancelled
+
+  testAnExecutionThatContinuedAsNewGoesOn -> Nil =>
+    record := self recordAfter: #WorkflowContinuedAsNew payload: #{#args => #()}
+    self assert: record status equals: #running
+    self assert: record closedAt isNil
+
+  testAHistoryMustBeginWithWorkflowStarted -> Nil =>
+    self.store append: "wf-1" after: 0 events: #(ScratchStore event: #TimerFired payload: #{})
+    self
+      assert: (ScratchStore reasonFrom: [self.store recordFor: "wf-1"])
+      equals: {#damaged, "wf-1", 0}
+
+  testNoRecordIsWrittenToDisk -> Nil =>
+    self recordAfter: #WorkflowCompleted payload: #{#result => "ok"}
+    self
+      assert: (ScratchStore contentsUnder: self.dir) keys sort
+      equals: #("{self.dir}/FORMAT", "{self.dir}/events/wf-1.etf")
+
+  // === The marker ===
+  testTheMarkerWinsOverTheHistory -> Nil =>
+    record := self recordAfter: #WorkflowCompleted payload: #{#result => "ok"}
+    before := (File readBinary: "{self.dir}/events/wf-1.etf") unwrap
+    running := record withStatus: #running
+      |> withSuspended: "unreadable"
+      |> withResult: nil
+      |> withClosedAt: nil
+    closed := self.store markCancelled: running
+    self assert: closed status equals: #cancelled
+    self assert: closed suspended isNil
+    self assert: closed closedAt notNil
+    self assert: closed runToken equals: record runToken
+    self assert: closed parentClosePolicy equals: record parentClosePolicy
+    self assert: (self.store recordFor: "wf-1") equals: closed
+    self assert: (File readBinary: "{self.dir}/events/wf-1.etf") unwrap equals: before
+
+  testTheMarkerIsWrittenOnce -> Nil =>
+    first := self.store markCancelled: (ExecutionRecord new: #{#workflowId => "wf-1"})
+    bytes := (File readBinary: "{self.dir}/events/wf-1.cancelled") unwrap
+    again := self.store
+      markCancelled: (ExecutionRecord new: #{#workflowId => "wf-1", #workflowType => "Other"})
+    self assert: again equals: first
+    self assert: (File readBinary: "{self.dir}/events/wf-1.cancelled") unwrap equals: bytes
+
+  testAMarkerAloneIsAnExecution -> Nil =>
+    self.store markCancelled: (ExecutionRecord new: #{#workflowId => "wf-1"})
+    self assert: (self.store hasExecution: "wf-1")
+    self deny: (self.store hasHistory: "wf-1")
+    self
+      assert: (ScratchStore reasonFrom: [self.store requireUnusedId: "WF-1"])
+      equals: {#executionExists, "wf-1"}
+
+  testAMarkerThatCannotBeReadStillCloses -> Nil =>
+    self recordAfter: #TimerFired payload: #{}
+    (File writeAll: "{self.dir}/events/wf-1.cancelled" contents: "garbage") unwrap
+    self
+      assert: (self.store recordFor: "wf-1")
+      equals: (ExecutionRecord new: #{#workflowId => "wf-1", #status => #cancelled})

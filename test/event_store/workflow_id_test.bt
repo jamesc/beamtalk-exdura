@@ -1,0 +1,40 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The workflow id rules of SPEC.md §4.7.
+typed TestCase subclass: WorkflowIdTest
+
+  testCallerIdsAreOneTo200SafeCharacters -> Nil =>
+    #("a", "order-123", "A.b_c-9", "_x", "-x", "a..b", "x" repeat: 200) do: [:id |
+      self assert: (WorkflowId isCallerId: id)
+      self assert: (WorkflowId requireCallerId: id) equals: id
+    ]
+
+  testOtherCallerIdsAreRefused -> Nil =>
+    #("", ".hidden", "..", "../up", "a/b", "a\\b", "a b", "a#1", "é", "a\n", "x" repeat: 201)
+      do: [:id |
+        self deny: (WorkflowId isCallerId: id)
+        self
+          assert: (ScratchStore reasonFrom: [WorkflowId requireCallerId: id])
+          equals: {#invalidWorkflowId, id}
+      ]
+
+  testAChildIdIsARunTokenAndAnEventId -> Nil =>
+    token := WorkflowId newRunToken
+    self assert: token size equals: 32
+    self assert: (WorkflowId isChildId: "{token}#7")
+    self assert: (WorkflowId requireAnyId: "{token}#7") equals: "{token}#7"
+    #("{token}#0", "{token}#", "{token}#7/..", "{token}", "abc#7", "{token}#7\n")
+      do: [:id | self deny: (WorkflowId isChildId: id)]
+
+  testACallerCannotChooseAChildId -> Nil =>
+    id := "{WorkflowId newRunToken}#7"
+    self
+      assert: (ScratchStore reasonFrom: [WorkflowId requireCallerId: id])
+      equals: {#invalidWorkflowId, id}
+
+  testRunTokensDiffer -> Nil =>
+    self deny: WorkflowId newRunToken =:= WorkflowId newRunToken
+
+  testCaseKeyIgnoresCase -> Nil =>
+    self assert: (WorkflowId caseKey: "Order-A") equals: (WorkflowId caseKey: "oRDER-a")

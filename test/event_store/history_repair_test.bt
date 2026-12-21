@@ -1,0 +1,171 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Histories that a crash or a disk left unreadable (SPEC.md §9): a torn
+/// tail is moved aside, and any other damage is an error that changes nothing.
+typed TestCase subclass: HistoryRepairTest
+  field: dir :: String = ""
+  field: store :: HistoryStore = HistoryStore new
+
+  setUp -> Self =>
+    self.dir := ScratchStore freshDirectory: "history-repair"
+    self.store := ScratchStore openIn: self.dir
+    self
+
+  path -> String => "{self.dir}/events/wf-1.etf"
+
+  put: bytes :: Binary -> Nil =>
+    (File writeBinary: self path contents: bytes) unwrap
+
+  bytesAt: path :: String -> Binary => (File readBinary: path) unwrap
+
+  threeEvents -> List(ExduraEvent) =>
+    self.store
+      append: "wf-1"
+      after: 0
+      events: #(
+        ScratchStore started: "wf-1",
+        ScratchStore event: #TimerFired payload: #{#commandId => 1},
+        ScratchStore event: #WorkflowCompleted payload: #{#result => "done"}
+      )
+
+  // === Torn tails ===
+  testATailTornAtAnyByteIsMovedAside -> Nil =>
+    events := self threeEvents
+    whole := self bytesAt: self path
+    kept := EventFrame encode: (events take: 2)
+    (kept size + 1 to: whole size - 1) do: [:length |
+      [File delete: self path ++ ".torn"] value
+      self put: (whole part: 0 size: length)
+      // Reading leaves the file as it is: its owner may be appending.
+      self
+        assert: (self.store read: "wf-1")
+        equals: (events take: 2)
+      self
+        assert: (self bytesAt: self path) size
+        equals: length
+
+      self
+        assert: (self.store repair: "wf-1")
+        equals: (events take: 2)
+      self
+        assert: (self bytesAt: self path)
+        equals: kept
+      self
+        assert: (self bytesAt: self path ++ ".torn")
+        equals: (whole part: kept size size: length - kept size)
+    ]
+
+  testARepairedHistoryIsAppendedTo -> Nil =>
+    events := self threeEvents
+    whole := self bytesAt: self path
+    self put: (whole part: 0 size: whole size - 1)
+    self.store repair: "wf-1"
+    more := self.store
+      append: "wf-1"
+      after: 2
+      events: #(ScratchStore event: #TimerFired payload: #{#commandId => 2})
+    self assert: (self.store read: "wf-1") equals: (events take: 2) ++ more
+
+  testASecondTornTailIsAddedToTheFirst -> Nil =>
+    self threeEvents
+    whole := self bytesAt: self path
+    self put: <<whole/binary, "abc">>
+    self.store repair: "wf-1"
+    self put: <<whole/binary, "de">>
+    self.store repair: "wf-1"
+    self assert: (self bytesAt: self path ++ ".torn") equals: (Binary fromIolist: "abcde")
+
+  testRepairOfAWholeHistoryChangesNothing -> Nil =>
+    events := self threeEvents
+    before := ScratchStore contentsUnder: self.dir
+    self assert: (self.store repair: "wf-1") equals: events
+    self assert: (ScratchStore contentsUnder: self.dir) equals: before
+    self assert: (self.store repair: "wf-2") isEmpty
+    self assert: (ScratchStore contentsUnder: self.dir) equals: before
+
+  testAFirstAppendCutShortLeavesNoExecution -> Nil =>
+    self threeEvents
+    whole := self bytesAt: self path
+    self put: (whole part: 0 size: 20)
+    // Only an empty file may go; this one still has bytes in it.
+    self deny: (self.store deleteEmpty: "wf-1")
+    self assert: (self.store repair: "wf-1") isEmpty
+    self assert: (self.store deleteEmpty: "wf-1")
+    self deny: (self.store hasExecution: "wf-1")
+    self deny: (File exists: self path)
+    self assert: (self bytesAt: self path ++ ".torn") size equals: 20
+    self assert: self threeEvents size equals: 3
+
+  testAnEmptyHistoryWithAMarkerIsKept -> Nil =>
+    self put: Binary empty
+    self.store markCancelled: (ExecutionRecord new: #{#workflowId => "wf-1"})
+    self deny: (self.store deleteEmpty: "wf-1")
+
+  // The handler is told of the warning by the runtime's own logger, so this
+  // sees what an operator would.
+  testTheRepairIsLoggedWithTheWorkflowId -> Nil =>
+    self threeEvents
+    whole := self bytesAt: self path
+    self put: (whole part: 0 size: whole size - 1)
+    log := "{self.dir}/log"
+    config := #{
+      #level => #warning,
+      #config => #{#file => (Binary fromIolist: log) toBytes},
+      #formatter => {#logger_formatter, #{#single_line => true}}
+    }
+    ((Erlang logger) add_handler: #historyRepairTest module: #logger_std_h config: config) unwrap
+    self.store repair: "wf-1"
+    (Erlang logger_std_h) filesync: #historyRepairTest
+    (Erlang logger) remove_handler: #historyRepairTest
+    logged := (File readAll: log) unwrap
+    self assert: (logged includesSubstring: "wf-1.etf.torn")
+    self assert: (logged includesSubstring: "the history of wf-1")
+
+  // === Damage ===
+  refusesDamageAt: offset :: Integer -> Nil =>
+    before := ScratchStore contentsUnder: self.dir
+    reason := {#damaged, "wf-1", offset}
+    self assert: (ScratchStore reasonFrom: [self.store read: "wf-1"]) equals: reason
+    self assert: (ScratchStore reasonFrom: [self.store repair: "wf-1"]) equals: reason
+    self assert: (ScratchStore reasonFrom: [self.store recordFor: "wf-1"]) equals: reason
+    self assert: (self.store hasHistory: "wf-1")
+    self assert: (ScratchStore contentsUnder: self.dir) equals: before
+
+  testDamageInAnyFrameIsAnErrorThatChangesNothing -> Nil =>
+    events := self threeEvents
+    whole := self bytesAt: self path
+    offsets := #(0, 1, 2) collect: [:n | (EventFrame encode: (events take: n)) size]
+    offsets do: [:start |
+      // The length, its checksum, the event's checksum and the event.
+      #(0, 4, 8, 12, 20) do: [:field |
+        at := start + field
+        before := whole part: 0 size: at
+        after := whole part: at + 1 size: whole size - at - 1
+        changed := (whole byteAt: at) bitXor: 128
+        self put: <<before/binary, changed:8, after/binary>>
+        self refusesDamageAt: start
+      ]
+    ]
+
+  testACompleteFrameThatDoesNotDecodeIsNotCutOff -> Nil =>
+    self threeEvents
+    whole := self bytesAt: self path
+    bad := <<131:8, 255:8>>
+    lengthCrc := (Erlang erlang) crc32: <<2:32>>
+    badCrc := (Erlang erlang) crc32: bad
+    self put: <<whole/binary, 2:32, lengthCrc:32, badCrc:32, bad/binary>>
+    self refusesDamageAt: whole size
+
+  testAPartialRecordIsWhatTheFirstFrameTells -> Nil =>
+    self threeEvents
+    whole := self bytesAt: self path
+    self put: <<whole/binary, 0:128>>
+    partial := self.store partialRecordFor: "wf-1"
+    self assert: partial workflowType equals: "OrderWorkflow"
+    self assert: partial runToken equals: "0123456789abcdef0123456789abcdef"
+    self assert: partial status equals: #running
+    self put: <<0:128>>
+    self
+      assert: (self.store partialRecordFor: "wf-1")
+      equals: (ExecutionRecord new: #{#workflowId => "wf-1"})

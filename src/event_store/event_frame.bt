@@ -1,0 +1,136 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The frame format of a v0.3.0 history file (SPEC.md §9).
+///
+/// A frame is a 12-byte header and then the ETF bytes of one term. The
+/// header is three big-endian 32-bit fields: the length of the ETF bytes,
+/// the CRC32 of that length field, and the CRC32 of the ETF bytes. The
+/// length has a checksum of its own so that a corrupted length is never
+/// mistaken for a frame that was cut short.
+///
+/// ## Examples
+/// ```beamtalk
+/// bytes := EventFrame encode: #(ExduraEvent new: #{#eventId => 1})
+/// (EventFrame decode: bytes) events size   // => 1
+/// ```
+typed Object subclass: EventFrame
+
+  /// The bytes in a frame's header.
+  ///
+  ///   EventFrame headerSize   // => 12
+  class headerSize -> Integer => 12
+
+  /// Encode events as consecutive frames.
+  ///
+  ///   EventFrame encode: #(evt1, evt2)
+  class encode: events :: List(ExduraEvent) -> Binary =>
+    Binary fromIolist: (events collect: [:evt |
+      self encodeTerm: #{
+        #eventId => evt eventId,
+        #eventType => evt eventType,
+        #timestamp => evt timestamp,
+        #payload => evt payload
+      }
+    ]
+    )
+
+  /// Encode one term as a frame. Raises if it does not fit in one.
+  ///
+  ///   EventFrame encodeTerm: #{#a => 1}
+  class encodeTerm: term :: Object -> Binary =>
+    etf := (Erlang erlang) term_to_binary: term
+    size := etf size
+    size > 4294967295 ifTrue: [
+      EventStoreError
+        signal: "An event of {size} bytes is too large to store"
+        reason: {#eventTooLarge, size}
+    ]
+    lengthField := <<size:32>>
+    lengthCrc := (Erlang erlang) crc32: lengthField
+    etfCrc := (Erlang erlang) crc32: etf
+    <<size:32, lengthCrc:32, etfCrc:32, etf/binary>>
+
+  /// Read consecutive frames up to the end of `bytes`, a torn frame, or a
+  /// damaged one.
+  ///
+  ///   EventFrame decode: bytes   // => a HistoryScan
+  class decode: bytes :: Binary -> HistoryScan =>
+    events := #()
+    offset := 0
+    total := bytes size
+    [offset < total] whileTrue: [
+      (self frameIn: bytes at: offset) match: [
+        {#frame, term, next} -> [
+          event := self eventFrom: term
+          event isNil ifTrue: [
+            ^self scan: events upTo: offset ending: #damaged problem: "the term is not an event"
+          ]
+          events := events addFirst: event
+          offset := next
+        ] value;
+        #torn -> ^self scan: events upTo: offset ending: #torn problem: nil;
+        {#damaged, problem} -> ^self scan: events upTo: offset ending: #damaged problem: problem
+      ]
+    ]
+    self scan: events upTo: offset ending: #complete problem: nil
+
+  /// Decode the frame at `offset`: `{#frame, term, nextOffset}`, `#torn`,
+  /// or `{#damaged, problem}`.
+  ///
+  /// The term is decoded without `safe` mode. The files are the engine's
+  /// own and checksummed, and right after a restart the atoms of a payload
+  /// may not exist yet; `safe` would then call a good history damaged.
+  ///
+  ///   EventFrame frameIn: bytes at: 0
+  class frameIn: bytes :: Binary at: offset :: Integer -> Object =>
+    rest := bytes part: offset size: bytes size - offset
+    rest match: [
+      <<length:32, lengthCrc:32, etfCrc:32, body/binary>> ->
+        self frameOf: length lengthCrc: lengthCrc etfCrc: etfCrc body: body at: offset;
+      _ -> #torn
+    ]
+
+  /// True when `header` starts with a header whose length checksum is
+  /// right and whose frame ends within `available` bytes, or with a header
+  /// that is corrupt. False only for a torn frame.
+  ///
+  ///   EventFrame isWhole: header available: 400
+  class isWhole: header :: Binary available: available :: Integer -> Boolean =>
+    header match: [
+      <<length:32, lengthCrc:32, _:32, _/binary>> ->
+        (lengthCrc =:= ((Erlang erlang) crc32: <<length:32>>)) not
+          or: [self headerSize + length <= available];
+      _ -> false
+    ]
+
+  // --- Private ---
+  class frameOf: length :: Integer
+      lengthCrc: lengthCrc :: Integer
+      etfCrc: etfCrc :: Integer
+      body: body :: Binary
+      at: offset :: Integer -> Object =>
+    lengthCrc =:= ((Erlang erlang) crc32: <<length:32>>)
+      ifFalse: [^{#damaged, "the length checksum does not match"}]
+    length > body size ifTrue: [^#torn]
+    etf := body part: 0 size: length
+    etfCrc =:= ((Erlang erlang) crc32: etf)
+      ifFalse: [^{#damaged, "the event checksum does not match"}]
+    decoded := [(Erlang erlang) binary_to_term: etf with: #(#used)] on: Error do: [:_e | nil]
+    decoded match: [
+      {term, used} when: [used =:= length] -> {#frame, term, offset + self headerSize + length};
+      _ -> {#damaged, "the event does not decode"}
+    ]
+
+  class eventFrom: term :: Object -> ExduraEvent | Nil =>
+    term match: [
+      #{#eventId => id, #eventType => type, #timestamp => at, #payload => payload} ->
+        ExduraEvent eventId: id eventType: type timestamp: at payload: payload;
+      _ -> nil
+    ]
+
+  class scan: reversed :: List(ExduraEvent)
+      upTo: goodBytes :: Integer
+      ending: ending :: HistoryEnding
+      problem: problem :: String | Nil -> HistoryScan =>
+    HistoryScan events: reversed reversed goodBytes: goodBytes ending: ending problem: problem

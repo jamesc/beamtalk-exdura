@@ -1,0 +1,127 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The states an execution can be in (SPEC.md §5.3). `#running` is the only
+/// open one.
+type ExecutionStatus = #running | #completed | #failed | #cancelled
+
+/// The record of one execution: a view of its history, held in memory only
+/// (SPEC.md §5.3).
+///
+/// It is always built from the history, never stored beside it. The one
+/// record on disk is the write-once `.cancelled` marker, for an execution
+/// whose history cannot be appended to; see `HistoryStore markCancelled:`.
+/// Its fields may be nil where the damaged history could not be read, which
+/// is why `workflowType`, `args`, `runToken` and `startedAt` are nilable.
+///
+/// `suspended` is the reason the execution is suspended (§6.3), or nil. No
+/// history says it, so the engine sets it. Times are milliseconds since the
+/// epoch.
+///
+/// ## Examples
+/// ```beamtalk
+/// record := ExecutionRecord fromHistory: "wf-1" events: events
+/// record status   // => #completed
+/// ```
+typed Value subclass: ExecutionRecord
+  field: workflowId :: String = ""
+  field: workflowType :: String | Nil = nil
+  field: args :: List | Nil = nil
+  field: runToken :: String | Nil = nil
+  field: status :: ExecutionStatus = #running
+  field: suspended :: String | Nil = nil
+  field: result :: Object | Nil = nil
+  field: error :: String | Nil = nil
+  field: parentWorkflowId :: String | Nil = nil
+  field: parentClosePolicy :: Symbol | Nil = nil
+  field: startedAt :: Integer | Nil = nil
+  field: closedAt :: Integer | Nil = nil
+
+  /// Build the record of a history that was read whole. Raises an
+  /// `EventStoreError` if the history does not begin with `WorkflowStarted`.
+  ///
+  /// A history that ends in `WorkflowContinuedAsNew` is a continue-as-new
+  /// whose file swap did not finish. Its execution goes on, so its record is
+  /// `#running`.
+  ///
+  ///   ExecutionRecord fromHistory: "wf-1" events: events
+  class fromHistory: workflowId :: String events: events :: List(ExduraEvent) -> ExecutionRecord =>
+    started := events isEmpty
+      ifTrue: [nil]
+      ifFalse: [self fromFirstEvent: workflowId event: events first]
+    started match: [
+      nil ->
+        EventStoreError
+          signal: "The history of {workflowId} does not begin with WorkflowStarted"
+          reason: {#damaged, workflowId, 0};
+      record :: ExecutionRecord -> record closedBy: events last
+    ]
+
+  /// Build what a history's first event says: the record of a running
+  /// execution, or nil if the event is not `WorkflowStarted`.
+  ///
+  ///   ExecutionRecord fromFirstEvent: "wf-1" event: events first
+  class fromFirstEvent: workflowId :: String event: event :: ExduraEvent -> ExecutionRecord | Nil =>
+    event eventType =:= #WorkflowStarted ifFalse: [^nil]
+    payload := event payload
+    self new: #{
+      #workflowId => workflowId,
+      #workflowType => (payload at: #workflowType ifAbsent: [nil]),
+      #args => (payload at: #args ifAbsent: [nil]),
+      #runToken => (payload at: #runToken ifAbsent: [nil]),
+      #parentWorkflowId => (payload at: #parentWorkflowId ifAbsent: [nil]),
+      #parentClosePolicy => (payload at: #parentClosePolicy ifAbsent: [nil]),
+      #startedAt => event timestamp
+    }
+
+  /// Rebuild a record from `asMarker` output.
+  ///
+  ///   ExecutionRecord fromMarker: record asMarker   // => the same record
+  class fromMarker: fields :: Dictionary -> ExecutionRecord => self new: fields
+
+  /// The fields as a plain dictionary, the form a `.cancelled` marker holds.
+  /// It lists every field but `suspended`, which a closed execution does not
+  /// have.
+  ///
+  ///   record asMarker   // => #{#workflowId => "wf-1", ...}
+  asMarker -> Dictionary =>
+    #{
+      #workflowId => self.workflowId,
+      #workflowType => self.workflowType,
+      #args => self.args,
+      #runToken => self.runToken,
+      #status => self.status,
+      #result => self.result,
+      #error => self.error,
+      #parentWorkflowId => self.parentWorkflowId,
+      #parentClosePolicy => self.parentClosePolicy,
+      #startedAt => self.startedAt,
+      #closedAt => self.closedAt
+    }
+
+  /// This record after `event` is appended: closed if it is a closing event,
+  /// otherwise unchanged.
+  ///
+  ///   record closedBy: completedEvent   // => the record, #completed
+  closedBy: event :: ExduraEvent -> ExecutionRecord =>
+    payload :: Dictionary(Symbol, Dynamic) := event payload
+    event eventType match: [
+      #WorkflowCompleted ->
+        self withStatus: #completed
+          |> withResult: (payload at: #result ifAbsent: [nil])
+          |> withClosedAt: event timestamp;
+      #WorkflowFailed ->
+        self withStatus: #failed
+          |> withError: (payload at: #error ifAbsent: [nil])
+          |> withClosedAt: event timestamp;
+      #WorkflowCancelled -> self withStatus: #cancelled |> withClosedAt: event timestamp;
+      _ -> self
+    ]
+
+  /// True unless the execution is `#running`.
+  ///
+  ///   record isClosed   // => false
+  isClosed -> Boolean => (self.status =:= #running) not
+
+  /// Display as ExecutionRecord(order-123 running)
+  printString -> String => "ExecutionRecord({self.workflowId} {self.status})"
