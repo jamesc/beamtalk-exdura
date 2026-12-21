@@ -1,0 +1,191 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// File operations that are on stable storage when they answer (SPEC.md §9).
+///
+/// Every operation runs in the calling process on raw file descriptors, so
+/// callers never queue behind one another. Each one raises an
+/// `EventStoreError` with reason `{#io, path, posix}` when any step fails,
+/// and nothing is retried: a second fsync can report success for data the
+/// kernel already dropped.
+///
+/// ## Examples
+/// ```beamtalk
+/// DurableFile create: "data/events/wf-1.etf" contents: frames
+/// DurableFile append: "data/events/wf-1.etf" contents: moreFrames
+/// ```
+typed Object subclass: DurableFile
+
+  /// Create `path` with `contents`. Raises, with posix `#eexist`, if the
+  /// file is already there.
+  ///
+  ///   DurableFile create: "data/events/wf-1.etf" contents: frames
+  class create: path :: String contents: contents :: Binary -> Nil =>
+    self write: contents to: path modes: #(#write, #exclusive, #raw, #binary)
+    self syncDirectory: (self directoryOf: path)
+
+  /// Add `contents` to the end of `path`. Creates the file if it is
+  /// missing, without syncing its directory; a caller that may be creating
+  /// it follows with `syncDirectory:`.
+  ///
+  ///   DurableFile append: "data/events/wf-1.etf" contents: frames
+  class append: path :: String contents: contents :: Binary -> Nil =>
+    self write: contents to: path modes: #(#append, #raw, #binary)
+
+  /// Replace `path` with `contents` atomically, through the temporary file
+  /// `staging` in the same directory. A crash leaves the old file or the
+  /// new one, never a mixture.
+  ///
+  ///   DurableFile replace: "data/FORMAT" contents: bytes staging: "data/FORMAT.tmp"
+  class replace: path :: String contents: contents :: Binary staging: staging :: String -> Nil =>
+    self write: contents to: staging modes: #(#write, #raw, #binary)
+    self check: (File rename: staging to: path) doing: "rename" to: path
+    self syncDirectory: (self directoryOf: path)
+
+  /// Cut `path` to its first `size` bytes.
+  ///
+  ///   DurableFile truncate: "data/events/wf-1.etf" to: 120
+  class truncate: path :: String to: size :: Integer -> Nil =>
+    self
+      withOpen: path
+      modes: #(#read, #write, #raw, #binary)
+      do: [:fd :: Object |
+        self check: ((Erlang file) position: fd location: size) doing: "seek" to: path
+        self check: ((Erlang file) truncate: fd) doing: "truncate" to: path
+        self check: ((Erlang file) sync: fd) doing: "sync" to: path
+      ]
+
+  /// Flush a file's data to stable storage, whoever wrote it.
+  ///
+  ///   DurableFile sync: "data/events/wf-1.etf"
+  class sync: path :: String -> Nil =>
+    self
+      withOpen: path
+      modes: #(#read, #write, #raw, #binary)
+      do: [:fd :: Object | self check: ((Erlang file) sync: fd) doing: "sync" to: path]
+
+  /// Delete `path`.
+  ///
+  ///   DurableFile delete: "data/events/wf-1.etf.new"
+  class delete: path :: String -> Nil =>
+    self check: (File delete: path) doing: "delete" to: path
+    self syncDirectory: (self directoryOf: path)
+
+  /// Flush a directory, so files created, renamed or deleted in it stay
+  /// that way. Windows cannot open a directory, and has no equivalent.
+  ///
+  ///   DurableFile syncDirectory: "data/events"
+  class syncDirectory: path :: String -> Nil =>
+    {family, _} := (Erlang os) type
+    family =:= #win32 ifTrue: [^nil]
+    self
+      withOpen: path
+      modes: #(#read, #raw, #directory)
+      do: [:fd :: Object | self check: ((Erlang file) sync: fd) doing: "sync directory" to: path]
+
+  /// The size of `path` in bytes, or nil if it does not exist.
+  ///
+  ///   DurableFile sizeOf: "data/events/wf-1.etf"   // => 120
+  class sizeOf: path :: String -> Integer | Nil =>
+    found := (Erlang file) read_file_info: path with: #(#raw)
+    found match: [
+      Result ok: info -> (Erlang erlang) element: 2 with: info;
+      Result error: e ->
+        e reason =:= #enoent ifTrue: [nil] ifFalse: [self fail: "stat" path: path posix: e reason]
+    ]
+
+  /// The contents of `path`, or nil if it does not exist.
+  ///
+  ///   DurableFile contentsOf: "data/FORMAT"   // => "exdura-3"
+  class contentsOf: path :: String -> Binary | Nil =>
+    found := (Erlang file) read_file: path with: #(#raw)
+    found match: [
+      Result ok: bytes -> bytes;
+      Result error: e ->
+        e reason =:= #enoent ifTrue: [nil] ifFalse: [self fail: "read" path: path posix: e reason]
+    ]
+
+  /// The first `count` bytes of `path`, or fewer if it is shorter, and its
+  /// size, as `{bytes, size}`. Answers nil if it does not exist.
+  ///
+  /// Both come from one open file, so they belong together even if the
+  /// file's owner renames another one over it meanwhile.
+  ///
+  ///   DurableFile startOf: "data/events/wf-1.etf" count: 12
+  class startOf: path :: String count: count :: Integer -> Tuple | Nil =>
+    [
+      self
+        withOpen: path
+        modes: #(#read, #raw, #binary)
+        do: [:fd :: Object |
+          size := self
+            check: ((Erlang file) position: fd location: {#eof, 0})
+            doing: "seek"
+            to: path
+          ((Erlang file) pread: fd location: 0 number: count) match: [
+            Result ok: bytes -> {bytes, size};
+            // At the end of the file, `file:pread/3` answers `eof` alone.
+            #eof -> {Binary empty, size};
+            Result error: e -> self fail: "read" path: path posix: e reason
+          ]
+        ]
+    ]
+      on: EventStoreError
+      do: [:e | e reason =:= {#io, path, #enoent} ifTrue: [nil] ifFalse: [e pass]]
+
+  /// Create directory `path` and its missing parents, and flush the
+  /// directories that name them.
+  ///
+  ///   DurableFile makeDirectory: "data/events"
+  class makeDirectory: path :: String -> Nil =>
+    (self sizeOf: path) notNil ifTrue: [^nil]
+    parent := self directoryOf: path
+    parent =:= path ifFalse: [self makeDirectory: parent]
+    self check: (File mkdirAll: path) doing: "create directory" to: path
+    self syncDirectory: parent
+
+  /// The names in directory `path`, or an empty list if it does not exist.
+  ///
+  ///   DurableFile namesIn: "data/events"   // => #("wf-1.etf")
+  class namesIn: path :: String -> List(String) =>
+    (self sizeOf: path) isNil ifTrue: [^#()]
+    self check: (File listDirectory: path) doing: "list" to: path
+
+  // --- Private ---
+  class write: contents :: Binary to: path :: String modes: modes :: List -> Nil =>
+    self
+      withOpen: path
+      modes: modes
+      do: [:fd :: Object |
+        self check: ((Erlang file) write: fd with: contents) doing: "write" to: path
+        self check: ((Erlang file) sync: fd) doing: "sync" to: path
+      ]
+
+  /// Run `block` on a descriptor for `path`, closing it whatever happens. A
+  /// close that fails is a failure too: some file systems report a lost
+  /// write only then.
+  class withOpen: path :: String modes: modes :: List do: block :: Block(Object, R) -> R =>
+    fd := self check: ((Erlang file) open: path with: modes) doing: "open" to: path
+    answer := [block value: fd]
+      on: Error
+      do: [:e |
+        (Erlang file) close: fd
+        e pass
+      ]
+    self check: ((Erlang file) close: fd) doing: "close" to: path
+    answer
+
+  class directoryOf: path :: String -> String =>
+    directory :: String := (Erlang filename) dirname: path
+    directory
+
+  class check: outcome :: Result doing: verb :: String to: path :: String -> Dynamic =>
+    outcome match: [
+      Result ok: value -> value;
+      Result error: e -> self fail: verb path: path posix: e reason
+    ]
+
+  class fail: verb :: String path: path :: String posix: posix :: Object -> Never =>
+    EventStoreError
+      signal: "Failed to {verb} {path}: {posix displayString}"
+      reason: {#io, path, posix}

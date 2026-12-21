@@ -1,0 +1,362 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The v0.3.0 event store: one append-only file of events per execution,
+/// under one data directory (SPEC.md §9).
+///
+/// It is a library, not a process. `HistoryStore openAt:` answers a plain
+/// value that any process can hold, and every operation runs in the caller,
+/// so one execution's appends never wait for another's. The store keeps
+/// no state in memory and takes no locks: only the process that owns an
+/// execution may append to, repair or delete its files (§5.2).
+///
+/// The files, for a workflow id `<id>`:
+///
+/// - `FORMAT`: `exdura-3`, written before any event file.
+/// - `events/<id>.etf`: the history of the current run, as `EventFrame`s.
+/// - `events/<id>.etf.new`: the next run, while continue-as-new swaps it in.
+/// - `events/<id>.etf.torn`: bytes `repair:` cut from the history. A second
+///   repair adds to it.
+/// - `events/<id>.cancelled`: the record of an execution that was cancelled
+///   although its history could not be appended to (§6.3).
+///
+/// An operation that fails raises an `EventStoreError`. An append that
+/// raised may or may not have reached the file; the owner must stop
+/// appending, and read the history again before it goes on.
+///
+/// ## Examples
+/// ```beamtalk
+/// store := HistoryStore openAt: "data"
+/// started := ExduraEvent new: #{#eventType => #WorkflowStarted, #payload => #{...}}
+/// store append: "wf-1" after: 0 events: #(started)
+/// store read: "wf-1"   // => #(ExduraEvent(1: WorkflowStarted))
+/// ```
+typed Value subclass: HistoryStore
+  field: dataDir :: String = "data"
+
+  /// The value a v0.3.0 data directory has in its `FORMAT` file.
+  ///
+  ///   HistoryStore format   // => "exdura-3"
+  class format -> String => "exdura-3"
+
+  /// Open a data directory, creating it if it is new.
+  ///
+  /// Raises an `EventStoreError` with reason `{#wrongFormat, dataDir, found}`,
+  /// and changes nothing, for a directory whose `FORMAT` holds another value,
+  /// or that has v0.2.0 event files or execution records and no `FORMAT`.
+  ///
+  ///   HistoryStore openAt: "data"   // => a HistoryStore
+  class openAt: dataDir :: String -> HistoryStore =>
+    formatPath := "{dataDir}/FORMAT"
+    found := self formatIn: formatPath
+    found match: [
+      nil -> (self hasOldData: dataDir) ifTrue: [self refuse: dataDir found: nil];
+      value -> (value =:= self format) ifFalse: [self refuse: dataDir found: value]
+    ]
+    DurableFile makeDirectory: "{dataDir}/events"
+    found isNil
+      ifTrue: [DurableFile replace: formatPath contents: self format staging: "{formatPath}.tmp"]
+    self dataDir: dataDir
+
+  /// The value in a `FORMAT` file, or nil if there is no file. Bytes that
+  /// are not text are answered as a printed `Binary`.
+  class formatIn: path :: String -> String | Nil =>
+    bytes := DurableFile contentsOf: path
+    bytes isNil ifTrue: [^nil]
+    bytes asString match: [
+      Result ok: text -> text;
+      Result error: _ -> bytes printString
+    ]
+
+  /// v0.2.0 keeps histories in `events/` and, in its last builds, records in
+  /// `executions/`. Nothing of v0.3.0 is in either before `FORMAT` is written.
+  class hasOldData: dataDir :: String -> Boolean =>
+    #("events", "executions") anySatisfy: [:sub |
+      (DurableFile namesIn: "{dataDir}/{sub}") anySatisfy: [:name | name includesSubstring: ".etf"]
+    ]
+
+  class refuse: dataDir :: String found: found :: String | Nil -> Never =>
+    what := found match: [
+      nil -> "it has event files but no FORMAT file, so v0.2.0 wrote it";
+      value -> "its FORMAT file holds {value printString}"
+    ]
+    EventStoreError
+      signal: "Cannot use data directory {dataDir}: {what}. This version reads only {self format}; use a new directory"
+      reason: {#wrongFormat, dataDir, found}
+
+  // === Histories ===
+
+  /// Append events to a history, and answer them as stored.
+  ///
+  /// `lastEventId` is the id of the history's last event, or 0 to start a
+  /// new history. The events get the ids that follow it and the current time
+  /// in milliseconds. They share one write and one fsync, and are on stable
+  /// storage when this answers.
+  ///
+  /// Raises an `EventStoreError` if a write or fsync fails, if `lastEventId`
+  /// is 0 and the file already exists (`#eexist`), or if it is not 0 and there
+  /// is no file (`#noHistory`).
+  ///
+  ///   store append: "wf-1" after: 3 events: #(completed)
+  ///   // => #(ExduraEvent(4: WorkflowCompleted))
+  append: workflowId :: String
+      after: lastEventId :: Integer
+      events: events :: List(ExduraEvent) -> List(ExduraEvent) =>
+    path := self historyPath: workflowId
+    events isEmpty ifTrue: [^#()]
+    stamped := self stamp: events after: lastEventId
+    frames := EventFrame encode: stamped
+    lastEventId =:= 0
+      ifTrue: [DurableFile create: path contents: frames]
+      ifFalse: [
+        (DurableFile sizeOf: path) isNil ifTrue: [
+          EventStoreError
+            signal: "Cannot append to {workflowId}: it has no history"
+            reason: {#noHistory, workflowId}
+        ]
+        DurableFile append: path contents: frames
+      ]
+    stamped
+
+  /// Read a history. An execution with no history has no events.
+  ///
+  /// A torn frame at the end is left out: it is an append in progress, or one
+  /// that was cut short and never acknowledged. Raises an `EventStoreError`
+  /// with reason `{#damaged, workflowId, offset}` for any other damage. This
+  /// changes no file, so any process may call it.
+  ///
+  ///   store read: "wf-1"   // => #(ExduraEvent(1: WorkflowStarted), ...)
+  read: workflowId :: String -> List(ExduraEvent) =>
+    (self scan: workflowId) events
+
+  /// Whether an id has a history: a file with at least one complete frame
+  /// (SPEC.md §4.7). A damaged frame counts, because an execution is there.
+  /// This reads one header and changes no file, so any process may call it.
+  ///
+  ///   store hasHistory: "wf-1"   // => true
+  hasHistory: workflowId :: String -> Boolean =>
+    start := DurableFile startOf: (self historyPath: workflowId) count: EventFrame headerSize
+    start match: [
+      {header, size} -> EventFrame isWhole: header available: size;
+      _ -> false
+    ]
+
+  /// Whether an id has an execution on disk: a history or a `.cancelled`
+  /// marker (SPEC.md §4.7). Changes no file.
+  ///
+  ///   store hasExecution: "wf-1"   // => true
+  hasExecution: workflowId :: String -> Boolean =>
+    (self isMarkedCancelled: workflowId) or: [self hasHistory: workflowId]
+
+  /// Answer `workflowId` if a caller may start an execution with it. Raises
+  /// an `EventStoreError` if the id is not allowed, or if it equals the id of
+  /// an execution on disk, regardless of case.
+  ///
+  /// It lists the data directory, and cannot see an execution that has
+  /// no file yet, so callers that start executions concurrently must also
+  /// compare `WorkflowId caseKey:` among themselves.
+  ///
+  ///   store requireUnusedId: "order-123"   // => "order-123"
+  requireUnusedId: workflowId :: String -> String =>
+    key := WorkflowId caseKey: (WorkflowId requireCallerId: workflowId)
+    self workflowIds do: [:id |
+      ((WorkflowId caseKey: id) =:= key and: [self hasExecution: id]) ifTrue: [
+        EventStoreError
+          signal: "Workflow id {workflowId} already has an execution ({id})"
+          reason: {#executionExists, id}
+      ]
+    ]
+    workflowId
+
+  /// The ids that have a history file or a `.cancelled` marker, sorted. A
+  /// listed history file may hold no complete frame; see `hasHistory:`. A
+  /// file whose name is not a workflow id is not the engine's, and is left
+  /// out.
+  ///
+  ///   store workflowIds   // => #("order-1", "order-2")
+  workflowIds -> List(String) =>
+    ids := #()
+    (DurableFile namesIn: self eventsDir) do: [:name |
+      #(".etf", ".cancelled") do: [:suffix |
+        (name endsWith: suffix) ifTrue: [ids := ids addFirst: (name take: name size - suffix size)]
+      ]
+    ]
+    (ids select: [:id | WorkflowId isAnyId: id]) unique sort
+
+  // === Recovery ===
+  //
+  // These change files. Only call them for an execution that has no
+  // running process, or from that process before it appends.
+
+  /// Make a history fit to append to, and answer its events.
+  ///
+  /// A torn final frame is moved to `<id>.etf.torn` and logged, and the
+  /// history is cut back to the frames before it; that can leave the file
+  /// empty (see `deleteEmpty:`). Then the file and its directory are fsynced,
+  /// because a process that died in an append may have left either unsynced.
+  /// Raises an `EventStoreError`, and changes nothing, if the history is
+  /// damaged in any other way.
+  ///
+  ///   store repair: "wf-1"   // => #(ExduraEvent(1: WorkflowStarted), ...)
+  repair: workflowId :: String -> List(ExduraEvent) =>
+    path := self historyPath: workflowId
+    bytes := DurableFile contentsOf: path
+    bytes isNil ifTrue: [^#()]
+    scan := self decode: bytes for: workflowId
+    scan ending =:= #torn ifTrue: [
+      torn := bytes size - scan goodBytes
+      DurableFile append: "{path}.torn" contents: (bytes part: scan goodBytes size: torn);
+        syncDirectory: self eventsDir;
+        truncate: path to: scan goodBytes
+      Logger
+        warning: "exdura: moved {torn} bytes of an unfinished append from the history of {workflowId} to {path}.torn"
+        metadata: #{#workflowId => workflowId, #offset => scan goodBytes, #size => torn}
+    ]
+    DurableFile sync: path
+    DurableFile syncDirectory: self eventsDir
+    scan events
+
+  /// Delete a history file that holds no bytes, as `repair:` leaves it when
+  /// the first append of an execution was cut short. Answers whether it did.
+  /// A file with a `.cancelled` marker is kept, and so is one with any bytes
+  /// in it.
+  ///
+  ///   store deleteEmpty: "wf-1"   // => false
+  deleteEmpty: workflowId :: String -> Boolean =>
+    path := self historyPath: workflowId
+    ((DurableFile sizeOf: path) =:= 0 and: [(self isMarkedCancelled: workflowId) not])
+      ifFalse: [^false]
+    DurableFile delete: path
+    true
+
+  /// Delete the files a crash left behind before their rename: next runs
+  /// that were never swapped in, and unfinished markers. Answers their names.
+  ///
+  ///   store deleteLeftovers   // => #("wf-1.etf.new")
+  deleteLeftovers -> List(String) =>
+    leftovers := (DurableFile namesIn: self eventsDir)
+      select: [:name | (name endsWith: ".etf.new") or: [name endsWith: ".cancelled.tmp"]]
+    leftovers do: [:name | DurableFile delete: "{self eventsDir}/{name}"]
+    leftovers
+
+  // === Continue-as-new ===
+
+  /// Replace a history with the first events of the next run, and answer
+  /// them as stored, numbered from 1.
+  ///
+  /// The caller has already appended `WorkflowContinuedAsNew`. The new run is
+  /// written to `<id>.etf.new`, fsynced and renamed over the history, so a
+  /// crash leaves one run or the other, whole.
+  ///
+  ///   store startNextRun: "wf-1" events: #(started)
+  ///   // => #(ExduraEvent(1: WorkflowStarted))
+  startNextRun: workflowId :: String events: events :: List(ExduraEvent) -> List(ExduraEvent) =>
+    path := self historyPath: workflowId
+    stamped := self stamp: events after: 0
+    DurableFile replace: path contents: (EventFrame encode: stamped) staging: "{path}.new"
+    stamped
+
+  // === Records ===
+
+  /// Build an execution's record from disk: from its `.cancelled` marker if
+  /// it has one, whatever its history holds, otherwise from its history.
+  /// Answers nil if it has neither, and raises an `EventStoreError` if the
+  /// history is damaged.
+  ///
+  ///   (store recordFor: "wf-1") status   // => #completed
+  recordFor: workflowId :: String -> ExecutionRecord | Nil =>
+    (self isMarkedCancelled: workflowId) ifTrue: [^self readMarker: workflowId]
+    events := self read: workflowId
+    events isEmpty ifTrue: [^nil]
+    ExecutionRecord fromHistory: workflowId events: events
+
+  /// The record of an execution whose history is damaged, as far as its
+  /// first frame tells. Every field but `workflowId` and `status` is nil if
+  /// that frame cannot be read either. Never raises for damage.
+  ///
+  ///   (store partialRecordFor: "wf-1") workflowType   // => "OrderWorkflow"
+  partialRecordFor: workflowId :: String -> ExecutionRecord =>
+    unknown := ExecutionRecord new: #{#workflowId => workflowId}
+    bytes := DurableFile contentsOf: (self historyPath: workflowId)
+    bytes isNil ifTrue: [^unknown]
+    events := (EventFrame decode: bytes) events
+    events isEmpty ifTrue: [^unknown]
+    (ExecutionRecord fromFirstEvent: workflowId event: events first) ifNil: [unknown]
+
+  /// Close an execution whose history cannot be appended to, by writing its
+  /// record to `<id>.cancelled`. Answers the record as closed.
+  ///
+  /// The marker is written once and wins over the history from then on. If
+  /// there is one already it is kept, and its record answered.
+  ///
+  ///   (store markCancelled: record) status   // => #cancelled
+  markCancelled: record :: ExecutionRecord -> ExecutionRecord =>
+    workflowId := record workflowId
+    (self isMarkedCancelled: workflowId) ifTrue: [^self readMarker: workflowId]
+    closed := record withStatus: #cancelled |> withSuspended: nil |> withClosedAt: Time nowMs
+    path := self markerPath: workflowId
+    DurableFile
+      replace: path
+      contents: (EventFrame encodeTerm: closed asMarker)
+      staging: "{path}.tmp"
+    closed
+
+  /// Whether an execution has a `.cancelled` marker.
+  ///
+  ///   store isMarkedCancelled: "wf-1"   // => false
+  isMarkedCancelled: workflowId :: String -> Boolean =>
+    (DurableFile sizeOf: (self markerPath: workflowId)) notNil
+
+  // --- Private ---
+  eventsDir -> String => "{self.dataDir}/events"
+
+  /// Every path is built here, from an id that passed the id rules, so none
+  /// can leave the events directory.
+  historyPath: workflowId :: String -> String =>
+    "{self eventsDir}/{WorkflowId requireAnyId: workflowId}.etf"
+
+  markerPath: workflowId :: String -> String =>
+    "{self eventsDir}/{WorkflowId requireAnyId: workflowId}.cancelled"
+
+  stamp: events :: List(ExduraEvent) after: lastEventId :: Integer -> List(ExduraEvent) =>
+    now := Time nowMs
+    nextId := lastEventId
+    events collect: [:evt |
+      nextId := nextId + 1
+      evt withEventId: nextId |> withTimestamp: now
+    ]
+
+  scan: workflowId :: String -> HistoryScan =>
+    bytes := DurableFile contentsOf: (self historyPath: workflowId)
+    bytes match: [
+      nil -> HistoryScan new;
+      found -> self decode: found for: workflowId
+    ]
+
+  decode: bytes :: Binary for: workflowId :: String -> HistoryScan =>
+    scan := EventFrame decode: bytes
+    scan ending =:= #damaged ifTrue: [
+      EventStoreError
+        signal: "The history of {workflowId} is damaged at byte {scan goodBytes}: {scan problem}"
+        reason: {#damaged, workflowId, scan goodBytes}
+    ]
+    scan
+
+  /// A marker that cannot be read still closes its execution, so it answers
+  /// a record that knows only the id.
+  readMarker: workflowId :: String -> ExecutionRecord =>
+    path := self markerPath: workflowId
+    decoded := EventFrame frameIn: ((DurableFile contentsOf: path) ifNil: [Binary empty]) at: 0
+    fields := decoded match: [
+      {#frame, stored :: Dictionary, _} -> stored;
+      _ -> nil
+    ]
+    fields match: [
+      nil -> [
+        Logger
+          warning: "exdura: cannot read {path}; {workflowId} is cancelled, but its record is lost"
+          metadata: #{#workflowId => workflowId}
+        ExecutionRecord new: #{#workflowId => workflowId, #status => #cancelled}
+      ] value;
+      stored -> ExecutionRecord fromMarker: stored
+    ]

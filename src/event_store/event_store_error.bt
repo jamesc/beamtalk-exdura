@@ -1,0 +1,26 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Raised by the v0.3.0 event store (`HistoryStore`) when a file operation
+/// fails, a history is damaged, or a data directory or workflow id is refused.
+///
+/// `reason` is a tuple whose first element says which:
+///
+/// - `{#io, path, posix}`: a file operation failed. If it was an append,
+///   the events may or may not be in the history (SPEC.md §9).
+/// - `{#damaged, workflowId, offset}`: a frame that is not torn cannot be
+///   read. The events before it must not be used.
+/// - `{#noHistory, workflowId}`: an append that continues a history found
+///   no file.
+/// - `{#invalidWorkflowId, id}`: the id breaks the rules of SPEC.md §4.7.
+/// - `{#executionExists, existingId}`: the id already has an execution.
+/// - `{#wrongFormat, dataDir, found}`: the directory was not written by
+///   v0.3.0. `found` is the value in `FORMAT`, or nil if there is none.
+/// - `{#eventTooLarge, bytes}`: an event does not fit in a frame.
+///
+/// ## Examples
+/// ```beamtalk
+/// [store read: "wf-1"] on: EventStoreError do: [:e | e reason]
+/// // => {#damaged, "wf-1", 120}
+/// ```
+Error subclass: EventStoreError

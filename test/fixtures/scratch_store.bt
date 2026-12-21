@@ -1,0 +1,68 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Test-only helpers for tests of the v0.3.0 event store.
+///
+/// ## Examples
+/// ```beamtalk
+/// store := ScratchStore openIn: (ScratchStore freshDirectory: "my-test")
+/// ```
+typed Object subclass: ScratchStore
+
+  /// Answer a path under `_build` that does not exist. Use a different name
+  /// in every test class, because test classes run at the same time.
+  ///
+  ///   ScratchStore freshDirectory: "my-test"
+  class freshDirectory: name :: String -> String =>
+    path := "_build/bt-test-tmp/{name}"
+    (File isDirectory: path) ifTrue: [(File deleteAll: path) unwrap]
+    path
+
+  /// Open a store in a directory.
+  ///
+  ///   ScratchStore openIn: "_build/bt-test-tmp/my-test"
+  class openIn: path :: String -> HistoryStore => HistoryStore openAt: path
+
+  /// An event as the engine makes it, before the store numbers it.
+  ///
+  ///   ScratchStore event: #TimerFired payload: #{#commandId => 2}
+  class event: type :: Symbol payload: payload :: Dictionary -> ExduraEvent =>
+    ExduraEvent new: #{#eventType => type, #payload => payload}
+
+  /// A `WorkflowStarted` event.
+  ///
+  ///   ScratchStore started: "wf-1"
+  class started: workflowId :: String -> ExduraEvent =>
+    self
+      event: #WorkflowStarted
+      payload: #{
+        #workflowId => workflowId,
+        #workflowType => "OrderWorkflow",
+        #args => #("apples", 3),
+        #runToken => "0123456789abcdef0123456789abcdef",
+        #parentWorkflowId => nil,
+        #parentClosePolicy => nil
+      }
+
+  /// The reason of the `EventStoreError` that `block` raises, or nil if it
+  /// raises none.
+  ///
+  ///   ScratchStore reasonFrom: [store read: "../x"]
+  class reasonFrom: block :: Block(Object) -> Object | Nil =>
+    [
+      block value
+      nil
+    ] on: EventStoreError do: [:e | e reason]
+
+  /// Every file under `path`, with its contents.
+  ///
+  ///   ScratchStore contentsUnder: "_build/bt-test-tmp/my-test"
+  class contentsUnder: path :: String -> Dictionary =>
+    found := #{}
+    (File listDirectory: path) unwrap do: [:name :: String |
+      child := "{path}/{name}"
+      found := (File isDirectory: child)
+        ifTrue: [found merge: (self contentsUnder: child)]
+        ifFalse: [found at: child put: (File readBinary: child) unwrap]
+    ]
+    found

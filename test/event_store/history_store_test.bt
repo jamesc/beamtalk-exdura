@@ -1,0 +1,208 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Appending to and reading histories, and opening a data directory
+/// (SPEC.md §4.7 and §9).
+typed TestCase subclass: HistoryStoreTest
+  field: dir :: String = ""
+  field: store :: HistoryStore = HistoryStore new
+
+  setUp -> Self =>
+    self.dir := ScratchStore freshDirectory: "history-store"
+    self.store := ScratchStore openIn: self.dir
+    self
+
+  fired: commandId :: Integer -> ExduraEvent =>
+    ScratchStore event: #TimerFired payload: #{#commandId => commandId, #duration => 5}
+
+  pathOf: name :: String -> String => "{self.dir}/events/{name}"
+
+  bytesOf: name :: String -> Binary =>
+    (File readBinary: (self pathOf: name)) unwrap
+
+  // === Append and read ===
+  testAppendNumbersAndStampsEvents -> Nil =>
+    before := Time nowMs
+    first := self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    more := self.store append: "wf-1" after: 1 events: #(self fired: 2, self fired: 3)
+    self assert: (first ++ more collect: [:e | e eventId]) equals: #(1, 2, 3)
+    first ++ more do: [:e | self assert: (e timestamp between: before and: Time nowMs)]
+    self assert: (self.store read: "wf-1") equals: first ++ more
+    self assert: (more first payload at: #commandId) equals: 2
+
+  testTheFileIsFramesInOrder -> Nil =>
+    stored := self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    more := self.store append: "wf-1" after: 1 events: #(self fired: 2)
+    self assert: (self bytesOf: "wf-1.etf") equals: (EventFrame encode: stored ++ more)
+
+  testReadingAnUnknownIdAnswersNoEvents -> Nil =>
+    self assert: (self.store read: "wf-1") isEmpty
+    self deny: (self.store hasHistory: "wf-1")
+    self assert: (self.store recordFor: "wf-1") isNil
+
+  testAppendingNothingWritesNothing -> Nil =>
+    self assert: (self.store append: "wf-1" after: 0 events: #()) isEmpty
+    self deny: (File exists: (self pathOf: "wf-1.etf"))
+
+  testStartingAHistoryTwiceIsAnError -> Nil =>
+    stored := self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    reason := ScratchStore
+      reasonFrom: [self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")]
+    self assert: reason equals: {#io, self pathOf: "wf-1.etf", #eexist}
+    self assert: (self.store read: "wf-1") equals: stored
+
+  testContinuingAHistoryThatIsNotThereIsAnError -> Nil =>
+    reason := ScratchStore reasonFrom: [self.store append: "wf-1" after: 1 events: #(self fired: 2)]
+    self assert: reason equals: {#noHistory, "wf-1"}
+    self deny: (File exists: (self pathOf: "wf-1.etf"))
+
+  // === Ids ===
+  testNoOperationTakesAnIdThatIsNotSafeAsAFileName -> Nil =>
+    #("../FORMAT", "a/b", "", ".x") do: [:id :: String |
+      refused := {#invalidWorkflowId, id}
+      record := ExecutionRecord new: #{#workflowId => id}
+      #(
+        [self.store append: id after: 0 events: #(ScratchStore started: id)],
+        [self.store read: id],
+        [self.store hasHistory: id],
+        [self.store hasExecution: id],
+        [self.store requireUnusedId: id],
+        [self.store repair: id],
+        [self.store deleteEmpty: id],
+        [self.store startNextRun: id events: #(ScratchStore started: id)],
+        [self.store recordFor: id],
+        [self.store partialRecordFor: id],
+        [self.store markCancelled: record]
+      )
+        do: [:use | self assert: (ScratchStore reasonFrom: use) equals: refused]
+    ]
+
+  testAUsedIdIsRefusedRegardlessOfCase -> Nil =>
+    self.store append: "Order-1" after: 0 events: #(ScratchStore started: "Order-1")
+    self assert: (self.store requireUnusedId: "order-2") equals: "order-2"
+    #("Order-1", "order-1", "ORDER-1") do: [:id |
+      self
+        assert: (ScratchStore reasonFrom: [self.store requireUnusedId: id])
+        equals: {#executionExists, "Order-1"}
+    ]
+
+  testAChildIdHasAHistoryButNoCallerMayStartIt -> Nil =>
+    id := "0123456789abcdef0123456789abcdef#4"
+    self.store append: id after: 0 events: #(ScratchStore started: id)
+    self assert: (self.store hasHistory: id)
+    self
+      assert: self.store workflowIds
+      equals: #(id)
+    self
+      assert: (ScratchStore reasonFrom: [self.store requireUnusedId: id])
+      equals: {#invalidWorkflowId, id}
+
+  testWorkflowIdsAreThoseWithAHistoryOrAMarker -> Nil =>
+    self.store append: "b" after: 0 events: #(ScratchStore started: "b")
+    self.store markCancelled: (ExecutionRecord new: #{#workflowId => "b"})
+    self.store markCancelled: (ExecutionRecord new: #{#workflowId => "a"})
+    #("c.etf.torn", "d.etf.new", "e.cancelled.tmp", "not an id.etf")
+      do: [:name | (File writeAll: (self pathOf: name) contents: "x") unwrap]
+    self assert: self.store workflowIds equals: #("a", "b")
+
+  // === The check for a history ===
+  testAHistoryIsAtLeastOneCompleteFrame -> Nil =>
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    whole := self bytesOf: "wf-1.etf"
+    #(0, 1, 11, 12, whole size - 1) do: [:length :: Integer |
+      cut := whole part: 0 size: length
+      (File writeBinary: (self pathOf: "wf-2.etf") contents: cut) unwrap
+      self deny: (self.store hasHistory: "wf-2")
+      self deny: (self.store hasExecution: "wf-2")
+      // It only reads: another process may be writing that file.
+      self assert: (self bytesOf: "wf-2.etf") equals: cut
+      self deny: (File exists: (self pathOf: "wf-2.etf.torn"))
+      self assert: (self.store requireUnusedId: "wf-2") equals: "wf-2"
+    ]
+    (File writeBinary: (self pathOf: "wf-2.etf") contents: <<whole/binary, 0:40>>) unwrap
+    self assert: (self.store hasHistory: "wf-2")
+
+  testADamagedHistoryIsAHistory -> Nil =>
+    (File writeBinary: (self pathOf: "wf-1.etf") contents: <<0:96, 1:8>>) unwrap
+    self assert: (self.store hasHistory: "wf-1")
+    self
+      assert: (ScratchStore reasonFrom: [self.store requireUnusedId: "wf-1"])
+      equals: {#executionExists, "wf-1"}
+
+  // === The data directory ===
+  testANewDirectoryGetsAFormatFile -> Nil =>
+    self
+      assert: (ScratchStore contentsUnder: self.dir)
+      equals: #{"{self.dir}/FORMAT" => (Binary fromIolist: "exdura-3")}
+    self assert: (File isDirectory: "{self.dir}/events")
+
+  testOpeningAgainChangesNothing -> Nil =>
+    stored := self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    before := ScratchStore contentsUnder: self.dir
+    again := ScratchStore openIn: self.dir
+    self assert: (ScratchStore contentsUnder: self.dir) equals: before
+    self assert: (again read: "wf-1") equals: stored
+
+  refuses: found :: String | Nil -> Nil =>
+    before := ScratchStore contentsUnder: self.dir
+    self
+      assert: (ScratchStore reasonFrom: [HistoryStore openAt: self.dir])
+      equals: {#wrongFormat, self.dir, found}
+    self
+      assert: (ScratchStore contentsUnder: self.dir)
+      equals: before
+
+  testAnotherFormatIsRefused -> Nil =>
+    #("", "exdura-2", "exdura-3\n", "exdura-30") do: [:value :: String |
+      (File writeAll: "{self.dir}/FORMAT" contents: value) unwrap
+      self refuses: value
+    ]
+    (File writeBinary: "{self.dir}/FORMAT" contents: <<255:8, 0:8>>) unwrap
+    self refuses: "<<FF 00>>"
+
+  // Written by the v0.2.0 store itself, which still ships beside this one.
+  testADirectoryV020WroteIsRefused -> Nil =>
+    self.dir := ScratchStore freshDirectory: "history-store-v2"
+    old := EventStore spawnWith: #{#dataDir => self.dir}
+    execution := WorkflowExecution new: #{
+      #workflowId => "wf-1",
+      #workflowType => "OrderWorkflow",
+      #status => #completed
+    }
+    old createExecution: execution
+    old appendEvents: "wf-1" events: #(ScratchStore started: "wf-1")
+    old stop
+    self assert: (ScratchStore contentsUnder: self.dir) size > 1
+    self refuses: nil
+    // Either kind of file is enough.
+    (File deleteAll: "{self.dir}/events") unwrap
+    self refuses: nil
+
+  testAnEmptyV020DirectoryIsAccepted -> Nil =>
+    self.dir := ScratchStore freshDirectory: "history-store-empty"
+    (File mkdirAll: "{self.dir}/events") unwrap
+    HistoryStore openAt: self.dir
+    self assert: (File readAll: "{self.dir}/FORMAT") unwrap equals: "exdura-3"
+
+  // === Continue-as-new ===
+  testTheNextRunReplacesTheHistory -> Nil =>
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1", self fired: 2)
+    continued := ScratchStore event: #WorkflowContinuedAsNew payload: #{#args => #()}
+    self.store append: "wf-1" after: 2 events: #(continued)
+    // What a crash during an earlier swap left behind is overwritten.
+    (File writeAll: (self pathOf: "wf-1.etf.new") contents: "left over") unwrap
+    next := self.store startNextRun: "wf-1" events: #(ScratchStore started: "wf-1")
+    self assert: (next collect: [:e | e eventId]) equals: #(1)
+    self assert: (self.store read: "wf-1") equals: next
+    self deny: (File exists: (self pathOf: "wf-1.etf.new"))
+    more := self.store append: "wf-1" after: 1 events: #(self fired: 1)
+    self assert: (self.store read: "wf-1") equals: next ++ more
+
+  testAnUnfinishedSwapLeavesTheOldRun -> Nil =>
+    stored := self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    (File writeAll: (self pathOf: "wf-1.etf.new") contents: "half") unwrap
+    (File writeAll: (self pathOf: "wf-2.cancelled.tmp") contents: "half") unwrap
+    self assert: (self.store read: "wf-1") equals: stored
+    self assert: self.store deleteLeftovers sort equals: #("wf-1.etf.new", "wf-2.cancelled.tmp")
+    self assert: self.store deleteLeftovers isEmpty
+    self assert: (self.store read: "wf-1") equals: stored
