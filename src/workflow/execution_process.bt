@@ -183,6 +183,42 @@ typed Server subclass: ExecutionProcess
       )
       timeout: timeout
 
+  /// Record the current time in milliseconds, and answer what is recorded.
+  ///
+  ///   self.execution now   // => 1710000005000
+  now -> Integer =>
+    self recordValue: #now value: Time nowMs caller: self deferReply
+
+  /// Record a Float in [0, 1), and answer what is recorded.
+  ///
+  ///   self.execution random   // => 0.4181
+  random -> Float =>
+    self recordValue: #random value: Random next caller: self deferReply
+
+  /// Take a version point (SPEC.md §4.10). The caller has checked the
+  /// versions.
+  ///
+  ///   self.execution version: "payment-flow" default: 2 max: 2   // => 2
+  version: name :: String default: default :: Integer max: max :: Integer -> Integer =>
+    caller := self deferReply
+    (self.step isNil and: [self predatesVersion: name]) ifTrue: [
+      caller reply: 0
+      ^nil
+    ]
+    self
+      command: #VersionMarker
+      payload: #{#name => name, #version => default}
+      agreeing: #(#name)
+      asked: "version {name printString}, at most {max}"
+      caller: caller
+      step: [:event |
+        recorded :: Dictionary(Dynamic, Dynamic) := event payload
+        (recorded at: #version) match: [
+          version :: Integer when: [version <= max] -> RecordedAnswer value: version caller: caller;
+          _ -> nil
+        ]
+      ]
+
   /// The body has run `registerQueries:`, so queries can be answered. Sent
   /// with `!`.
   ///
@@ -436,9 +472,13 @@ typed Server subclass: ExecutionProcess
     )
 
   describe: event :: ExduraEvent -> String =>
-    event eventType =:= #ActivityScheduled
-      ifTrue: ["{event payload at: #activityClass}>>{event payload at: #selector}"]
-      ifFalse: [event eventType asString]
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    event eventType match: [
+      #ActivityScheduled -> "{payload at: #activityClass}>>{payload at: #selector}";
+      #VersionMarker -> "version {(payload at: #name) printString} as {payload at: #version}";
+      #ValueRecorded -> "a recorded value, {payload at: #kind}";
+      type -> type asString
+    ]
 
   report -> Nil => self registryProcess update: self.record!
 
@@ -471,25 +511,68 @@ typed Server subclass: ExecutionProcess
 
   /// Take the step that begins with a command event: `step` answers it from
   /// the event, which is the recorded one on a replay, and a new one
-  /// otherwise. The recorded one must agree on `keys` (SPEC.md §6.3).
+  /// otherwise. The recorded one must agree on `keys` (SPEC.md §6.3). `step`
+  /// answers nil for one that this code cannot use.
   command: type :: Symbol
       payload: payload :: Dictionary(Symbol, Dynamic)
       agreeing: keys :: List(Symbol)
       asked: asked :: String
       caller: caller :: ReplyTo
-      step: step :: Block(ExduraEvent, WorkflowStep) -> Nil =>
+      step: step :: Block(ExduraEvent, WorkflowStep | RecordedAnswer | Nil) -> Nil =>
     ((self isFree: caller) and: [self deliverWaitingInputs: caller]) ifFalse: [^nil]
     self.unread isEmpty ifTrue: [
       recorded := self record: type payload: payload
-      recorded isNil ifFalse: [self park: (step value: recorded)]
+      recorded isNil ifFalse: [self begin: (step value: recorded) from: recorded asked: asked]
       ^nil
     ]
     event := self nextEvent
     found :: Dictionary(Dynamic, Dynamic) := event payload
     agrees := event eventType =:= type
       and: [keys allSatisfy: [:key | (found at: key ifAbsent: [nil]) =:= (payload at: key)]]
-    agrees ifTrue: [self park: (step value: event)] ifFalse: [self mismatch: event asked: asked]
-    nil
+    self begin: (agrees ifTrue: [step value: event] ifFalse: [nil]) from: event asked: asked
+
+  begin: step :: WorkflowStep | RecordedAnswer | Nil
+      from: event :: ExduraEvent
+      asked: asked :: String -> Nil =>
+    step match: [
+      nil -> self mismatch: event asked: asked;
+      answer :: RecordedAnswer -> [
+        answer caller reply: answer value
+        nil
+      ] value;
+      waiting -> self park: waiting
+    ]
+
+  recordValue: kind :: Symbol value: value :: Number caller: caller :: ReplyTo -> Nil =>
+    self
+      command: #ValueRecorded
+      payload: #{#kind => kind, #value => value}
+      agreeing: #(#kind)
+      asked: "a recorded value, {kind}"
+      caller: caller
+      step: [:event |
+        recorded :: Dictionary(Dynamic, Dynamic) := event payload
+        RecordedAnswer value: (recorded at: #value) caller: caller
+      ]
+
+  /// Whether the history was written by code without this version point: a
+  /// command follows, and it is not the point's marker.
+  ///
+  /// The inputs before that command are then left to it, because that is
+  /// where the old code got them. If one of them raises, though, it may
+  /// be this very code that wrote the history, and the error that kept it
+  /// from recording the marker. The version point then delivers them, and
+  /// raises again.
+  predatesVersion: name :: String -> Boolean =>
+    inputs := self.unread takeWhile: [:event | self isInput: event]
+    commands := self.unread drop: inputs size
+    commands isEmpty ifTrue: [^false]
+    next := commands first
+    (next eventType =:= #VersionMarker and: [(next payload at: #name) =:= name]) ifTrue: [^false]
+    before := self.inbox
+    raises := inputs anySatisfy: [:event | (self deliver: event) notNil]
+    self.inbox := before
+    raises not
 
   /// Take a wait. One with a deadline begins with a `WaitStarted`, even if it
   /// is satisfied at once.

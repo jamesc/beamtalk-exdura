@@ -1,0 +1,13 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The outcome of a command whose own event answers it, so that the body
+/// waits for nothing: `now`, `random` and `version:…` (SPEC.md §4.10, §4.11).
+///
+/// ## Examples
+/// ```beamtalk
+/// RecordedAnswer value: 1710000005000 caller: caller
+/// ```
+typed Value subclass: RecordedAnswer
+  field: value :: Object
+  field: caller :: ReplyTo
