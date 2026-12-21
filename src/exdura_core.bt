@@ -94,6 +94,20 @@ typed Supervisor subclass: ExduraCore
     self request: #signal:payload: withArguments: #(name, payload) of: workflowId
     nil
 
+  /// Ask a running execution to cancel. It answers once the request is
+  /// recorded, not when the execution has closed. A second request is ignored.
+  ///
+  /// The step the workflow is in, or enters next, raises a
+  /// `CancellationError`. The workflow may catch it and run more steps to
+  /// clean up. When it ends, the execution closes `#cancelled`, whatever it
+  /// answered (SPEC.md §4.8). Raises the same errors as
+  /// `signal:name:payload:`.
+  ///
+  ///   core cancel: "order-123"
+  cancel: workflowId :: String -> Nil =>
+    self request: #cancel withArguments: #() of: workflowId
+    nil
+
   /// The registry of this engine.
   ///
   ///   core registry processOf: "order-123"
