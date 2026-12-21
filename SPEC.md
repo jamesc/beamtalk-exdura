@@ -196,9 +196,13 @@ Workflow subclass: ApprovalWorkflow
 
 Rules:
 
-1. A signal is recorded when it arrives, and acted on when it is delivered (§5.2). Its
-   handler, if one is registered for its name at the moment of delivery, runs exactly once,
-   at delivery.
+1. A signal is recorded when it arrives, and acted on when it is delivered (§5.2). Its handler,
+   if one is registered for its name at the moment of delivery, runs exactly once per recorded
+   `SignalReceived` that is delivered, at delivery. A signal recorded after the body's last step
+   is never delivered (§5.2), and its handler does not run. If an append fails (§9), `signal:`
+   raises a structured "outcome unknown" error, distinct from "not running": the signal may or
+   may not have been recorded. A caller that retries may record it twice, and then the handler
+   runs twice.
 2. A signal with no handler is kept until a `waitForSignal:` for its name consumes it.
    Running a handler does not consume the signal.
 3. A signal sent before the body waits is not lost: it is delivered at the body's next step.
@@ -255,32 +259,35 @@ process. Its record's
 `parentWorkflowId` names the parent.
 
 Starting a child is idempotent by id. The parent appends `ChildWorkflowStarted`, then starts the
-child with the recorded type and arguments. An execution with that id already exists in two
-cases: it is registered with the registry, or it has a history. A history means a history
-file holding at least one complete frame. This check only reads. It never
-repairs or deletes a file, because the file's own execution process may be writing it at that
-moment. Torn tails are repaired, and files with no complete frame deleted, only while no
-process of that execution runs: at node start, before any execution process starts, and when a
-suspended execution is resumed (§9). After that repair, an id with no registration and no
-history counts as no execution, and the parent starts the child. A child that has a history
-is resumed from it, not started again. An existing
-execution with that id can only be this run's child, because the id contains the run token.
-The parent never raises "already running" for its own child, and never restarts a child that
-has a history.
+child with the recorded type and arguments. An execution with that id already exists in three
+cases: it is registered with the registry, it has a history, or it has a `.cancelled` marker
+(§6.3). A history means a history file holding at least one complete frame. This check only
+reads. It never repairs or deletes a file, because the file's own execution process may be
+writing it at that moment. Torn tails are repaired, and files with no complete frame deleted,
+only while no process of that execution runs: at node start, before any execution process
+starts, and when a suspended execution is resumed (§9). After that repair, an id with no
+registration, no history and no `.cancelled` marker counts as no execution, and the parent
+starts the child. A child that has a `.cancelled` marker is never started or resumed, whatever
+its history holds (§6.3). A child that has a history and no marker is resumed from it, not
+started again. An existing execution with that id can only be this run's child, because the id
+contains the run token. The parent never raises "already running" for its own child, and never
+restarts a child that has a history.
 
 A child reports its close to its parent by message. That message is lost if the parent's process
 is down, so the message is never the only route to the result. Before the parent waits on a
 child, at its start and on every resume (§6.2), it registers with the registry as the child's
 parent and then reads the child's execution record. If the record says the child has closed, the
 parent delivers the child's closing event as an input, as if the message had arrived. A child
-closed by a `.cancelled` marker (§6.3) has no closing event in its history. For that child the
-parent builds a `ChildWorkflowFailed` from the record, with the error "Child workflow
-cancelled". A child that closes after that read notifies the parent by message, addressed by the
+that closes after that read notifies the parent by message, addressed by the
 parent's workflow id. The parent accepts a child's closing input only if this run's history
 holds a `ChildWorkflowStarted` with that `childWorkflowId` and no closing event for it yet. It
 discards any other closing input silently (§5.1): a second one for the same child, or one from a
 child of an earlier run or an earlier execution under the same id, such as an `#abandon`ed child
 that outlived a continue-as-new.
+
+A child closed by a `.cancelled` marker (§6.3) has no closing event in its history. Wherever the
+parent would deliver that child's closing event, whether from its message or from its record,
+the parent builds a `ChildWorkflowFailed` with the error "Child workflow cancelled" instead.
 
 `#parentClosePolicy` says what happens to a child still running when its parent closes:
 
@@ -448,9 +455,9 @@ recorded is delivered, that input is never acted on, live or on replay. The one 
 Each execution has a record: `workflowId`, `workflowType`, `args`, `runToken`, `status`
 (`#running`, `#completed`, `#failed`, `#cancelled`), `suspended` (the reason, or `nil`;
 §6.3), `result`, `error`, `parentWorkflowId`, `startedAt`, `closedAt`. Records are held in
-memory only. They are a view of the histories, never a second store. There is one exception,
-the `.cancelled` marker (§6.3). It closes an execution whose history cannot be appended to,
-and a record built for that execution is `#cancelled`. At node start the event
+memory only. They are a view of the histories, never a second store. There is one exception to
+"memory only": the `.cancelled` marker (§6.3). It closes an execution whose history cannot be
+appended to, and a record built for that execution is `#cancelled`. At node start the event
 store reads every history and builds each record from it
 ([BT-6648](https://linear.app/beamtalk/issue/BT-6648)), so `list:` and `getExecution:` are
 correct after a restart. The registry owns the table of records. If the registry restarts, it
@@ -458,7 +465,8 @@ rebuilds the table from the histories. While a node runs, an execution's process
 record after each append that changes it. A restarted execution process first rebuilds its own
 record from its history. That covers a process that crashed between appending its closing
 event and updating the record. If the history is closed, the restarted process answers any
-waiting result handles and stops. A record is never written to disk.
+waiting result handles and stops. No separate record store is written. The only record on disk
+is the write-once `.cancelled` marker (§6.3).
 
 Start-up reads every history, so its cost grows with the number of executions kept. Nothing
 deletes a closed history in v0.3.0.
@@ -495,17 +503,18 @@ instead of resuming, as it would have live.
 | `WaitStarted` | the wait continues until `deadline` |
 | none, or `ChildWorkflowStarted` (starting a child does not wait) | the body runs on; if it is in a wait with no deadline, the wait continues |
 
-Children are reconciled apart from the step in flight. `startChildWorkflow:` does not wait, so
-a body can have several children outstanding and be parked on something else. On every resume,
+Children are reconciled apart from the step in flight. `startChildWorkflow:` does not wait, so a
+body can have several children outstanding and be parked on something else. On every resume,
 before the body is answered, the parent reconciles each `ChildWorkflowStarted` in its history
 that has no `ChildWorkflowCompleted` or `ChildWorkflowFailed` (§4.7). If the child has no
-execution, meaning neither a registration nor a history with a complete frame (§4.7), the
-parent starts it with the recorded id, type and arguments. If the child has closed, the parent
-delivers its closing event as an input. Otherwise the parent waits for the child's message,
-and the child resumes from its own history.
+execution, meaning neither a registration, nor a history with a complete frame, nor a
+`.cancelled` marker (§4.7), the parent starts it with the recorded id, type and arguments. If
+the child has closed, the parent delivers its closing event as an input. Otherwise the parent
+waits for the child's message, and the child resumes from its own history.
 
 Node start runs in this order. First, every history file is read (§9), and a file left with no
-complete frame is deleted. `.cancelled` markers are read alongside the histories. Second, every
+complete frame is deleted, unless a `.cancelled` marker names it. Markers are read alongside
+the histories. Second, every
 history whose last event is `WorkflowContinuedAsNew` is a continue-as-new whose swap (§9) did
 not finish. The engine finishes each one, starting the new run from the event's `args` with a
 fresh run token, before anything is resumed. Third, the records are built (§5.3), so every
@@ -553,13 +562,28 @@ child keeps waiting.
 `CancelRequested` and `WorkflowCancelled`, then applies the close policy to the execution's
 running children (§4.7). That is how an execution whose class is gone for good, or whose
 history stays unreadable, is ended. Nothing can be appended to an unreadable history, so its
-close is recorded in a marker file, `<name>.cancelled` beside it. The marker is written to a
-temporary file, fsynced, renamed, and followed by a directory fsync. At node start, and
-whenever records are rebuilt, an execution with that marker is `#cancelled`. It is neither
-resumed nor suspended. The engine sends the close-policy messages after the marker is durable.
-A child that misses them, because of a crash in between, closes itself when it next resumes.
-It sees its parent's record as `#cancelled` (§4.7), so the policy is never applied twice and
-never skipped.
+close is recorded in a marker file, `<name>.cancelled` beside it.
+
+The marker holds the execution's record as it stood at `cancel:`. That is every field the
+engine knew, which may be only the workflow id. It always includes `workflowId`, and it
+includes `workflowType`, `args`, `runToken`, `parentWorkflowId`, `parentClosePolicy` and
+`startedAt` when they could be read from the history's first frame. Fields that could not be
+read are `nil`. The marker is written to a temporary file, fsynced, renamed, and followed by a
+directory fsync. It is written once and never changed. At node start, and whenever records are
+rebuilt, an execution with that marker is `#cancelled`, with its record taken from the marker.
+It is neither resumed nor suspended. The marker wins over the history, even if the history
+later becomes readable again. To bring such an execution back, an operator deletes the marker
+while the node is down.
+
+Once the marker is durable, the engine sends the close-policy messages to the execution's
+running children. If `parentWorkflowId` is known, it also sends the parent the closing message
+(§4.7). These messages can be lost, so recovery does not depend on them. A child checks its
+parent at every resume (§4.7) and sees a `#cancelled` record. When the registry rebuilds its
+table, it sends the messages again for every marker-closed execution. A parent reads the child's
+record when it reconciles. So the messages reach their targets at least once, and repeats are
+harmless: a closed child ignores a terminate message, a second cancel request is ignored, and
+a parent discards a second closing input. If `parentWorkflowId` is `nil`, the parent learns of
+the close only when it reconciles.
 
 ## 7. Runtime structure
 
@@ -672,14 +696,15 @@ start of a fragment, so it is sent as `%23`.
   Erlang FFI.
 - A write or fsync that fails without a crash, such as ENOSPC, EIO or a failed fsync, is fatal
   for that execution. Its process stops without appending anything more, the caller gets an
-  error, and the execution is suspended (§6.3). A failed fsync is never retried, because a
-  retry can report success for data the kernel already dropped. An append that reported an
-  error may or may not be in the history. A complete frame can reach the disk before its fsync
-  fails, and resume or node start then reads it as part of the history. A torn tail it left is
-  repaired when the execution is resumed or at the next node start. A caller told that an input
-  failed may retry it, so an input is delivered at least once across such a failure, not exactly
-  once. A signal handler that must not run twice should check the payload for a key it has
-  already seen.
+  error, and the execution is suspended (§6.3). A failed fsync is never retried, because a retry
+  can report success for data the kernel already dropped. An append that reported an error may
+  or may not be in the history. A complete frame can reach the disk before its fsync fails, and
+  resume or node start then reads it as part of the history. A torn tail it left is repaired
+  when the execution is resumed or at the next node start. A `signal:` or `cancel:` whose append
+  failed raises the structured "outcome unknown" error (§4.5). A caller that retries after it
+  may record the input twice, so an input is delivered at least once across such a failure, not
+  exactly once. A signal handler that must not run twice should check the payload for a key it
+  has already seen.
 - A frame is torn only when the file ends before the frame does. That happens in two cases:
   the file ends inside its 12-byte header, or its header checks out against its length CRC
   and the length runs past the end of the file. Only a crash or a failed write part-way through
@@ -722,7 +747,7 @@ directory.
 
 Errors that cross the client API (unknown workflow id, signal to a closed execution, unknown
 query name, starting an id that already has an execution, an invalid id, query state lost
-to a restart) are structured errors, never `nil`.
+to a restart, an append whose outcome is unknown) are structured errors, never `nil`.
 
 ## 11. Observability
 
@@ -833,6 +858,11 @@ of the document states it. They are listed here with the alternative that was tu
    store that can disagree with the histories after a crash.
 10. **v0.2.0 data** (§9). It is not read, and `connect:` refuses a v0.2.0 data directory. Drain
     the workflows before upgrading. Turned down: a reader for both formats.
+11. **Closing an unreadable history** (§6.3). A write-once `.cancelled` marker is the one status
+    kept on disk outside a history. It is accepted despite decision 9 for two reasons. Nothing
+    else can close an execution whose history cannot be appended to. And the marker is never
+    updated, so it cannot drift from the history the way a record file can. Turned down:
+    leaving such executions suspended forever, which leaks their ids and their parents' waits.
 
 Still open, not decided by this document:
 
