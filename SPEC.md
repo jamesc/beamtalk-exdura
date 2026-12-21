@@ -268,17 +268,19 @@ execution with that id can only be this run's child, because the id contains the
 The parent never raises "already running" for its own child, and never restarts a child that
 has a history.
 
-A child reports its close to its parent by message. That message is lost if the parent's
-process is down, so the message is never the only route to the result. Before the parent waits
-on a child, at its start and on every resume (§6.2), it registers with the registry as the
-child's parent and then reads the child's execution record. If the record says the child has
-closed, the parent delivers the child's closing event as an input, as if the message had
-arrived. A child that closes after that read notifies the parent by message, addressed by the
+A child reports its close to its parent by message. That message is lost if the parent's process
+is down, so the message is never the only route to the result. Before the parent waits on a
+child, at its start and on every resume (§6.2), it registers with the registry as the child's
+parent and then reads the child's execution record. If the record says the child has closed, the
+parent delivers the child's closing event as an input, as if the message had arrived. A child
+closed by a `.cancelled` marker (§6.3) has no closing event in its history. For that child the
+parent builds a `ChildWorkflowFailed` from the record, with the error "Child workflow
+cancelled". A child that closes after that read notifies the parent by message, addressed by the
 parent's workflow id. The parent accepts a child's closing input only if this run's history
 holds a `ChildWorkflowStarted` with that `childWorkflowId` and no closing event for it yet. It
-discards any other closing input silently (§5.1): a second one for the same child, or one from
-a child of an earlier run or an earlier execution under the same id, such as an `#abandon`ed
-child that outlived a continue-as-new.
+discards any other closing input silently (§5.1): a second one for the same child, or one from a
+child of an earlier run or an earlier execution under the same id, such as an `#abandon`ed child
+that outlived a continue-as-new.
 
 `#parentClosePolicy` says what happens to a child still running when its parent closes:
 
@@ -446,7 +448,9 @@ recorded is delivered, that input is never acted on, live or on replay. The one 
 Each execution has a record: `workflowId`, `workflowType`, `args`, `runToken`, `status`
 (`#running`, `#completed`, `#failed`, `#cancelled`), `suspended` (the reason, or `nil`;
 §6.3), `result`, `error`, `parentWorkflowId`, `startedAt`, `closedAt`. Records are held in
-memory only. They are a view of the histories, never a second store. At node start the event
+memory only. They are a view of the histories, never a second store. There is one exception,
+the `.cancelled` marker (§6.3). It closes an execution whose history cannot be appended to,
+and a record built for that execution is `#cancelled`. At node start the event
 store reads every history and builds each record from it
 ([BT-6648](https://linear.app/beamtalk/issue/BT-6648)), so `list:` and `getExecution:` are
 correct after a restart. The registry owns the table of records. If the registry restarts, it
@@ -500,14 +504,17 @@ parent starts it with the recorded id, type and arguments. If the child has clos
 delivers its closing event as an input. Otherwise the parent waits for the child's message,
 and the child resumes from its own history.
 
-At node start every history file is read (§9), a file left with no complete frame is
-deleted, the records are built (§5.3), and every execution whose history has no closing event
-is resumed this way ([BT-6647](https://linear.app/beamtalk/issue/BT-6647)). A history whose
-last event is `WorkflowContinuedAsNew` is a
-continue-as-new whose swap (§9) did not finish. The engine finishes it: it starts the new run
-from the event's `args` with a fresh run token, and the new run is then resumed like any
-other. An execution whose class cannot be found, or whose history cannot be read, is
-suspended (§6.3) and reported by workflow id. It is never dropped or closed silently.
+Node start runs in this order. First, every history file is read (§9), and a file left with no
+complete frame is deleted. `.cancelled` markers are read alongside the histories. Second, every
+history whose last event is `WorkflowContinuedAsNew` is a continue-as-new whose swap (§9) did
+not finish. The engine finishes each one, starting the new run from the event's `args` with a
+fresh run token, before anything is resumed. Third, the records are built (§5.3), so every
+record carries its current run's token. Fourth, every execution whose history has no closing
+event is resumed this way ([BT-6647](https://linear.app/beamtalk/issue/BT-6647)). Because the
+swaps finish first, a child that checks its parent at resume (§4.7) always sees the parent's
+current run token, and a parent run that ended in a continue-as-new is seen as closed. An
+execution whose class cannot be found, or whose history cannot be read, is suspended (§6.3) and
+reported by workflow id. It is never dropped or closed silently.
 
 ### 6.3 Matching
 
@@ -545,8 +552,14 @@ child keeps waiting.
 `cancel:` on a suspended execution closes it without replay. The engine appends
 `CancelRequested` and `WorkflowCancelled`, then applies the close policy to the execution's
 running children (§4.7). That is how an execution whose class is gone for good, or whose
-history stays unreadable, is ended. An unreadable history is closed in the record only, because
-nothing can be appended to it.
+history stays unreadable, is ended. Nothing can be appended to an unreadable history, so its
+close is recorded in a marker file, `<name>.cancelled` beside it. The marker is written to a
+temporary file, fsynced, renamed, and followed by a directory fsync. At node start, and
+whenever records are rebuilt, an execution with that marker is `#cancelled`. It is neither
+resumed nor suspended. The engine sends the close-policy messages after the marker is durable.
+A child that misses them, because of a crash in between, closes itself when it next resumes.
+It sees its parent's record as `#cancelled` (§4.7), so the policy is never applied twice and
+never skipped.
 
 ## 7. Runtime structure
 
@@ -647,19 +660,26 @@ start of a fragment, so it is sent as `%23`.
   and a 4-byte CRC32 of the ETF bytes. All three fields are big-endian.
 - `<name>` is the workflow id. Caller-chosen ids are at most 200 ASCII characters, and child
   ids are at most about 45, so every name stays under the 255-byte file name limit, even with
-  `.etf.torn` or `.etf.new` added.
+  `.etf.torn`, `.etf.new` or `.cancelled` added. The `.cancelled` marker (§6.3) is the only
+  status that an execution keeps on disk outside its history.
 - **Failure model.** An append is written and fsynced before the call that caused it
   answers. Each input is appended, with its own fsync, when it arrives (§5.2). Events that one
   message produces together share one write and one fsync. Creating or renaming a file is
-  followed by an fsync of `events/`. That covers a crash of the BEAM, a crash of the OS, and power loss on storage that
-  honours fsync. The cost is about one fsync per step, so a body that runs many cheap steps,
-  such as many `ctx now` calls, is bound by the disk's fsync rate. OTP has no portable
-  directory fsync, and Beamtalk's `File` has no truncate. Both come from Erlang FFI.
+  followed by an fsync of `events/`. That covers a crash of the BEAM, a crash of the OS, and
+  power loss on storage that honours fsync. The cost is about one fsync per step, so a body
+  that runs many cheap steps, such as many `ctx now` calls, is bound by the disk's fsync rate.
+  OTP has no portable directory fsync, and Beamtalk's `File` has no truncate. Both come from
+  Erlang FFI.
 - A write or fsync that fails without a crash, such as ENOSPC, EIO or a failed fsync, is fatal
   for that execution. Its process stops without appending anything more, the caller gets an
   error, and the execution is suspended (§6.3). A failed fsync is never retried, because a
-  retry can report success for data the kernel already dropped. Any torn tail it left is
-  repaired when the execution is resumed or at the next node start.
+  retry can report success for data the kernel already dropped. An append that reported an
+  error may or may not be in the history. A complete frame can reach the disk before its fsync
+  fails, and resume or node start then reads it as part of the history. A torn tail it left is
+  repaired when the execution is resumed or at the next node start. A caller told that an input
+  failed may retry it, so an input is delivered at least once across such a failure, not exactly
+  once. A signal handler that must not run twice should check the payload for a key it has
+  already seen.
 - A frame is torn only when the file ends before the frame does. That happens in two cases:
   the file ends inside its 12-byte header, or its header checks out against its length CRC
   and the length runs past the end of the file. Only a crash or a failed write part-way through
@@ -735,7 +755,7 @@ Each row is behaviour that v0.2.0 has and this document replaces.
 | Replay snapshots | `StateSnapshot` events and `ReplaySnapshot` are written; replay still starts at event 1 with the full history | removed; continue-as-new bounds history | BT-6650 |
 | `ctx now`, `ctx random` | absent | §4.11 | BT-6650 |
 | Replay of a closed history | appends another `WorkflowCompleted` | appends nothing (§6.1) | BT-6646 |
-| Execution records | held in memory only; `list:` is empty after a restart | still in memory, but built from the histories at node start (§5.3) | BT-6648 |
+| Execution records | written to `<dataDir>/executions/<id>.etf` on every create and update (#65), reloaded at start, and reconciled with the history when a `#running` record has a closed history; before #65, memory only | memory only, built from the histories at node start; no `executions/` files (§5.3) | BT-6648 |
 | Non-determinism and killed bodies | a mismatch is not detected (event types only); a dead body process fails the workflow | the execution is suspended, and a killed body replays (§6.3, §7) | BT-6646 |
 | v0.2.0 data | (n/a) | not read; `connect:` refuses a v0.2.0 data directory (§9) | BT-6648 |
 | Start-up | nothing resumes | §6.2 | BT-6647 |
@@ -746,11 +766,14 @@ Each row is behaviour that v0.2.0 has and this document replaces.
 | Activity attempts | only the final outcome is recorded; a restart starts again from attempt 1 | `ActivityAttemptFailed` per retried attempt (§4.2) | BT-6646 |
 | Event timestamps | seconds, except `TimerStarted` in milliseconds | milliseconds throughout (§5.1) | BT-6648 |
 | Reusing an id | allowed, even while the first execution is running; the new run appends to the same file | `start:` raises (§8) | BT-6648 |
-| Event file format | bare ETF terms, written without fsync; a torn tail cannot be told from corruption | framed events with a checksummed header, fsynced; a torn final frame is set aside and truncated (§9) | BT-6648 |
-| Workflow ids | any string, concatenated into the event file path | `[A-Za-z0-9._-]`, at most 200 characters, enforced by `start:` and HTTP (§4.7) | BT-6646 |
+| Event file format | bare ETF terms, written without fsync. Since #65, a tail that does not decode is cut off: the readable prefix is kept and the original is saved as `.corrupt`, so a torn tail and corruption are treated alike | framed events with a checksummed header, fsynced. Only a torn final frame is truncated; any other damage suspends the execution and the prefix is not used (§9) | BT-6648 |
+| Workflow ids | since #65, the event store rejects an empty id, `.`, `..`, and ids with a path separator or NUL; anything else, including any case and length, is used as the file name | `[A-Za-z0-9._-]`, at most 200 characters, unique regardless of case, enforced by `start:` and HTTP (§4.7) | BT-6646 |
 
+The v0.2.0 column describes `main`, which is still versioned 0.2.0. It includes #65
+(BT-6648), which persists execution records and recovers damaged event files. v0.3.0 replaces
+both, and refuses a data directory that #65 wrote, as it refuses any v0.2.0 directory (§9).
 The rows for the history writer, replay snapshots, execution records, start-up and
-continue-as-new come from reading the v0.2.0 source. The two `ReplayPinTest` rows and the two
+continue-as-new come from reading that source. The two `ReplayPinTest` rows and the two
 activity rows were reproduced by running it.
 
 ## 13. Not implemented
