@@ -1,0 +1,152 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// An engine with a table, for tests that run `ScriptedWorkflow`s.
+///
+/// ## Examples
+/// ```beamtalk
+/// bench := EngineBench start: "my-test"
+/// bench run: "wf-1" steps: #({#hold, "a"}, {#signal, "go", #infinity})
+/// bench awaitHold: "a"
+/// bench core signal: "wf-1" name: "go" payload: 1
+/// bench release: "a"
+/// (bench await: "wf-1") result   // => #(#held, 1)
+/// bench stop
+/// ```
+typed Value subclass: EngineBench
+  field: name :: String
+  field: core :: ExduraCore
+  field: table :: Symbol
+
+  /// Start an engine on a new data directory. `name` must differ between
+  /// test classes.
+  ///
+  ///   EngineBench start: "my-test"
+  class start: name :: String -> EngineBench => self start: name limit: 10
+
+  /// Start an engine that runs at most `limit` activities at once.
+  ///
+  ///   EngineBench start: "my-test" limit: 1
+  class start: name :: String limit: limit :: Integer -> EngineBench =>
+    table := "bench_{System uniqueId}" asAtom
+    Ets new: table type: #set
+    self name: name core: (ScratchCore start: name limit: limit) table: table
+
+  /// Stop the engine.
+  ///
+  ///   bench stop
+  stop -> Boolean =>
+    self.core stop
+    (Ets named: self.table) delete
+    true
+
+  /// The input of a `ScriptedWorkflow` with these steps.
+  ///
+  ///   bench script: #({#sleep, 5})
+  script: steps :: List -> Dictionary =>
+    #{#table => self.table, #steps => steps}
+
+  /// Start a `ScriptedWorkflow`.
+  ///
+  ///   bench run: "wf-1" steps: #({#sleep, 5})
+  run: id :: String steps: steps :: List -> String =>
+    self.core start: ScriptedWorkflow id: id args: #((self script: steps))
+
+  /// Wait until an execution ends, and answer its record.
+  ///
+  ///   (bench await: "wf-1") status
+  await: id :: String -> ExecutionRecord => ScratchCore await: id in: self.core
+
+  /// The history of an execution, as it is on disk now.
+  ///
+  ///   (bench history: "wf-1") size
+  history: id :: String -> List(ExduraEvent) =>
+    (ScratchCore storeOf: self.name) read: id
+
+  /// The types of the events in a history.
+  ///
+  ///   bench typesOf: "wf-1"   // => #(#WorkflowStarted, #TimerStarted)
+  typesOf: id :: String -> List(Symbol) =>
+    (self history: id) collect: [:e | e eventType]
+
+  /// Wait until a history has an event of this type.
+  ///
+  ///   bench await: "wf-1" event: #TimerStarted
+  await: id :: String event: type :: Symbol -> Boolean =>
+    ScratchCore waitFor: "{type} in {id}" until: [(self typesOf: id) includes: type]
+    true
+
+  /// Wait until a body is in the step `{#hold, key}`.
+  ///
+  ///   bench awaitHold: "a"
+  awaitHold: key :: String -> Boolean => self awaitEntry: {#holding, key}
+
+  /// Wait until the first attempt of the step `{#activity, key}` runs.
+  ///
+  ///   bench awaitActivity: "a"
+  awaitActivity: key :: String -> Boolean => self awaitEntry: {#started, key}
+
+  awaitEntry: entry :: Tuple -> Boolean =>
+    ScratchCore waitFor: entry printString until: [(Ets named: self.table) includesKey: entry]
+    true
+
+  /// Let the step `{#hold, key}` end.
+  ///
+  ///   bench release: "a"
+  release: key :: String -> Object =>
+    (Ets named: self.table) at: {#released, key} put: true
+
+  /// Let every activity end.
+  ///
+  ///   bench open
+  open -> Object => (Ets named: self.table) at: #open put: true
+
+  /// How many attempts of the step `{#activity, key}` have started.
+  ///
+  ///   bench attemptsOf: "a"   // => 1
+  attemptsOf: key :: String -> Integer =>
+    (Ets named: self.table) at: {#started, key} ifAbsent: [0]
+
+  /// The process of a running execution.
+  ///
+  ///   bench processOf: "wf-1"
+  processOf: id :: String -> ExecutionProcess =>
+    process :: ExecutionProcess := self.core registry processOf: id
+    process
+
+  /// Give `id` a history that begins with the start of a `ScriptedWorkflow`,
+  /// and run it from there. Answers its record once it ends.
+  ///
+  ///   bench resume: "wf-1" steps: #({#sleep, 5}) after: #(timerStarted)
+  resume: id :: String steps: steps :: List after: events :: List(ExduraEvent) -> ExecutionRecord =>
+    self begin: id steps: steps after: events
+    self await: id
+
+  /// Like `resume:steps:after:`, without waiting for the end.
+  ///
+  ///   bench begin: "wf-1" steps: #({#sleep, 5}) after: #(timerStarted)
+  begin: id :: String steps: steps :: List after: events :: List(ExduraEvent) -> ExecutionProcess =>
+    started := ScratchStore
+      event: #WorkflowStarted
+      payload: #{
+        #workflowId => id,
+        #workflowType => "ScriptedWorkflow",
+        #args => #((self script: steps)),
+        #runToken => WorkflowId newRunToken
+      }
+    self write: id history: (events addFirst: started)
+    ScratchCore resume: id in: self.core named: self.name
+
+  write: id :: String history: events :: List(ExduraEvent) -> List(ExduraEvent) =>
+    (ScratchCore storeOf: self.name) append: id after: 0 events: events
+
+  /// Replay the history of a closed execution without its last event, under
+  /// the id `copy`, and answer the new record. A faithful replay ends in the
+  /// same way, and adds the one event that was left out.
+  ///
+  ///   (bench replay: "wf-1" as: "wf-1b") result
+  replay: id :: String as: copy :: String -> ExecutionRecord =>
+    history := self history: id
+    self write: copy history: (history take: history size - 1)
+    ScratchCore resume: copy in: self.core named: self.name
+    self await: copy

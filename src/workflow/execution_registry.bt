@@ -112,6 +112,14 @@ typed Actor subclass: ExecutionRegistry
   processOf: workflowId :: String -> ExecutionProcess | Nil =>
     (self entryOf: workflowId) process
 
+  /// Whether `process` stopped because it closed or suspended the execution.
+  /// It handled no request after that. False for one that crashed, which may
+  /// have recorded a request without answering it.
+  ///
+  ///   registry hasEnded: "order-123" process: process
+  hasEnded: workflowId :: String process: process :: ExecutionProcess -> Boolean =>
+    (self entryOf: workflowId) ended =:= process
+
   // === From execution processes ===
 
   /// An execution's process asks to run. False means it must stop, because
@@ -145,10 +153,13 @@ typed Actor subclass: ExecutionRegistry
     entry := self.entries at: key ifAbsent: [self entryFor: record]
     starter := entry starter
     starter isNil ifFalse: [starter reply: record workflowId]
-    process := record isClosed ifTrue: [nil] ifFalse: [entry process]
+    updated := entry withRecord: record |> withStarter: nil
     self.entries := self.entries
       at: key
-      put: (entry withRecord: record |> withStarter: nil |> withProcess: process)
+      put: (record isClosed
+        ifTrue: [updated withEnded: entry process |> withProcess: nil]
+        ifFalse: [updated]
+      )
     nil
 
   /// An execution's process stops, and the execution stays open
@@ -176,6 +187,7 @@ typed Actor subclass: ExecutionRegistry
       at: key
       put: (entry withRecord: (entry record withSuspended: reason)
         |> withStarter: nil
+        |> withEnded: entry process
         |> withProcess: nil
         |> withCrashes: #()
       )

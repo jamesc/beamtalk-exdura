@@ -1,0 +1,11 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Raised in a workflow body when the deadline of a `waitForSignal:timeout:`
+/// or `waitForCondition:timeout:` passes first (SPEC.md §4.5, §10).
+///
+/// ## Examples
+/// ```beamtalk
+/// [ctx waitForSignal: "approve" timeout: 60000] on: WaitTimeoutError do: [:e | #tooLate]
+/// ```
+typed Error subclass: WaitTimeoutError

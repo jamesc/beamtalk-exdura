@@ -5,7 +5,8 @@
 ///
 /// `process` is nil unless the execution is running. `starter` is the caller
 /// of `start:id:args:` until `WorkflowStarted` is stored. `crashes` are the
-/// monotonic times, in milliseconds, of the process's recent crashes.
+/// monotonic times, in milliseconds, of the process's recent crashes. `ended`
+/// is the process that last closed or suspended the execution.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -16,3 +17,4 @@ typed Value subclass: RegistryEntry
   field: process :: ExecutionProcess | Nil = nil
   field: starter :: ReplyTo | Nil = nil
   field: crashes :: List(Integer) = #()
+  field: ended :: ExecutionProcess | Nil = nil

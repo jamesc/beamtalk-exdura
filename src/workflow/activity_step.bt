@@ -27,3 +27,14 @@ typed Value subclass: ActivityStep
   ///   step forAttempt: 2
   forAttempt: attempt :: Integer -> ActivityStep =>
     self withAttempt: attempt |> withToken: Reference new |> withTask: nil
+
+  /// The events that tell what became of this step.
+  ///
+  ///   step outcomeTypes includes: #ActivityCompleted   // => true
+  outcomeTypes -> List(Symbol) =>
+    #(#ActivityAttemptFailed, #ActivityCompleted, #ActivityFailed, #ActivityTimedOut)
+
+  /// What the step waits for, for a non-determinism report.
+  ///
+  ///   step awaited   // => "the outcome of OrderActivities>>chargePayment:"
+  awaited -> String => "the outcome of {self.activityClass}>>{self.selector}"

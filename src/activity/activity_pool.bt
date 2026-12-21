@@ -15,8 +15,8 @@ typed Server subclass: ActivityPool
   state: limit :: Integer = 10
   // The registered name of the ActivityTaskSupervisor.
   state: tasks :: Symbol
-  // The monitors of the running tasks.
-  state: running :: Set(Reference) = Set new
+  // The running tasks, each `{token, task}`, by monitor.
+  state: running :: Dictionary(Reference, Tuple) = #{}
   state: waiting :: Queue(ActivityDispatch) = Queue new
 
   /// Run an attempt as soon as there is room for it. Send it with `!`.
@@ -26,17 +26,33 @@ typed Server subclass: ActivityPool
     self.waiting := self.waiting enqueue: job
     self admit
 
+  /// Give up an attempt: take it out of the queue, or kill its task. An
+  /// attempt that has ended is ignored. Send it with `!`.
+  ///
+  ///   pool withdraw: aDispatch token!
+  withdraw: token :: Reference -> Nil =>
+    self.waiting := Queue withAll: (self.waiting asList reject: [:job | job token =:= token])
+    self.running values do: [:entry |
+      {started, task} := entry
+      started =:= token ifTrue: [self kill: task]
+    ]
+    nil
+
   /// A task ended, so there is room for another.
   handleInfo: message :: Object -> Nil =>
     message match: [
       {#DOWN, monitor, #process, _, _} -> [
-        self.running := self.running remove: monitor
+        self.running := self.running removeKey: monitor
         self admit
       ] value;
       _ -> nil
     ]
 
   // --- Private ---
+  kill: task :: ActivityTask -> Nil =>
+    task kill
+    nil
+
   admit -> Nil =>
     [self.running size < self.limit and: [self.waiting isEmpty not]] whileTrue: [
       {job, rest} := self.waiting dequeue
@@ -50,7 +66,7 @@ typed Server subclass: ActivityPool
     job owner isAlive ifFalse: [^nil]
     tasks := (ActivityTaskSupervisor named: self.tasks) unwrap
     (tasks startChild: #{#dispatch => job}) match: [
-      Result ok: task -> self.running := self.running add: task monitor;
+      Result ok: task -> self.running := self.running at: task monitor put: {job token, task};
       Result error: e -> self reject: job because: e
     ]
     nil

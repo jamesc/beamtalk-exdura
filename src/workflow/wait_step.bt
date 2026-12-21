@@ -1,0 +1,35 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The `waitForSignal:timeout:` (`kind` is `#signal`) or
+/// `waitForCondition:timeout:` (`#condition`) an execution is parked in
+/// (SPEC.md §4.5).
+///
+/// A wait without a deadline is not recorded, so its `commandId` and
+/// `deadline` are nil. `name` is the signal's name, and `condition` the
+/// block of a condition; the other one is nil.
+///
+/// ## Examples
+/// ```beamtalk
+/// WaitStep new: #{#kind => #signal, #name => "approve", ...}
+/// ```
+typed Value subclass: WaitStep
+  field: commandId :: Integer | Nil = nil
+  field: kind :: Symbol
+  field: name :: String | Nil = nil
+  field: condition :: Block(Dictionary(Symbol, Dynamic), Object) | Nil = nil
+  field: deadline :: Integer | Nil = nil
+  field: caller :: ReplyTo
+  field: token :: Reference
+
+  /// The events that tell what became of this step. A satisfied wait has
+  /// none: the signal that satisfied it is in the history.
+  ///
+  ///   step outcomeTypes   // => #(#WaitTimedOut)
+  outcomeTypes -> List(Symbol) => #(#WaitTimedOut)
+
+  /// What the step waits for, for reports and the timeout error.
+  ///
+  ///   step awaited   // => "signal \"approve\""
+  awaited -> String =>
+    self.kind =:= #signal ifTrue: ["signal {self.name printString}"] ifFalse: ["a condition"]
