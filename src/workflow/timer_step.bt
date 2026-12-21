@@ -1,0 +1,28 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The `sleep:` an execution is parked in (SPEC.md §4.4).
+///
+/// `fireAt` is the recorded time, in milliseconds since the epoch. `token`
+/// ties the scheduled message to this step.
+///
+/// ## Examples
+/// ```beamtalk
+/// TimerStep new: #{#commandId => 2, #duration => 5000, #fireAt => 1710000005000, ...}
+/// ```
+typed Value subclass: TimerStep
+  field: commandId :: Integer
+  field: duration :: Integer
+  field: fireAt :: Integer
+  field: caller :: ReplyTo
+  field: token :: Reference
+
+  /// The events that tell what became of this step.
+  ///
+  ///   step outcomeTypes   // => #(#TimerFired)
+  outcomeTypes -> List(Symbol) => #(#TimerFired)
+
+  /// What the step waits for, for a non-determinism report.
+  ///
+  ///   step awaited   // => "the end of a sleep"
+  awaited -> String => "the end of a sleep"

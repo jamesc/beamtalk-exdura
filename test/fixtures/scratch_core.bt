@@ -18,15 +18,20 @@ typed Object subclass: ScratchCore
   class start: name :: String limit: limit :: Integer -> ExduraCore =>
     self restart: name limit: limit dataDir: (ScratchStore freshDirectory: name)
 
-  /// Start an engine on an existing data directory.
+  /// Start an engine on an existing data directory, and wait until it has
+  /// read the records there. It would take a file that a test adds sooner for
+  /// an old record.
   ///
   ///   ScratchCore restart: "my-test" limit: 10 dataDir: dir
   class restart: name :: String limit: limit :: Integer dataDir: dataDir :: String -> ExduraCore =>
-    ExduraCore start: #{
+    core := ExduraCore start: #{
       #dataDir => dataDir,
       #name => name asAtom,
       #maxConcurrentActivities => limit
     }
+    // The registry reads them before it answers its first call.
+    ScratchStore reasonFrom: [core getExecution: "none"]
+    core
 
   /// The store of an engine started here.
   ///

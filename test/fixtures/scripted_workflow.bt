@@ -1,0 +1,69 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A workflow whose steps are its input: `#{#table => name, #steps => list}`.
+/// It answers the list of what each step answered. An error that a step
+/// raises is caught, and is answered as `{#raised, className, message}`.
+///
+/// The steps:
+///
+/// - `{#sleep, ms}`, `{#signal, name, timeout}`: the `ctx` call.
+/// - `{#condition, var, timeout}`: wait until `var` is not nil. If it is
+///   `#bad`, the condition raises.
+/// - `{#on, name, var}`: handle a signal by adding its payload to the list
+///   `var`. The payload `#bad` makes the handler raise, and `#junk` makes it
+///   answer no dictionary.
+/// - `{#set, var, value}`, `{#get, var}`: the variables.
+/// - `{#activity, key}`: run `GateActivity pass:`.
+/// - `{#hold, key}`: compute, outside any step, until the test releases it.
+/// - `{#fail, message}`: raise, uncaught.
+///
+/// ## Examples
+/// ```beamtalk
+/// core start: ScriptedWorkflow id: "wf-1" args: #(
+///   #{#table => #my_table, #steps => #({#sleep, 50}, {#signal, "go", #infinity})}
+/// )
+/// ```
+Workflow subclass: ScriptedWorkflow
+
+  /// Run the steps in order.
+  class run: input :: Object ctx: ctx :: WorkflowContext -> List =>
+    script :: Dictionary := input
+    steps :: List(Tuple) := script at: #steps
+    table :: Symbol := script at: #table
+    steps collect: [:step :: Tuple |
+      (step at: 1) =:= #fail ifTrue: [self error: (step at: 2)]
+      [self take: step ctx: ctx table: table]
+        on: Error
+        do: [:e | {#raised, e class name, e message}]
+    ]
+
+  class take: step :: Tuple ctx: ctx :: Dynamic table: table :: Symbol -> Object =>
+    step match: [
+      {#sleep, ms} -> ctx sleep: ms;
+      {#signal, name, timeout} -> ctx waitForSignal: name timeout: timeout;
+      {#condition, var, timeout} ->
+        ctx waitForCondition: [:vars | self holds: (vars at: var ifAbsent: [nil])] timeout: timeout;
+      {#on, name, var} ->
+        ctx onSignal: name do: [:payload :vars | self add: payload to: var in: vars];
+      {#set, var, value} -> ctx setVar: var to: value;
+      {#get, var} -> ctx getVar: var;
+      {#activity, key} -> ctx runActivity: GateActivity method: #pass: with: #(table, key);
+      {#hold, key} -> self hold: key in: table
+    ]
+
+  class holds: value :: Object -> Boolean =>
+    value =:= #bad ifTrue: [self error: "bad condition"]
+    value notNil
+
+  class add: payload :: Object to: var :: Symbol in: vars :: Dictionary -> Object =>
+    payload =:= #bad ifTrue: [self error: "bad payload"]
+    payload =:= #junk ifTrue: [^#junk]
+    earlier :: List := vars at: var ifAbsent: [#()]
+    vars at: var put: (earlier add: payload)
+
+  class hold: key :: String in: tableName :: Symbol -> Symbol =>
+    table := Ets named: tableName
+    table at: {#holding, key} put: true
+    [(table at: {#released, key} ifAbsent: [false])] whileFalse: [Timer sleep: 2]
+    #held

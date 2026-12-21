@@ -17,6 +17,10 @@
 /// - `{#suspended, workflowId}`: the execution was suspended before its start
 ///   was acknowledged. It may or may not be in the history.
 /// - `{#unknownExecution, workflowId}`: there is no execution with that id.
+/// - `{#notRunning, workflowId}`: the execution is closed or suspended, so
+///   the request was not recorded.
+/// - `{#outcomeUnknown, workflowId}`: the execution failed while it handled
+///   the request, which may or may not be recorded (SPEC.md §4.5).
 /// - `{#wrongFormat, dataDir, found}`: the directory was not written by
 ///   v0.3.0. `found` is the value in `FORMAT`, or nil if there is none.
 /// - `{#eventTooLarge, bytes}`: an event does not fit in a frame.

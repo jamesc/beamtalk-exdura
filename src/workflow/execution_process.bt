@@ -13,6 +13,13 @@
 /// starts the first run. Otherwise it runs the body from the top and hands
 /// each step its recorded outcome until the history ends.
 ///
+/// Replay and live execution share one path. Whatever happens is first
+/// recorded, and then acted on in `take:` or `deliver:`, which is also what a
+/// replay does with the recorded event. `unread` holds the events the body
+/// has not reached: at first the history to replay, later the signals that
+/// arrive while the body computes, which its next step delivers. While the
+/// body is parked in `step`, `unread` is empty.
+///
 /// It ends in one of three ways:
 ///
 /// - The execution closes: the closing event is stored, and it stops.
@@ -33,6 +40,8 @@
 ///   #pool => #exduraCorePool
 /// }
 /// ```
+type WorkflowStep = ActivityStep | TimerStep | WaitStep
+
 typed Server subclass: ExecutionProcess
   state: workflowId :: String
   // The run to start if there is no history yet. Unused on a replay.
@@ -44,10 +53,11 @@ typed Server subclass: ExecutionProcess
   state: pool :: Symbol
   late state: record :: ExecutionRecord
   state: lastEventId :: Integer = 0
-  // The recorded events that the replay has not reached yet.
+  // The recorded events that the body has not reached yet.
   state: unread :: List(ExduraEvent) = #()
   state: body :: Pid | Nil = nil
-  state: step :: ActivityStep | Nil = nil
+  state: step :: WorkflowStep | Nil = nil
+  state: inbox :: SignalInbox = SignalInbox new
 
   /// A crash is followed by a replay. A stop is final.
   ///
@@ -90,35 +100,102 @@ typed Server subclass: ExecutionProcess
       args: args :: List
       options: options :: Dictionary -> ActivityOutcome =>
     caller := self deferReply
-    self.step isNil ifFalse: [
-      caller reply: (ActivityOutcome failed: "The workflow is already in another step")
-      ^nil
-    ]
-    self.unread isEmpty ifFalse: [
-      self replayActivity: activityClass selector: selector caller: caller
-      ^nil
-    ]
-    scheduled := self
-      record: #ActivityScheduled
+    self
+      command: #ActivityScheduled
       payload: #{
         #activityClass => activityClass,
         #selector => selector,
         #args => args,
         #options => options
       }
-    scheduled ifTrue: [
-      self dispatch: (ActivityStep new: #{
-        #commandId => self.lastEventId,
-        #activityClass => activityClass,
-        #selector => selector,
-        #args => args,
-        #options => (ActivityOptions fromDictionary: options),
-        #caller => caller,
-        #attempt => 1,
+      agreeing: #(#activityClass, #selector)
+      asked: "{activityClass}>>{selector}"
+      caller: caller
+      step: [:event |
+        recorded :: Dictionary(Dynamic, Dynamic) := event payload
+        ActivityStep new: #{
+          #commandId => event eventId,
+          #activityClass => activityClass,
+          #selector => selector,
+          #args => (recorded at: #args),
+          #options => (ActivityOptions fromDictionary: (recorded at: #options)),
+          #caller => caller,
+          #attempt => 1,
+          #token => Reference new
+        }
+      ]
+
+  /// Run a timer step. The caller is answered when it fires.
+  ///
+  ///   self.execution sleep: 5000
+  sleep: duration :: Integer -> Nil =>
+    caller := self deferReply
+    self
+      command: #TimerStarted
+      payload: #{#duration => duration, #fireAt => Time nowMs + duration}
+      agreeing: #()
+      asked: "a sleep"
+      caller: caller
+      step: [:event |
+        recorded :: Dictionary(Dynamic, Dynamic) := event payload
+        TimerStep new: #{
+          #commandId => event eventId,
+          #duration => (recorded at: #duration),
+          #fireAt => (recorded at: #fireAt),
+          #caller => caller,
+          #token => Reference new
+        }
+      ]
+
+  /// Run a wait for a signal. The caller is answered with its payload.
+  ///
+  ///   self.execution waitForSignal: "approve" timeout: 60000
+  waitForSignal: name :: String timeout: timeout :: Timeout -> Dynamic =>
+    self
+      wait: (WaitStep new: #{
+        #kind => #signal,
+        #name => name,
+        #caller => self deferReply,
         #token => Reference new
       }
       )
-    ]
+      timeout: timeout
+
+  /// Run a wait for a condition on the variables.
+  ///
+  ///   self.execution waitForCondition: [:vars | vars at: #approved] timeout: #infinity
+  waitForCondition: condition :: Block(Dictionary(Symbol, Dynamic), Object)
+      timeout: timeout :: Timeout -> Nil =>
+    self
+      wait: (WaitStep new: #{
+        #kind => #condition,
+        #condition => condition,
+        #caller => self deferReply,
+        #token => Reference new
+      }
+      )
+      timeout: timeout
+
+  // These are not steps, so they deliver nothing (SPEC.md §5.2).
+
+  /// Set a workflow variable.
+  ///
+  ///   self.execution setVar: #approved to: false
+  setVar: name :: Symbol to: value :: Object -> Nil =>
+    self.inbox := self.inbox withVariables: (self.inbox variables at: name put: value)
+    nil
+
+  /// The value of a workflow variable, or nil.
+  ///
+  ///   self.execution getVar: #approved
+  getVar: name :: Symbol -> Dynamic =>
+    self.inbox variables at: name ifAbsent: [nil]
+
+  /// Register the handler of a signal, in place of an earlier one.
+  ///
+  ///   self.execution onSignal: "approve" do: [:payload :vars | vars]
+  onSignal: name :: String do: block :: SignalHandler -> Nil =>
+    self.inbox := self.inbox withHandlers: (self.inbox handlers at: name put: block)
     nil
 
   /// The body returned. Sent with `!`.
@@ -138,6 +215,16 @@ typed Server subclass: ExecutionProcess
       closeWith: #WorkflowFailed
       payload: #{#error => message}
       asked: "the end of the workflow, with the error {message printString}"
+
+  // === From clients ===
+
+  /// Record a signal, answer the sender, and then act on the signal if the
+  /// body is parked. Raises an `EventStoreError` with reason
+  /// `{#outcomeUnknown, workflowId}` if it could not be recorded for certain.
+  ///
+  ///   execution signal: "approve" payload: 42
+  signal: name :: String payload: payload :: Object -> Nil =>
+    self input: #SignalReceived payload: #{#signalName => name, #payload => payload}
 
   // === From activity tasks ===
   //
@@ -164,11 +251,7 @@ typed Server subclass: ExecutionProcess
   activityCompleted: token :: Reference result: result :: Object -> Nil =>
     (self currentStep: token) match: [
       step :: ActivityStep ->
-        self
-          finish: step
-          event: #ActivityCompleted
-          payload: #{#commandId => step commandId, #result => result}
-          outcome: (ActivityOutcome completed: result);
+        self settle: #ActivityCompleted payload: #{#commandId => step commandId, #result => result};
       _ -> nil
     ]
 
@@ -183,11 +266,7 @@ typed Server subclass: ExecutionProcess
         (step options retriesAfter: step attempt errorClass: errorClass)
           ifTrue: [self retry: step error: error]
           ifFalse: [
-            self
-              finish: step
-              event: #ActivityFailed
-              payload: #{#commandId => step commandId, #error => error}
-              outcome: (ActivityOutcome failed: error)
+            self settle: #ActivityFailed payload: #{#commandId => step commandId, #error => error}
           ];
       _ -> nil
     ]
@@ -197,6 +276,8 @@ typed Server subclass: ExecutionProcess
     message match: [
       {#later, 0, {#attemptTimedOut, token}} -> self attemptTimedOut: token;
       {#later, 0, {#backoffOver, token}} -> self backoffOver: token;
+      {#later, 0, {#stepDue, token}} -> self stepDue: token;
+      {#later, 0, _} -> nil;
       {#later, remaining :: Integer, later} -> self send: later after: remaining;
       _ -> nil
     ]
@@ -240,7 +321,7 @@ typed Server subclass: ExecutionProcess
         #parentWorkflowId => nil,
         #parentClosePolicy => nil
       }
-    started ifTrue: [
+    started isNil ifFalse: [
       self report
       self startBody
     ]
@@ -271,8 +352,9 @@ typed Server subclass: ExecutionProcess
 
   closeWith: type :: Symbol payload: payload :: Dictionary asked: asked :: String -> Nil =>
     self.body := nil
-    self.unread isEmpty ifFalse: [^self mismatch: asked]
-    (self record: type payload: payload) ifTrue: [
+    // Signals that no step delivered are never acted on (SPEC.md §5.2).
+    self.unread do: [:event | (self isInput: event) ifFalse: [^self mismatch: event asked: asked]]
+    (self record: type payload: payload) isNil ifFalse: [
       self stopActivity
       self report
       self stopWith: #normal
@@ -283,12 +365,13 @@ typed Server subclass: ExecutionProcess
   suspend: reason :: String -> Nil =>
     self.body isNil ifFalse: [self.body kill]
     self stopActivity
+    self.step := nil
+    self.unread := #()
     self registryProcess suspended: self.workflowId reason: reason!
     self stopWith: #normal
     nil
 
-  mismatch: asked :: String -> Nil =>
-    next := self.unread first
+  mismatch: next :: ExduraEvent asked: asked :: String -> Nil =>
     self suspend: (NonDeterminismError
       describe: self.workflowId
       eventId: next eventId
@@ -306,9 +389,10 @@ typed Server subclass: ExecutionProcess
   registryProcess -> ExecutionRegistry =>
     (ExecutionRegistry named: self.registry) unwrap
 
-  /// Append one event. Answers false, and suspends the execution, if that
-  /// fails; the caller must then do nothing more (SPEC.md §9).
-  record: type :: Symbol payload: payload :: Dictionary -> Boolean =>
+  /// Append one event, and answer it as stored. Answers nil, and suspends the
+  /// execution, if that fails; the caller must then do nothing more (SPEC.md
+  /// §9).
+  record: type :: Symbol payload: payload :: Dictionary -> ExduraEvent | Nil =>
     event := ExduraEvent new: #{#eventType => type, #payload => payload}
     appended := Result
       tryDo: [self.store append: self.workflowId after: self.lastEventId events: #(event)]
@@ -319,62 +403,257 @@ typed Server subclass: ExecutionProcess
         self.record := type =:= #WorkflowStarted
           ifTrue: [ExecutionRecord fromHistory: self.workflowId events: stored]
           ifFalse: [self.record closedBy: last]
-        true
+        last
       ] value;
       Result error: e -> [
         self suspend: e message
-        false
+        nil
       ] value
     ]
 
-  // --- Private: activities ---
+  // --- Private: steps ---
 
-  /// Hand the body the recorded outcome of an activity, or, if the history
-  /// ends before that, run its next attempt (SPEC.md §6.1, §6.2).
-  replayActivity: activityClass :: String
-      selector: selector :: Symbol
-      caller: caller :: ReplyTo -> Nil =>
-    scheduled := self.unread first
-    recorded :: Dictionary(Dynamic, Dynamic) := scheduled payload
-    matches := scheduled eventType =:= #ActivityScheduled and: [
-      (recorded at: #activityClass) =:= activityClass and: [(recorded at: #selector) =:= selector]
+  /// Take the step that begins with a command event: `step` answers it from
+  /// the event, which is the recorded one on a replay, and a new one
+  /// otherwise. The recorded one must agree on `keys` (SPEC.md §6.3).
+  command: type :: Symbol
+      payload: payload :: Dictionary(Symbol, Dynamic)
+      agreeing: keys :: List(Symbol)
+      asked: asked :: String
+      caller: caller :: ReplyTo
+      step: step :: Block(ExduraEvent, WorkflowStep) -> Nil =>
+    ((self isFree: caller) and: [self deliverWaitingInputs: caller]) ifFalse: [^nil]
+    self.unread isEmpty ifTrue: [
+      recorded := self record: type payload: payload
+      recorded isNil ifFalse: [self park: (step value: recorded)]
+      ^nil
     ]
-    matches ifFalse: [^self mismatch: "{activityClass}>>{selector}"]
-    commandId := scheduled eventId
-    self.unread := self.unread rest
-    failedAttempts := 0
-    [self.unread isEmpty] whileFalse: [
-      event := self.unread first
-      payload :: Dictionary(Dynamic, Dynamic) := event payload
-      (payload at: #commandId ifAbsent: [nil]) =:= commandId
-        ifFalse: [^self mismatch: "the outcome of {activityClass}>>{selector}"]
-      self.unread := self.unread rest
-      event eventType match: [
-        #ActivityAttemptFailed -> failedAttempts := failedAttempts + 1;
-        #ActivityCompleted ->
-          ^self answer: caller with: (ActivityOutcome completed: (payload at: #result));
-        #ActivityFailed ->
-          ^self answer: caller with: (ActivityOutcome failed: (payload at: #error));
-        #ActivityTimedOut -> ^self answer: caller with: ActivityOutcome timedOut;
-        _ -> ^self mismatch: "the outcome of {activityClass}>>{selector}"
-      ]
-    ]
-    self dispatch: (ActivityStep new: #{
-      #commandId => commandId,
-      #activityClass => activityClass,
-      #selector => selector,
-      #args => (recorded at: #args),
-      #options => (ActivityOptions fromDictionary: (recorded at: #options)),
-      #caller => caller,
-      #attempt => failedAttempts + 1,
-      #token => Reference new
-    }
-    )
-
-  answer: caller :: ReplyTo with: outcome :: ActivityOutcome -> Nil =>
-    caller reply: outcome
+    event := self nextEvent
+    found :: Dictionary(Dynamic, Dynamic) := event payload
+    agrees := event eventType =:= type
+      and: [keys allSatisfy: [:key | (found at: key ifAbsent: [nil]) =:= (payload at: key)]]
+    agrees ifTrue: [self park: (step value: event)] ifFalse: [self mismatch: event asked: asked]
     nil
 
+  /// Take a wait. One with a deadline begins with a `WaitStarted`, even if it
+  /// is satisfied at once.
+  ///
+  /// One without a deadline leaves no event, so nothing in the history would
+  /// tell which inputs came before it. It therefore delivers waiting inputs
+  /// one at a time, and only until it is satisfied. The rest are left to the
+  /// next step, whether they arrived before this one or after.
+  wait: wait :: WaitStep timeout: timeout :: Timeout -> Nil =>
+    timeout match: [
+      ms :: Integer -> self
+        command: #WaitStarted
+        payload: #{#kind => wait kind, #name => wait name, #deadline => Time nowMs + ms}
+        agreeing: #(#kind, #name)
+        asked: "a wait for {wait awaited}"
+        caller: wait caller
+        step: [:event |
+          recorded :: Dictionary(Dynamic, Dynamic) := event payload
+          wait withCommandId: event eventId |> withDeadline: (recorded at: #deadline)
+        ];
+      _ -> (self isFree: wait caller) ifTrue: [self park: wait] ifFalse: [nil]
+    ]
+
+  /// Whether the body is in no other step. It can be in one if it runs
+  /// processes of its own.
+  isFree: caller :: ReplyTo -> Boolean =>
+    self.step isNil ifTrue: [^true]
+    caller replyError: (self errorOf: [self error: "The workflow is already in another step"])
+    false
+
+  /// Deliver the inputs that lie before the next step's own event. Answers
+  /// false if one of them ended the step.
+  deliverWaitingInputs: caller :: ReplyTo -> Boolean =>
+    [self.unread isEmpty not and: [self isInput: self.unread first]] whileTrue: [
+      problem := self deliver: self nextEvent
+      problem isNil ifFalse: [
+        caller replyError: problem
+        ^false
+      ]
+    ]
+    true
+
+  /// Park the body in a step. It takes the events that are recorded already,
+  /// and if they do not end it, starts what it waits for (SPEC.md §6.2).
+  park: step :: WorkflowStep -> Nil =>
+    self.step := step
+    self checkWait
+    self catchUp
+    self.step match: [
+      activity :: ActivityStep -> self dispatch: activity;
+      timer :: TimerStep -> self arm: timer token at: timer fireAt;
+      wait :: WaitStep -> wait deadline match: [
+        deadline :: Integer -> self arm: wait token at: deadline;
+        _ -> nil
+      ];
+      _ -> nil
+    ]
+
+  catchUp -> Nil =>
+    [self.step notNil and: [self.unread isEmpty not]] whileTrue: [self take: self nextEvent]
+    nil
+
+  nextEvent -> ExduraEvent =>
+    event := self.unread first
+    self.unread := self.unread rest
+    event
+
+  /// Record what became of the step, and act on it.
+  settle: type :: Symbol payload: payload :: Dictionary -> Nil =>
+    event := self record: type payload: payload
+    event isNil ifFalse: [self take: event]
+    nil
+
+  /// Act on an event that was recorded while the body was parked.
+  take: event :: ExduraEvent -> Nil =>
+    self.step match: [
+      nil -> nil;
+      step -> self take: event in: step
+    ]
+
+  take: event :: ExduraEvent in: step :: WorkflowStep -> Nil =>
+    (self isInput: event) ifTrue: [
+      problem := self deliver: event
+      problem isNil ifTrue: [self checkWait] ifFalse: [self interruptStep: problem]
+      ^nil
+    ]
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    belongs := (step outcomeTypes includes: event eventType)
+      and: [(payload at: #commandId) =:= step commandId]
+    belongs ifFalse: [^self mismatch: event asked: step awaited]
+    event eventType match: [
+      #ActivityAttemptFailed -> self nextAttempt: step;
+      #ActivityCompleted -> self endStep: (ActivityOutcome completed: (payload at: #result));
+      #ActivityFailed -> self endStep: (ActivityOutcome failed: (payload at: #error));
+      #ActivityTimedOut -> self endStep: ActivityOutcome timedOut;
+      #TimerFired -> self endStep: nil;
+      #WaitTimedOut ->
+        self interruptStep: (self
+          errorOf: [WaitTimeoutError signal: "Timed out waiting for {step awaited}"]
+        );
+      _ -> nil
+    ]
+
+  /// Answer the parked step.
+  endStep: value :: Object -> Nil =>
+    self.step match: [
+      nil -> nil;
+      step -> [
+        self.step := nil
+        step caller reply: value
+        nil
+      ] value
+    ]
+
+  /// Raise an error from the parked step. What it waited for is given up.
+  interruptStep: problem :: Error -> Nil =>
+    self stopActivity
+    self.step match: [
+      nil -> nil;
+      step -> [
+        self.step := nil
+        step caller replyError: problem
+        nil
+      ] value
+    ]
+
+  /// The time of a timer or a deadline has come.
+  stepDue: token :: Reference -> Nil =>
+    (self currentStep: token) match: [
+      timer :: TimerStep ->
+        self
+          settle: #TimerFired
+          payload: #{#commandId => timer commandId, #duration => timer duration};
+      wait :: WaitStep -> self settle: #WaitTimedOut payload: #{#commandId => wait commandId};
+      _ -> nil
+    ]
+
+  /// Send `{#stepDue, token}` at a time in milliseconds since the epoch, or
+  /// at once if it has passed.
+  arm: token :: Reference at: time :: Integer -> Nil =>
+    left := time - Time nowMs
+    self send: {#stepDue, token} after: (left > 0 ifTrue: [left] ifFalse: [0])
+
+  // --- Private: inputs ---
+
+  /// Record an input, answer its sender, and act on it if the body is parked.
+  /// Otherwise the body's next step does (SPEC.md §5.2).
+  input: type :: Symbol payload: payload :: Dictionary -> Nil =>
+    sender := self deferReply
+    (self record: type payload: payload) match: [
+      nil -> [
+        sender replyError: (self errorOf: [
+          EventStoreError
+            signal: "The history of {self.workflowId} could not be written, so the outcome is unknown"
+            reason: {#outcomeUnknown, self.workflowId}
+        ]
+        )
+        nil
+      ] value;
+      event -> [
+        sender reply: nil
+        self.unread := self.unread add: event
+        self catchUp
+      ] value
+    ]
+
+  isInput: event :: ExduraEvent -> Boolean =>
+    event eventType =:= #SignalReceived
+
+  /// Act on a recorded input. Answers the error that it raises in the step
+  /// where it is delivered, or nil.
+  deliver: event :: ExduraEvent -> Error | Nil =>
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    signal := Signal name: (payload at: #signalName) payload: (payload at: #payload)
+    self.inbox := self.inbox keep: signal
+    (Result tryDo: [self.inbox handle: signal]) match: [
+      Result ok: inbox -> [
+        self.inbox := inbox
+        nil
+      ] value;
+      Result error: e -> self asError: e
+    ]
+
+  /// End the parked wait if it is satisfied.
+  checkWait -> Nil =>
+    self.step match: [
+      wait :: WaitStep -> wait name match: [
+        name :: String -> self checkSignal: name;
+        _ -> wait condition ifNotNil: [:condition | self checkCondition: condition]
+      ];
+      _ -> nil
+    ]
+
+  checkSignal: name :: String -> Nil =>
+    (self.inbox take: name) match: [
+      {signal :: Signal, rest :: SignalInbox} -> [
+        self.inbox := rest
+        self endStep: signal payload
+      ] value;
+      _ -> nil
+    ]
+
+  checkCondition: condition :: Block(Dictionary(Symbol, Dynamic), Object) -> Nil =>
+    (Result tryDo: [condition value: self.inbox variables]) match: [
+      Result ok: holds -> holds =:= true ifTrue: [self endStep: nil] ifFalse: [nil];
+      Result error: e -> self interruptStep: (self asError: e)
+    ]
+
+  /// The error that `block` raises, for a caller that is answered later.
+  errorOf: block :: Block(Object) -> Error =>
+    self asError: (Result tryDo: block) error
+
+  /// `e` as an error that a parked caller can be answered with.
+  asError: e :: Exception -> Error =>
+    e match: [
+      error :: Error -> error;
+      other -> self errorOf: [Error signal: other message]
+    ]
+
+  // --- Private: activities ---
   dispatch: step :: ActivityStep -> Nil =>
     self.step := step
     pool := (ActivityPool named: self.pool) unwrap
@@ -387,11 +666,11 @@ typed Server subclass: ExecutionProcess
     )!
     nil
 
-  /// The step, if `token` is that of its current attempt.
-  currentStep: token :: Reference -> ActivityStep | Nil =>
+  /// The step, if `token` is its current one.
+  currentStep: token :: Reference -> WorkflowStep | Nil =>
     self.step match: [
-      step :: ActivityStep -> step token =:= token ifTrue: [step] ifFalse: [nil];
-      _ -> nil
+      nil -> nil;
+      step -> step token =:= token ifTrue: [step] ifFalse: [nil]
     ]
 
   attemptTimedOut: token :: Reference -> Nil =>
@@ -402,10 +681,8 @@ typed Server subclass: ExecutionProcess
           ifTrue: [self retry: step error: "Timed out after {step options startToCloseTimeout} ms"]
           ifFalse: [
             self
-              finish: step
-              event: #ActivityTimedOut
+              settle: #ActivityTimedOut
               payload: #{#commandId => step commandId, #reason => #timeout}
-              outcome: ActivityOutcome timedOut
           ]
       ] value;
       _ -> nil
@@ -413,13 +690,23 @@ typed Server subclass: ExecutionProcess
 
   /// Record a failed attempt, and wait for the next.
   retry: step :: ActivityStep error: error :: String -> Nil =>
-    recorded := self
-      record: #ActivityAttemptFailed
+    self
+      settle: #ActivityAttemptFailed
       payload: #{#commandId => step commandId, #attempt => step attempt, #error => error}
-    recorded ifFalse: [^nil]
-    next := step forAttempt: step attempt + 1
-    self.step := next
-    self send: {#backoffOver, next token} after: (step options backoffAfter: step attempt)
+    self.step match: [
+      next :: ActivityStep ->
+        self send: {#backoffOver, next token} after: (step options backoffAfter: step attempt);
+      _ -> nil
+    ]
+
+  nextAttempt: step :: WorkflowStep -> Nil =>
+    step match: [
+      activity :: ActivityStep -> [
+        self.step := activity forAttempt: activity attempt + 1
+        nil
+      ] value;
+      _ -> nil
+    ]
 
   backoffOver: token :: Reference -> Nil =>
     (self currentStep: token) match: [
@@ -427,22 +714,16 @@ typed Server subclass: ExecutionProcess
       _ -> nil
     ]
 
-  finish: step :: ActivityStep
-      event: type :: Symbol
-      payload: payload :: Dictionary
-      outcome: outcome :: ActivityOutcome -> Nil =>
-    (self record: type payload: payload) ifTrue: [
-      self.step := nil
-      step caller reply: outcome
-    ]
-    nil
-
-  /// Kill the running attempt, if there is one.
+  /// Kill the running attempt, or take it out of the pool's queue.
   stopActivity -> Nil =>
     self.step match: [
       step :: ActivityStep -> [
         task := step task
-        task isNil ifFalse: [task kill]
+        task isNil ifFalse: [
+          task kill
+          ^nil
+        ]
+        (ActivityPool named: self.pool) unwrap withdraw: step token!
         nil
       ] value;
       _ -> nil

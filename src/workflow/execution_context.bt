@@ -7,7 +7,8 @@
 /// answers when the step's outcome is known, however long that takes. The
 /// methods run in the body's process.
 ///
-/// Only activities are built so far.
+/// Queries, child workflows, continue-as-new, versions and recorded time are
+/// not built yet.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -17,6 +18,8 @@
 /// ```
 typed Value subclass: ExecutionContext
   field: execution :: ExecutionProcess
+
+  // === Activities ===
 
   /// Run an activity once and answer its result. Raises an `Error` with the
   /// reason if it fails.
@@ -39,10 +42,72 @@ typed Value subclass: ExecutionContext
       with: args :: List
       options: options :: Dictionary -> Dynamic =>
     ActivityOptions fromDictionary: options
-    outcome :: ActivityOutcome := self.execution
-      perform: #runActivity:selector:args:options:
-      withArguments: #(activityClass name asString, selector, args, options)
-      timeout: #infinity
+    outcome :: ActivityOutcome := self
+      call: #runActivity:selector:args:options:
+      with: #(activityClass name asString, selector, args, options)
     outcome isCompleted ifTrue: [^outcome result]
     outcome isTimedOut ifTrue: [self error: "Activity timed out"]
     self error: "Activity failed: {outcome error}"
+
+  // === Timers ===
+
+  /// Wait for `duration` milliseconds. The time it ends is recorded, so a
+  /// restart does not make it longer (SPEC.md §4.4). Answers nil.
+  ///
+  ///   ctx sleep: 60000
+  sleep: duration :: Integer -> Dynamic =>
+    self call: #sleep: with: #((self checkDelay: duration))
+
+  // === Signals and variables ===
+
+  /// Set a workflow variable. Answers nil.
+  ///
+  ///   ctx setVar: #approved to: false
+  setVar: name :: Symbol to: value :: Object -> Dynamic =>
+    self call: #setVar:to: with: #(name, value)
+
+  /// The value of a workflow variable, or nil if it was never set.
+  ///
+  ///   ctx getVar: #approved   // => false
+  getVar: name :: Symbol -> Dynamic => self call: #getVar: with: #(name)
+
+  /// Run a block for each signal of this name that is delivered from now on.
+  /// The block gets the payload and the variables, and answers the new
+  /// variables. An error it raises is raised by the step the workflow is in.
+  /// Answers nil.
+  ///
+  ///   ctx onSignal: "approve" do: [:payload :vars | vars at: #approved put: true]
+  onSignal: name :: String do: block :: SignalHandler -> Dynamic =>
+    self call: #onSignal:do: with: #(name, block)
+
+  /// Wait for a signal, and answer its payload: that of the oldest one of
+  /// this name that no earlier wait took. `timeout` is in milliseconds, or
+  /// `#infinity`. Raises a `WaitTimeoutError` if it passes first.
+  ///
+  ///   ctx waitForSignal: "approve" timeout: #infinity
+  waitForSignal: name :: String timeout: timeout :: Timeout -> Dynamic =>
+    self call: #waitForSignal:timeout: with: #(name, (self checkTimeout: timeout))
+
+  /// Wait until a block answers true for the workflow variables. `timeout`
+  /// is in milliseconds, or `#infinity`. Raises a `WaitTimeoutError` if it
+  /// passes first.
+  ///
+  ///   ctx waitForCondition: [:vars | vars at: #approved] timeout: 86400000
+  waitForCondition: condition :: Block(Dictionary(Symbol, Dynamic), Object)
+      timeout: timeout :: Timeout -> Dynamic =>
+    self call: #waitForCondition:timeout: with: #(condition, (self checkTimeout: timeout))
+
+  // --- Private ---
+  call: selector :: Symbol with: args :: List -> Dynamic =>
+    self.execution perform: selector withArguments: args timeout: #infinity
+
+  checkTimeout: timeout :: Timeout -> Timeout =>
+    timeout =:= #infinity ifTrue: [timeout] ifFalse: [self checkDelay: timeout]
+
+  // Checked here, in the body, so that nothing is recorded for a bad value.
+  checkDelay: delay :: Object -> Integer =>
+    delay match: [
+      ms :: Integer when: [ms >= 0] -> ms;
+      _ ->
+        self error: "A time must be an Integer of milliseconds, 0 or more, not {delay printString}"
+    ]

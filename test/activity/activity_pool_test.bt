@@ -102,3 +102,28 @@ typed TestCase subclass: ActivityPoolTest
     (1 to: 5)
       do: [:n | self run: "wf-{n}" activity: GateActivity method: #die: with: #() options: #{}]
     (1 to: 5) do: [:n | self assert: (self await: "wf-{n}") status equals: #failed]
+
+  // The third activity has no place when its step is interrupted.
+  testAQueuedActivityThatIsGivenUpNeverRuns -> Nil =>
+    self occupy
+    self.core
+      start: ScriptedWorkflow
+      id: "wf-3"
+      args: #(
+        #{
+          #table => self.table,
+          #steps => #({#on, "go", #x}, {#activity, "c"}, {#signal, "stop", #infinity})
+        }
+      )
+    ScratchCore
+      waitFor: "the activity to be scheduled"
+      until: [(self typesOf: "wf-3") includes: #ActivityScheduled]
+    // The body goes on, so the pool can't skip the activity for a dead owner.
+    self.core signal: "wf-3" name: "go" payload: #bad
+    self open
+    // The queue has moved on when an activity that came later is done.
+    self run: "wf-4" activity: TestActivities method: #doubleIt: with: #(4) options: #{}
+    self assert: (self await: "wf-4") result equals: 8
+    self.core signal: "wf-3" name: "stop" payload: 1
+    self assert: (self await: "wf-3") result equals: #(nil, {#raised, #Error, "bad payload"}, 1)
+    self assert: (self attemptsOf: "c") equals: 0

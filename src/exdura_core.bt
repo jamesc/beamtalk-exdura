@@ -81,6 +81,19 @@ typed Supervisor subclass: ExduraCore
   getExecution: workflowId :: String -> ExecutionRecord =>
     self registry perform: #getExecution: withArguments: #(workflowId) timeout: #infinity
 
+  /// Send a signal to a running execution. It answers once the signal is
+  /// recorded, whether or not the workflow has acted on it yet.
+  ///
+  /// Raises an `EventStoreError` with reason `{#notRunning, workflowId}` if
+  /// the execution is closed or suspended, `{#outcomeUnknown, workflowId}` if
+  /// the signal may or may not have been recorded, or
+  /// `{#unknownExecution, workflowId}` (SPEC.md §4.5).
+  ///
+  ///   core signal: "order-123" name: "approve" payload: #{#approver => "alice"}
+  signal: workflowId :: String name: name :: String payload: payload :: Object -> Nil =>
+    self request: #signal:payload: withArguments: #(name, payload) of: workflowId
+    nil
+
   /// The registry of this engine.
   ///
   ///   core registry processOf: "order-123"
@@ -88,4 +101,30 @@ typed Supervisor subclass: ExduraCore
     (ExecutionRegistry named: (self nameOf: "Registry")) unwrap
 
   // --- Private ---
+
+  /// Call an execution's process from the caller's own process, so that the
+  /// registry waits for nothing.
+  request: selector :: Symbol withArguments: args :: List of: workflowId :: String -> Dynamic =>
+    process :: ExecutionProcess | Nil := self registry
+      perform: #processOf:
+      withArguments: #(workflowId)
+      timeout: #infinity
+    process isNil ifTrue: [self notRunning: workflowId]
+    [process perform: selector withArguments: args timeout: #infinity]
+      on: RuntimeError
+      do: [:e |
+        e kind =:= #actor_dead ifFalse: [e pass]
+        ended :: Boolean := self registry
+          perform: #hasEnded:process:
+          withArguments: #(workflowId, process)
+          timeout: #infinity
+        ended ifTrue: [self notRunning: workflowId]
+        EventStoreError
+          signal: "The process of workflow {workflowId} died before it answered, so the outcome is unknown"
+          reason: {#outcomeUnknown, workflowId}
+      ]
+
+  notRunning: workflowId :: String -> Never =>
+    EventStoreError signal: "Workflow {workflowId} is not running" reason: {#notRunning, workflowId}
+
   nameOf: part :: String -> Symbol => "{self args at: #name}{part}" asAtom

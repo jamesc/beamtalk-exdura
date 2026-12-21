@@ -1,0 +1,118 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Durable timers on the v0.3.0 engine (SPEC.md §4.4, §6.2).
+typed TestCase subclass: ExecutionTimerTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "executionTimerTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  started: duration :: Integer fireAt: fireAt :: Integer -> ExduraEvent =>
+    ScratchStore event: #TimerStarted payload: #{#duration => duration, #fireAt => fireAt}
+
+  testASleepIsRecordedAndWaitedOut -> Nil =>
+    before := Time nowMs
+    self engine run: "wf-1" steps: #({#sleep, 60})
+    record := self engine await: "wf-1"
+    self assert: record result equals: #(nil)
+    self assert: Time nowMs - before >= 60
+    events := self engine history: "wf-1"
+    self
+      assert: (events collect: [:e | e eventType])
+      equals: #(#WorkflowStarted, #TimerStarted, #TimerFired, #WorkflowCompleted)
+    fireAt :: Integer := (events at: 2) payload at: #fireAt
+    self assert: (fireAt between: before + 60 and: Time nowMs)
+    self assert: ((events at: 2) payload at: #duration) equals: 60
+    self assert: (events at: 3) payload equals: #{#commandId => 2, #duration => 60}
+
+  testAFiredTimerIsNotWaitedForAgain -> Nil =>
+    fired := ScratchStore event: #TimerFired payload: #{#commandId => 2, #duration => 3600000}
+    record := self engine
+      resume: "wf-1"
+      steps: #({#sleep, 3600000})
+      after: #(self started: 3600000 fireAt: Time nowMs + 3600000, fired)
+    self assert: record result equals: #(nil)
+
+  testATimerWhoseTimeHasPassedFiresAtOnce -> Nil =>
+    record := self engine
+      resume: "wf-1"
+      steps: #({#sleep, 3600000})
+      after: #(self started: 3600000 fireAt: Time nowMs - 1)
+    self
+      assert: record result
+      equals: #(nil)
+    self
+      assert: ((self engine history: "wf-1") at: 3) payload
+      equals: #{#commandId => 2, #duration => 3600000}
+
+  testAPendingTimerFiresAtItsRecordedTime -> Nil =>
+    fireAt := Time nowMs + 200
+    self engine
+      resume: "wf-1"
+      steps: #({#sleep, 3600000})
+      after: #(self started: 3600000 fireAt: fireAt)
+    self assert: Time nowMs >= fireAt
+
+  // Replayed out of step in v0.2.0; see ReplayPinTest.
+  testASignalDuringATimerReplaysCleanly -> Nil =>
+    self engine run: "wf-1" steps: #({#sleep, 300}, {#activity, "a"})
+    self engine await: "wf-1" event: #TimerStarted
+    self engine core signal: "wf-1" name: "note" payload: "hi"
+    self engine open
+    self assert: (self engine await: "wf-1") result equals: #(nil, 1)
+    types := self engine typesOf: "wf-1"
+    self
+      assert: types
+      equals: #(
+        #WorkflowStarted, #TimerStarted, #SignalReceived, #TimerFired, #ActivityScheduled,
+        #ActivityCompleted, #WorkflowCompleted
+      )
+    self
+      assert: (self engine replay: "wf-1" as: "wf-2") result
+      equals: #(nil, 1)
+    self
+      assert: (self engine attemptsOf: "a")
+      equals: 1
+    self
+      assert: (self engine typesOf: "wf-2")
+      equals: types
+
+  // One scheduled message can wait for about 49.7 days at most.
+  testATimerMayBeLongerThanOneMessageCanWait -> Nil =>
+    self engine run: "wf-1" steps: #({#sleep, 10000000000})
+    self engine await: "wf-1" event: #TimerStarted
+    process := self engine processOf: "wf-1"
+    self engine core signal: "wf-1" name: "note" payload: 1
+    self assert: (self engine processOf: "wf-1") equals: process
+    self assert: (self engine core getExecution: "wf-1") status equals: #running
+
+  // A delay comes in parts, and the last part delivers the message.
+  testAPartOfADelayIsFollowedByTheRest -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    process := self engine processOf: "wf-1"
+    process pid send: {#later, 1, {#unknown, 1}}
+    process pid send: {#later, 0, {#unknown, 1}}
+    process pid send: #unknown
+    self engine core signal: "wf-1" name: "go" payload: 1
+    self assert: (self engine await: "wf-1") result equals: #(1)
+
+  testManyTimersRunAtOnce -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    before := Time nowMs
+    ids do: [:id | self engine run: id steps: #({#sleep, 300})]
+    ids do: [:id | self assert: (self engine await: id) result equals: #(nil)]
+    self assert: Time nowMs - before < 3000
+
+  testABodyThatNoLongerSleepsSuspends -> Nil =>
+    record := self engine resume: "wf-1" steps: #() after: #(self started: 5 fireAt: 5)
+    self assert: (record suspended includesSubstring: "event 2: recorded TimerStarted,")

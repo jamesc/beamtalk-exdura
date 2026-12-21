@@ -157,6 +157,6 @@ which differs from this release in places:
   two that matter most today: an activity longer than 5 seconds fails, and activities of all
   workflows run one at a time.
 - The new engine is being built beside the old one, as `ExduraCore`. So far it runs
-  workflows and activities, and replays after a crash. `ExduraClient`, `ExduraSupervisor`
-  and the HTTP server still use the v0.2.0 engine.
+  workflows, activities, timers and signals, and replays after a crash. `ExduraClient`,
+  `ExduraSupervisor` and the HTTP server still use the v0.2.0 engine.
 - SPEC.md §13 lists what is not implemented, including task queues, sagas and metrics.
