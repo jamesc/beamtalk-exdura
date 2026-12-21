@@ -1,0 +1,294 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// `ctx now`, `ctx random` and version points on the v0.3.0 engine (SPEC.md
+/// §4.10, §4.11). The tests that change the code between two runs give a
+/// history written by one script to another script.
+typed TestCase subclass: ExecutionValueTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "executionValueTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  resultOf: id :: String -> List =>
+    record := self engine await: id
+    self assert: record suspended isNil
+    self assert: record status equals: #completed
+    result :: List := record result
+    result
+
+  /// Check that replaying "wf-1" ends the same way.
+  replaysTheSame -> Nil =>
+    self assert: (self engine replayedOutcomeOf: "wf-1") equals: (self engine outcomeOf: "wf-1")
+
+  /// Resume "wf-1" from a history that this code does not match.
+  suspends: steps :: List after: events :: List(ExduraEvent) saying: text :: String -> Nil =>
+    record := self engine resume: "wf-1" steps: steps after: events
+    self assert: record status equals: #running
+    reason := record suspended ifNil: [""]
+    self assert: (reason includesSubstring: "NonDeterminismError")
+    self assert: (reason includesSubstring: text)
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: ((events collect: [:e | e eventType]) addFirst: #WorkflowStarted)
+
+  value: kind :: Symbol is: value :: Object -> ExduraEvent =>
+    ScratchStore event: #ValueRecorded payload: #{#kind => kind, #value => value}
+
+  marker: name :: String version: version :: Object -> ExduraEvent =>
+    ScratchStore event: #VersionMarker payload: #{#name => name, #version => version}
+
+  signal: name :: String payload: payload :: Object -> ExduraEvent =>
+    ScratchStore event: #SignalReceived payload: #{#signalName => name, #payload => payload}
+
+  cancel -> ExduraEvent => ScratchStore event: #CancelRequested payload: #{}
+
+  /// A `sleep:` that has ended, as events 2 and 3 of a history if `id` is 2.
+  slept: id :: Integer -> List(ExduraEvent) =>
+    #(
+      ScratchStore event: #TimerStarted payload: #{#duration => 1, #fireAt => 1},
+      ScratchStore event: #TimerFired payload: #{#commandId => id, #duration => 1}
+    )
+
+  // === Time and randomness ===
+  testNowIsTheTimeAndIsRecorded -> Nil =>
+    before := Time nowMs
+    self engine run: "wf-1" steps: #({#now}, {#sleep, 5}, {#now})
+    #[first, _, second] := (self resultOf: "wf-1") asArray
+    self assert: first >= before
+    self assert: second >= (first + 5)
+    self assert: Time nowMs >= second
+    self
+      assert: ((self engine history: "wf-1") at: 2) payload
+      equals: #{#kind => #now, #value => first}
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(
+        #WorkflowStarted, #ValueRecorded, #TimerStarted, #TimerFired, #ValueRecorded,
+        #WorkflowCompleted
+      )
+    self replaysTheSame
+
+  testRandomIsAFloatAndIsRecorded -> Nil =>
+    self engine run: "wf-1" steps: ((1 to: 20) asList collect: [:_ | {#random}])
+    values := self resultOf: "wf-1"
+    values do: [:value :: Float |
+      self assert: (value isKindOf: Float)
+      self assert: (value >= 0.0 and: [value < 1.0])
+    ]
+    self assert: values unique size > 1
+    recorded := ((self engine history: "wf-1") rest take: 20) collect: [:e | e payload]
+    self
+      assert: recorded
+      equals: (values collect: [:value :: Float | #{#kind => #random, #value => value}])
+    self replaysTheSame
+
+  testARecordedValueIsAnsweredAfterARestart -> Nil =>
+    self engine
+      resume: "wf-1"
+      steps: #({#now}, {#random}, {#now})
+      after: #(self value: #now is: 42, self value: #random is: 0.25)
+    #[time, random, later] := (self resultOf: "wf-1") asArray
+    self assert: time equals: 42
+    self assert: random equals: 0.25
+    // The history ended there, so this one is new.
+    self assert: later > 42
+
+  testAnotherKindOfValueSuspends -> Nil =>
+    self
+      suspends: #({#random})
+      after: #(self value: #now is: 42)
+      saying: "event 2: recorded a recorded value, now, but the workflow code asked for a recorded value, random"
+
+  testAValueInPlaceOfAnotherCommandSuspends -> Nil =>
+    self suspends: #({#now}) after: (self slept: 2) saying: "event 2: recorded TimerStarted"
+
+  // A value is a step, so it delivers what came before it.
+  testACancelIsRaisedByNow -> Nil =>
+    self engine run: "wf-1" steps: #({#hold, "a"}, {#uncaught, {#now}})
+    self engine awaitHold: "a"
+    self engine core cancel: "wf-1"
+    self engine release: "a"
+    self
+      assert: (self engine await: "wf-1") status
+      equals: #cancelled
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #CancelRequested, #WorkflowCancelled)
+    self replaysTheSame
+
+  // === A new execution ===
+  testAVersionPointRecordsItsDefault -> Nil =>
+    self engine run: "wf-1" steps: #({#version, "pay", 2, 3}, {#version, "notify", 1, 1})
+    self
+      assert: (self resultOf: "wf-1")
+      equals: #(2, 1)
+    self
+      assert: ((self engine history: "wf-1") collect: [:e | {e eventType, e payload}]) rest
+      equals: #(
+        {#VersionMarker, #{#name => "pay", #version => 2}},
+        {#VersionMarker, #{#name => "notify", #version => 1}},
+        {#WorkflowCompleted, #{#result => #(2, 1)}}
+      )
+    self replaysTheSame
+
+  testVersionsThatMakeNoSenseRaiseAndRecordNothing -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#version, "pay", 0, 3}, {#version, "pay", -1, 3}, {#version, "pay", 3, 2})
+    (self resultOf: "wf-1") do: [:answer :: Tuple |
+      {tag, _, message} := answer
+      self assert: tag equals: #raised
+      self assert: (message includesSubstring: "The default version of ""pay""")
+    ]
+    self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted, #WorkflowCompleted)
+    self replaysTheSame
+
+  // === A history with the marker ===
+  testTheRecordedVersionWinsOverTheDefault -> Nil =>
+    self engine
+      resume: "wf-1"
+      steps: #({#version, "pay", 3, 3}, {#sleep, 1})
+      after: (#(self marker: "pay" version: 1) ++ (self slept: 3))
+    self assert: (self resultOf: "wf-1") equals: #(1, nil)
+    self assert: (self engine typesOf: "wf-1") size equals: 5
+
+  testAVersionOfNewerCodeSuspends -> Nil =>
+    self
+      suspends: #({#version, "pay", 2, 2})
+      after: #(self marker: "pay" version: 3)
+      saying: "event 2: recorded version ""pay"" as 3, but the workflow code asked for version ""pay"", at most 2"
+
+  testAVersionThatIsNoIntegerSuspends -> Nil =>
+    self
+      suspends: #({#version, "pay", 2, 2})
+      after: #(self marker: "pay" version: "1")
+      saying: "event 2: recorded version ""pay"""
+
+  testARemovedVersionPointSuspends -> Nil =>
+    self
+      suspends: #({#sleep, 1})
+      after: (#(self marker: "pay" version: 1) ++ (self slept: 3))
+      saying: "event 2: recorded version ""pay"" as 1"
+
+  // === A history without the marker ===
+  testAHistoryOlderThanTheVersionPointAnswersZero -> Nil =>
+    self engine resume: "wf-1" steps: #({#version, "pay", 2, 2}, {#sleep, 1}) after: (self slept: 2)
+    self
+      assert: (self resultOf: "wf-1")
+      equals: #(0, nil)
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #TimerStarted, #TimerFired, #WorkflowCompleted)
+    self replaysTheSame
+
+  testTheMarkerOfAnotherPointIsNotThisOne -> Nil =>
+    self engine
+      resume: "wf-1"
+      steps: #({#version, "new", 2, 2}, {#version, "pay", 2, 2})
+      after: #(self marker: "pay" version: 1)
+    self assert: (self resultOf: "wf-1") equals: #(0, 1)
+
+  testAVersionPointAfterTheHistoryIsNew -> Nil =>
+    self engine resume: "wf-1" steps: #({#sleep, 1}, {#version, "pay", 2, 2}) after: (self slept: 2)
+    self assert: (self resultOf: "wf-1") equals: #(nil, 2)
+    self replaysTheSame
+
+  // === Inputs around a version point ===
+
+  // The old code got the signals at its sleep, so it did not see them before.
+  testAPointThatIsNotRecordedDeliversNoSignals -> Nil =>
+    self engine
+      resume: "wf-1"
+      steps: #({#on, "a", #x}, {#version, "pay", 2, 2}, {#get, #x}, {#sleep, 1}, {#get, #x})
+      after: (#(self signal: "a" payload: 1, self signal: "a" payload: 2) ++ (self slept: 4))
+    self assert: (self resultOf: "wf-1") equals: #(nil, 0, nil, nil, #(1, 2))
+    self replaysTheSame
+
+  testAPointThatIsRecordedDeliversSignals -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#on, "a", #x}, {#hold, "a"}, {#version, "pay", 2, 2}, {#get, #x}, {#sleep, 1})
+    self engine awaitHold: "a"
+    self engine core signal: "wf-1" name: "a" payload: 1
+    self engine release: "a"
+    self assert: (self resultOf: "wf-1") equals: #(nil, #held, 2, #(1), nil)
+    self replaysTheSame
+
+  // The error kept the point from being recorded, and cleanup steps follow it.
+  testACancelThatAPointRaisedIsRaisedAgain -> Nil =>
+    self engine run: "wf-1" steps: #({#hold, "a"}, {#version, "pay", 2, 2}, {#sleep, 1})
+    self engine awaitHold: "a"
+    self engine core cancel: "wf-1"
+    self engine release: "a"
+    self
+      assert: (self engine await: "wf-1") status
+      equals: #cancelled
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #CancelRequested, #TimerStarted, #TimerFired, #WorkflowCancelled)
+    self replaysTheSame
+
+  testAHandlerErrorThatAPointRaisedIsRaisedAgain -> Nil =>
+    steps := #(
+      {#on, "a", #x},
+      {#hold, "a"},
+      {#version, "pay", 2, 2},
+      {#get, #x},
+      {#sleep, 1},
+      {#get, #x}
+    )
+    self engine run: "wf-1" steps: steps
+    self engine awaitHold: "a"
+    #(1, #bad, 2) do: [:payload | self engine core signal: "wf-1" name: "a" payload: payload]
+    self engine release: "a"
+    #[_, _, raised, before, _, after] := (self resultOf: "wf-1") asArray
+    {tag, _, message} := raised
+    self assert: tag equals: #raised
+    self assert: message equals: "bad payload"
+    self assert: before equals: #(1)
+    self assert: after equals: #(1, 2)
+    self replaysTheSame
+
+  // === A race ===
+
+  // The signals and the cancel request land wherever they happen to.
+  testARaceWithValuesAndPointsReplaysTheSame -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    ids do: [:id |
+      self engine
+        run: id
+        steps: #(
+          {#on, "a", #x},
+          {#now},
+          {#version, "p", 1, 1},
+          {#get, #x},
+          {#random},
+          {#get, #x},
+          {#version, "q", 2, 2},
+          {#get, #x},
+          {#now},
+          {#get, #x},
+          {#uncaught, {#signal, "stop", #infinity}}
+        )
+    ]
+    ids eachWithIndex: [:id :n |
+      ScratchStore reasonFrom: [self engine core signal: id name: "a" payload: 1]
+      (1 to: n) do: [:_ | self engine core getExecution: id]
+      self engine core cancel: id
+      ScratchStore reasonFrom: [self engine core signal: id name: "a" payload: 2]
+      ScratchStore reasonFrom: [self engine core signal: id name: "stop" payload: 3]
+    ]
+    ids do: [:id |
+      self assert: (self engine await: id) status equals: #cancelled
+      self assert: (self engine replayedOutcomeOf: id) equals: (self engine outcomeOf: id)
+    ]

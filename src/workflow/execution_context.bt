@@ -11,8 +11,7 @@
 /// next, raises a `CancellationError`. Steps after that run as usual, so that
 /// the body can clean up (SPEC.md §4.8).
 ///
-/// Child workflows, continue-as-new, versions and recorded time are
-/// not built yet.
+/// Child workflows and continue-as-new are not built yet.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -100,6 +99,44 @@ typed Value subclass: ExecutionContext
   waitForCondition: condition :: Block(Dictionary(Symbol, Dynamic), Object)
       timeout: timeout :: Timeout -> Dynamic =>
     self call: #waitForCondition:timeout: with: #(condition, (self checkTimeout: timeout))
+
+  // === Time and randomness ===
+
+  /// The current time in milliseconds since the epoch. It is recorded, so a
+  /// replay answers the same (SPEC.md §4.11).
+  ///
+  ///   ctx now   // => 1710000005000
+  now -> Dynamic => self call: #now with: #()
+
+  /// A random Float in [0, 1). It is recorded, so a replay answers the same.
+  ///
+  ///   ctx random   // => 0.4181
+  random -> Dynamic => self call: #random with: #()
+
+  // === Versions ===
+
+  /// Mark a place where the code changed, and answer the version to run
+  /// (SPEC.md §4.10).
+  ///
+  /// A new execution records `defaultVersion` here and answers it. A replay
+  /// answers the recorded version, or `0` if the history was written before
+  /// the version point was in the code. If the recorded version is above
+  /// `maxVersion`, newer code wrote it, and the execution is suspended.
+  ///
+  /// Raises, and records nothing, unless `1 <= defaultVersion <= maxVersion`.
+  ///
+  ///   v := ctx version: "payment-flow" defaultVersion: 2 maxVersion: 2
+  version: name :: String
+      defaultVersion: defaultVersion :: Integer
+      maxVersion: maxVersion :: Integer -> Dynamic =>
+    defaultVersion < 1 ifTrue: [
+      self
+        error: "The default version of {name printString} must be at least 1, not {defaultVersion}"
+    ]
+    defaultVersion > maxVersion ifTrue: [
+      self error: "The default version of {name printString}, {defaultVersion}, is above its maximum, {maxVersion}"
+    ]
+    self call: #version:default:max: with: #(name, defaultVersion, maxVersion)
 
   // === Queries ===
 

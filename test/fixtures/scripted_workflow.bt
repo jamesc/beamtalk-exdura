@@ -17,6 +17,7 @@
 /// - `{#state, field, value}`: set a field of the query state.
 /// - `{#query, name, field}`: register a query that answers the field.
 /// - `{#activity, key}`: run `GateActivity pass:`.
+/// - `{#now}`, `{#random}`, `{#version, name, default, max}`: the `ctx` call.
 /// - `{#hold, key}`: compute, outside any step, until the test releases it.
 /// - `{#fail, message}`: raise, uncaught.
 /// - `{#uncaught, step}`: take a step, and let its error leave the body.
@@ -67,6 +68,9 @@ Workflow subclass: ScriptedWorkflow
       {#state, field, value} -> ctx setState: field to: value;
       {#query, name, field} -> ctx onQuery: name do: [:snap | snap perform: field];
       {#activity, key} -> ctx runActivity: GateActivity method: #pass: with: #(table, key);
+      {#now} -> ctx now;
+      {#random} -> ctx random;
+      {#version, name, default, max} -> ctx version: name defaultVersion: default maxVersion: max;
       {#hold, key} -> self hold: key in: table
     ]
 
