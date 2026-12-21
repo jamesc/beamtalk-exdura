@@ -18,7 +18,7 @@ Workflow subclass: OrderWorkflow
     ctx onQuery: "getOrder" do: [:snap | #{#orderId => snap orderId, #status => snap status}]
 
   /// Process an order: set status through stages with activities between.
-  class run: orderId :: String ctx: ctx :: WorkflowContext -> Dictionary =>
+  class run: orderId :: Object ctx: ctx :: WorkflowContext -> Dictionary =>
     ctx setState: #orderId to: orderId; setState: #status to: "processing"
     ctx runActivity: TestActivities method: #doubleIt: with: #(42)
     ctx setState: #status to: "completed"

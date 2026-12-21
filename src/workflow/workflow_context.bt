@@ -518,8 +518,12 @@ typed Actor subclass: WorkflowContext
     found := WorkflowContext findSignal: name in: self.deliveredSignals
     found found ifTrue: [
       self.deliveredSignals := found remaining
-      self.receivedSignals := self.receivedSignals ++ #(found signal)
-      ^found signal payload
+      sig := found signal match: [
+        s :: Signal -> s;
+        _ -> self error: "findSignal:in: reported a match without a signal"
+      ]
+      self.receivedSignals := self.receivedSignals ++ #(sig)
+      ^sig payload
     ]
     [true] whileTrue: [
       (Time nowMs) >= deadline ifTrue: [self error: "waitForSignal timed out after {ms}ms"]
@@ -542,8 +546,12 @@ typed Actor subclass: WorkflowContext
       found2 := WorkflowContext findSignal: name in: self.deliveredSignals
       found2 found ifTrue: [
         self.deliveredSignals := found2 remaining
-        self.receivedSignals := self.receivedSignals ++ #(found2 signal)
-        ^found2 signal payload
+        sig2 := found2 signal match: [
+          s :: Signal -> s;
+          _ -> self error: "findSignal:in: reported a match without a signal"
+        ]
+        self.receivedSignals := self.receivedSignals ++ #(sig2)
+        ^sig2 payload
       ]
       (self.engine isCancelled: self.workflowId)
         ifTrue: [CancellationError signal: "Workflow cancelled"]

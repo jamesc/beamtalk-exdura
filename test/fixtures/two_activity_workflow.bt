@@ -11,7 +11,7 @@
 Workflow subclass: TwoActivityWorkflow
 
   /// Run two activities: double the input, then add the result to itself.
-  class run: input :: Integer ctx: ctx :: WorkflowContext -> Integer =>
+  class run: input :: Object ctx: ctx :: WorkflowContext -> Integer =>
     doubled := ctx runActivity: TestActivities method: #doubleIt: with: #(input)
     sum :: Integer := ctx
       runActivity: TestActivities

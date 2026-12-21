@@ -11,5 +11,9 @@
 Workflow subclass: FailingWorkflow
 
   /// Raise an Error carrying the input as its message.
-  class run: input :: String ctx: _ctx :: WorkflowContext -> Object =>
-    Error signal: input
+  class run: input :: Object ctx: _ctx :: WorkflowContext -> Object =>
+    message := input match: [
+      v :: String -> v;
+      _ -> self error: "FailingWorkflow expects a String"
+    ]
+    Error signal: message

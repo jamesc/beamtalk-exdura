@@ -9,7 +9,7 @@
 /// ```
 Workflow subclass: TerminatePolicyParent
 
-  class run: value :: Integer ctx: ctx :: WorkflowContext -> String =>
+  class run: value :: Object ctx: ctx :: WorkflowContext -> String =>
     _handle := ctx startChildWorkflow: ChildDoubler method: #run: with: #(value)
     // Return immediately without waiting for child
     "parent-done"

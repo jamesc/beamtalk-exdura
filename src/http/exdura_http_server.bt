@@ -129,6 +129,11 @@ typed Actor subclass: ExduraHttpServer
       workflowId := data at: "id" ifAbsent: [nil]
       (workflowType isNil or: [workflowId isNil])
         ifTrue: [^self errorResponse: 400 message: "workflowType and id are required"]
+      // The JSON values are JsonValue unions; narrow each before use. A
+      // non-String workflowType cannot name a registered class, so it gets
+      // the same response as an unregistered name.
+      (workflowType isKindOf: String)
+        ifFalse: [^self errorResponse: 400 message: "unknown workflowType: {workflowType}"]
       workflowClass := registry at: workflowType ifAbsent: [nil]
       workflowClass isNil
         ifTrue: [^self errorResponse: 400 message: "unknown workflowType: {workflowType}"]
