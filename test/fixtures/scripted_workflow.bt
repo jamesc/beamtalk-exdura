@@ -18,6 +18,10 @@
 /// - `{#query, name, field}`: register a query that answers the field.
 /// - `{#activity, key}`: run `GateActivity pass:`.
 /// - `{#now}`, `{#random}`, `{#version, name, default, max}`: the `ctx` call.
+/// - `{#child, var, steps, options}`: start a child `ScriptedWorkflow` with
+///   these steps, put its handle in `var`, and answer its workflow id.
+/// - `{#childOf, class, method, args}`: start a child of any class.
+/// - `{#result, var, timeout}`: wait for the result of that child.
 /// - `{#hold, key}`: compute, outside any step, until the test releases it.
 /// - `{#fail, message}`: raise, uncaught.
 /// - `{#uncaught, step}`: take a step, and let its error leave the body.
@@ -71,6 +75,19 @@ Workflow subclass: ScriptedWorkflow
       {#now} -> ctx now;
       {#random} -> ctx random;
       {#version, name, default, max} -> ctx version: name defaultVersion: default maxVersion: max;
+      {#child, var, childSteps, options} -> [
+        script := #{#table => table, #steps => childSteps}
+        handle := ctx
+          startChildWorkflow: ScriptedWorkflow
+          method: #run:
+          with: #(script)
+          options: options
+        ctx setVar: var to: handle
+        handle childWorkflowId
+      ] value;
+      {#childOf, class, method, args} ->
+        (ctx startChildWorkflow: class method: method with: args) childWorkflowId;
+      {#result, var, timeout} -> (ctx getVar: var) result: timeout;
       {#hold, key} -> self hold: key in: table
     ]
 

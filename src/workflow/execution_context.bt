@@ -11,7 +11,7 @@
 /// next, raises a `CancellationError`. Steps after that run as usual, so that
 /// the body can clean up (SPEC.md §4.8).
 ///
-/// Child workflows and continue-as-new are not built yet.
+/// Continue-as-new is not built yet.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -99,6 +99,58 @@ typed Value subclass: ExecutionContext
   waitForCondition: condition :: Block(Dictionary(Symbol, Dynamic), Object)
       timeout: timeout :: Timeout -> Dynamic =>
     self call: #waitForCondition:timeout: with: #(condition, (self checkTimeout: timeout))
+
+  // === Child workflows ===
+
+  /// Start another workflow as a child of this one, and answer its handle
+  /// without waiting for it. See `startChildWorkflow:method:with:options:`.
+  ///
+  ///   handle := ctx startChildWorkflow: ProcessItem method: #run: with: #(item)
+  ///   handle result
+  startChildWorkflow: workflowClass :: Class
+      method: selector :: Symbol
+      with: args :: List -> ChildExecutionHandle =>
+    self startChildWorkflow: workflowClass method: selector with: args options: #{}
+
+  /// Start a child workflow with options (SPEC.md §4.7).
+  ///
+  /// `#parentClosePolicy` says what happens to the child if it still runs when
+  /// this run closes. `#terminate`, the default, stops it without cleanup.
+  /// `#requestCancel` asks it to cancel. `#abandon` leaves it running.
+  ///
+  /// The method is always `#run:`. Raises, and records nothing, for another
+  /// method, an unknown option, or another policy.
+  ///
+  ///   ctx
+  ///     startChildWorkflow: ProcessItem
+  ///     method: #run:
+  ///     with: #(item)
+  ///     options: #{#parentClosePolicy => #abandon}
+  startChildWorkflow: workflowClass :: Class
+      method: selector :: Symbol
+      with: args :: List
+      options: options :: Dictionary -> ChildExecutionHandle =>
+    selector =:= #run: ifFalse: [
+      self error: "The method of a child workflow must be #run:, not {selector printString}"
+    ]
+    options keys do: [:key |
+      key =:= #parentClosePolicy
+        ifFalse: [self error: "Unknown child workflow option {key printString}"]
+    ]
+    policy := options at: #parentClosePolicy ifAbsent: [#terminate]
+    (#(#terminate, #requestCancel, #abandon) includes: policy) ifFalse: [
+      self error: "#parentClosePolicy must be #terminate, #requestCancel or #abandon, not {policy printString}"
+    ]
+    childId :: String := self
+      call: #startChild:args:policy:
+      with: #(workflowClass name asString, args, policy)
+    ChildExecutionHandle childWorkflowId: childId ctx: self
+
+  /// Wait for a child to close, for `ChildExecutionHandle result:`.
+  ///
+  ///   ctx resultOfChild: handle childWorkflowId timeout: 30000
+  resultOfChild: childId :: String timeout: timeout :: Timeout -> Dynamic =>
+    self call: #waitForChild:timeout: with: #(childId, (self checkTimeout: timeout))
 
   // === Time and randomness ===
 

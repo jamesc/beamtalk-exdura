@@ -81,16 +81,7 @@ typed Server subclass: ExecutionRegistry
     }
     starter := self deferReply
     self.entries := self.entries at: key put: ((self entryFor: record) withStarter: starter)
-    supervisor := (ExecutionSupervisor named: self.executions) unwrap
-    child := supervisor startChild: #{
-      #workflowId => workflowId,
-      #workflowType => workflowType,
-      #args => args,
-      #store => self.store,
-      #registry => self.registry,
-      #pool => self.pool
-    }
-    child match: [
+    (self launch: record) match: [
       Result ok: _ -> nil;
       Result error: e -> [
         waiters := (self.entries at: key) waiters
@@ -100,6 +91,34 @@ typed Server subclass: ExecutionRegistry
       ] value
     ]
     workflowId
+
+  /// Start a child of a running execution, unless its id has an execution
+  /// already (SPEC.md §4.7). Answers the record of the child's execution.
+  ///
+  /// `record` has the child's id, class, arguments, parent and close policy.
+  /// Every execution on disk was entered here at the start, so one that is
+  /// not entered has neither a history nor a `.cancelled` marker.
+  ///
+  ///   registry startChild: record
+  startChild: record :: ExecutionRecord -> ExecutionRecord =>
+    key := WorkflowId caseKey: record workflowId
+    (self.entries includesKey: key) ifFalse: [
+      self.entries := self.entries at: key put: (self entryFor: record)
+      (self launch: record) match: [
+        Result ok: _ -> nil;
+        Result error: e -> self suspended: record workflowId reason: e message
+      ]
+    ]
+    (self.entries at: key) record
+
+  /// The record of an execution, or nil if there is none.
+  ///
+  ///   registry recordOf: "order-123"
+  recordOf: workflowId :: String -> ExecutionRecord | Nil =>
+    (self.entries at: (WorkflowId caseKey: workflowId) ifAbsent: [nil]) match: [
+      nil -> nil;
+      entry -> entry record
+    ]
 
   /// The record of an execution. Raises an `EventStoreError` if there is
   /// none.
@@ -212,7 +231,20 @@ typed Server subclass: ExecutionRegistry
         ifTrue: [updated withEnded: entry process |> withProcess: nil]
         ifFalse: [updated]
       )
-    record isClosed ifTrue: [self answerWaiters: key]
+    record isClosed ifTrue: [
+      self answerWaiters: key
+      self tellParent: record
+    ]
+    nil
+
+  /// A parent run closed while these children of it were running. Sent with
+  /// `!`, after the closing event is stored.
+  ///
+  ///   registry parentClosed: #(childId) cancelled: false!
+  parentClosed: childIds :: List(String) cancelled: cancelled :: Boolean -> Nil =>
+    childIds do: [:childId |
+      (self runningProcess: childId) ifNotNil: [:child | child parentClosed: cancelled!]
+    ]
     nil
 
   /// An execution closed with this query state. Sent with `!`, after the
@@ -257,6 +289,34 @@ typed Server subclass: ExecutionRegistry
     nil
 
   // --- Private ---
+  launch: record :: ExecutionRecord -> Result(ExecutionProcess, Error) =>
+    supervisor := (ExecutionSupervisor named: self.executions) unwrap
+    supervisor startChild: #{
+      #workflowId => record workflowId,
+      #workflowType => record workflowType,
+      #args => record args,
+      #parentWorkflowId => record parentWorkflowId,
+      #parentClosePolicy => record parentClosePolicy,
+      #store => self.store,
+      #registry => self.registry,
+      #pool => self.pool
+    }
+
+  /// Tell the parent of a closed execution, if it runs. One that does not
+  /// reads the record when it resumes. The parent ignores a child it does not
+  /// wait for.
+  tellParent: record :: ExecutionRecord -> Nil =>
+    record parentWorkflowId ifNotNil: [:parentId |
+      (self runningProcess: parentId) ifNotNil: [:parent | parent childClosed: record!]
+    ]
+    nil
+
+  runningProcess: workflowId :: String -> ExecutionProcess | Nil =>
+    (self.entries at: (WorkflowId caseKey: workflowId) ifAbsent: [nil]) match: [
+      nil -> nil;
+      entry -> entry process
+    ]
+
   answerWaiters: key :: String -> Nil =>
     entry := self.entries at: key
     self.entries := self.entries at: key put: (entry withWaiters: #())

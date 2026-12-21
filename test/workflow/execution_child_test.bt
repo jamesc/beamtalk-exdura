@@ -1,0 +1,841 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Child workflows on the v0.3.0 engine (SPEC.md §4.7, §6.2).
+///
+/// A test that needs a crash at one moment writes the files that such a crash
+/// leaves, and has the engine run the executions from them.
+typed TestCase subclass: ExecutionChildTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "executionChildTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  store -> HistoryStore => ScratchCore storeOf: "executionChildTest"
+
+  /// Check that replaying an execution ends the same way, and neither starts
+  /// a child nor changes another history.
+  replaysTheSame: id :: String -> Nil =>
+    before := ScratchStore contentsUnder: self store dataDir
+    ids := self store workflowIds
+    self assert: (self engine replayedOutcomeOf: id) equals: (self engine outcomeOf: id)
+    self assert: self store workflowIds equals: (ids add: (self engine copyOf: id)) sort
+    after := ScratchStore contentsUnder: self store dataDir
+    before keysAndValuesDo: [:path :: String :contents :: Binary |
+      self assert: (after at: path) equals: contents
+    ]
+
+  /// Check how "wf-1" ended, and that a replay does too.
+  results: expected :: List events: types :: List(Symbol) -> Nil =>
+    record := self engine await: "wf-1"
+    self assert: record suspended isNil
+    self assert: record result equals: expected
+    all := (types addFirst: #WorkflowStarted) add: #WorkflowCompleted
+    self assert: (self engine typesOf: "wf-1") equals: all
+    self replaysTheSame: "wf-1"
+
+  resultOf: id :: String -> List =>
+    result :: List := (self engine await: id) result
+    result
+
+  onlyChild -> String => (self engine awaitChildren: 1 of: "wf-1") first
+
+  token -> String => "0123456789abcdef0123456789abcdef"
+
+  childId -> String => "{self token}#2"
+
+  /// A `WorkflowStarted` of a `ScriptedWorkflow`, whose run token is `token`.
+  started: id :: String
+      steps: steps :: List
+      token: token :: String
+      parent: parentId :: String | Nil
+      policy: policy :: Symbol | Nil -> ExduraEvent =>
+    ScratchStore
+      event: #WorkflowStarted
+      payload: #{
+        #workflowId => id,
+        #workflowType => "ScriptedWorkflow",
+        #args => #((self engine script: steps)),
+        #runToken => token,
+        #parentWorkflowId => parentId,
+        #parentClosePolicy => policy
+      }
+
+  childStarted: steps :: List policy: policy :: Symbol -> ExduraEvent =>
+    ScratchStore
+      event: #ChildWorkflowStarted
+      payload: #{
+        #childWorkflowId => self childId,
+        #workflowType => "ScriptedWorkflow",
+        #args => #((self engine script: steps)),
+        #parentClosePolicy => policy
+      }
+
+  /// Put a history of "wf-1" on disk, whose run token is `self token`.
+  givenParent: steps :: List after: events :: List(ExduraEvent) -> List(ExduraEvent) =>
+    started := self started: "wf-1" steps: steps token: self token parent: nil policy: nil
+    self engine write: "wf-1" history: (events addFirst: started)
+
+  /// Put a history of its child on disk.
+  givenChild: steps :: List
+      policy: policy :: Symbol
+      after: events :: List(ExduraEvent) -> List(ExduraEvent) =>
+    started := self
+      started: self childId
+      steps: steps
+      token: WorkflowId newRunToken
+      parent: "wf-1"
+      policy: policy
+    self engine write: self childId history: (events addFirst: started)
+
+  resume: id :: String -> ExecutionProcess =>
+    ScratchCore resume: id in: self engine core named: "executionChildTest"
+
+  // === Starting a child and getting its result ===
+  testAParentGetsTheResultOfItsChild -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#child, #c, #({#hold, "a"}, {#sleep, 1}), #{}}, {#result, #c, #infinity})
+    childId := self onlyChild
+    self engine awaitHold: "a"
+    self engine release: "a"
+    self
+      results: #(childId, #(#held, nil))
+      events: #(#ChildWorkflowStarted, #ChildWorkflowCompleted)
+    history := self engine history: "wf-1"
+    token :: String := history first payload at: #runToken
+    self assert: childId equals: "{token}#2"
+    self assert: (WorkflowId isChildId: childId)
+    self
+      assert: (history at: 2) payload
+      equals: #{
+        #childWorkflowId => childId,
+        #workflowType => "ScriptedWorkflow",
+        #args => #((self engine script: #({#hold, "a"}, {#sleep, 1}))),
+        #parentClosePolicy => #terminate
+      }
+    self
+      assert: (history at: 3) payload
+      equals: #{#childWorkflowId => childId, #result => #(#held, nil)}
+
+  testAChildHasItsOwnHistoryAndRecord -> Nil =>
+    self engine run: "wf-1" steps: #({#child, #c, #({#sleep, 1}), #{}}, {#result, #c, #infinity})
+    childId := self onlyChild
+    self engine await: "wf-1"
+    self
+      assert: (self engine typesOf: childId)
+      equals: #(#WorkflowStarted, #TimerStarted, #TimerFired, #WorkflowCompleted)
+    started := (self engine history: childId) first payload
+    self assert: (started at: #workflowId) equals: childId
+    self assert: (started at: #parentWorkflowId) equals: "wf-1"
+    self assert: (started at: #parentClosePolicy) equals: #terminate
+    parentToken := (self engine core getExecution: "wf-1") runToken
+    self deny: (started at: #runToken) =:= parentToken
+    record := self engine core getExecution: childId
+    self assert: record parentWorkflowId equals: "wf-1"
+    self assert: record result equals: #(nil)
+
+  testManyChildrenAreWaitedForInAnyOrder -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        {#child, #a, #({#hold, "a"}), #{}},
+        {#child, #b, #({#hold, "b"}, {#sleep, 1}), #{}},
+        {#child, #c, #({#get, #x}), #{}},
+        {#result, #b, #infinity},
+        {#result, #c, #infinity},
+        {#result, #a, #infinity}
+      )
+    ids := self engine awaitChildren: 3 of: "wf-1"
+    #("a", "b") do: [:key | self engine awaitHold: key]
+    self engine release: "a"
+    self engine await: (ids at: 1)
+    self engine release: "b"
+    self
+      assert: (self engine await: "wf-1") result
+      equals: #(ids at: 1, ids at: 2, ids at: 3, #(#held, nil), #(nil), #(#held))
+    self replaysTheSame: "wf-1"
+
+  testAChildThatFailsRaisesInItsParent -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        {#child, #c, #({#fail, "boom"}), #{}},
+        {#result, #c, #infinity},
+        {#result, #c, #infinity}
+      )
+    childId := self onlyChild
+    raised := {#raised, #Error, "Child workflow failed: boom"}
+    self results: #(childId, raised, raised) events: #(#ChildWorkflowStarted, #ChildWorkflowFailed)
+    self
+      assert: ((self engine history: "wf-1") at: 3) payload
+      equals: #{#childWorkflowId => childId, #error => "boom"}
+
+  testAChildThatIsCancelledRaisesInItsParent -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#child, #c, #({#signal, "go", #infinity}), #{}}, {#result, #c, #infinity})
+    childId := self onlyChild
+    self engine core cancel: childId
+    raised := {#raised, #Error, "Child workflow failed: Child workflow cancelled"}
+    self results: #(childId, raised) events: #(#ChildWorkflowStarted, #ChildWorkflowFailed)
+    self
+      assert: ((self engine history: "wf-1") at: 3) payload
+      equals: #{#childWorkflowId => childId, #error => "Child workflow cancelled"}
+
+  testAWaitForAChildCanTimeOutAndBeRepeated -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        {#child, #c, #({#hold, "a"}), #{}},
+        {#result, #c, 1},
+        {#result, #c, #infinity},
+        {#result, #c, 0}
+      )
+    childId := self onlyChild
+    self engine await: "wf-1" event: #WaitTimedOut
+    self engine release: "a"
+    self
+      results: #(
+        childId,
+        {#raised, #WaitTimeoutError, "Timed out waiting for child workflow {childId}"},
+        #(#held),
+        #(#held)
+      )
+      events: #(
+        #ChildWorkflowStarted, #WaitStarted, #WaitTimedOut, #ChildWorkflowCompleted, #WaitStarted
+      )
+    waited := ((self engine history: "wf-1") at: 3) payload
+    self assert: (waited at: #kind) equals: #child
+    self assert: (waited at: #name) equals: childId
+
+  // It is recorded when it arrives, and delivered at the next step.
+  testAChildThatClosesWhileItsParentComputes -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        {#child, #c, #({#sleep, 1}), #{}},
+        {#hold, "a"},
+        {#sleep, 1},
+        {#result, #c, #infinity}
+      )
+    childId := self onlyChild
+    self engine await: "wf-1" event: #ChildWorkflowCompleted
+    self engine release: "a"
+    self
+      results: #(childId, #held, nil, #(nil))
+      events: #(#ChildWorkflowStarted, #ChildWorkflowCompleted, #TimerStarted, #TimerFired)
+
+  // The close comes while the parent is parked in something else.
+  testAChildThatClosesDuringASleepDoesNotEndIt -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        {#child, #c, #({#sleep, 1}), #{}},
+        {#signal, "go", 3600000},
+        {#result, #c, #infinity}
+      )
+    childId := self onlyChild
+    self engine await: "wf-1" event: #ChildWorkflowCompleted
+    self engine core signal: "wf-1" name: "go" payload: 7
+    self
+      results: #(childId, 7, #(nil))
+      events: #(#ChildWorkflowStarted, #WaitStarted, #ChildWorkflowCompleted, #SignalReceived)
+
+  testOptionsThatAreNotAllowedRaiseAndRecordNothing -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        {#child, #c, #(), #{#parentClosePolicy => #terminat}},
+        {#child, #c, #(), #{#closePolicy => #abandon}},
+        {#childOf, ScriptedWorkflow, #run:ctx:, #()}
+      )
+    self engine await: "wf-1"
+    messages := ((self resultOf: "wf-1") collect: [:answer :: Tuple |
+      {_, _, message} := answer
+      message
+    ]
+    )
+    self
+      assert: messages
+      equals: #(
+        "#parentClosePolicy must be #terminate, #requestCancel or #abandon, not #terminat",
+        "Unknown child workflow option #closePolicy",
+        "The method of a child workflow must be #run:, not #run:ctx:"
+      )
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #WorkflowCompleted)
+
+  // Without a run token there is no id for the child.
+  testAChildThatCanHaveNoIdIsRefusedBeforeAnythingIsRecorded -> Nil =>
+    started := self
+      started: "wf-1"
+      steps: #({#child, #c, #(), #{}})
+      token: "x"
+      parent: nil
+      policy: nil
+    self engine write: "wf-1" history: #(started)
+    self resume: "wf-1"
+    #[raised] := (self resultOf: "wf-1") asArray
+    {tag, class, _} := raised
+    self assert: tag equals: #raised
+    self assert: class equals: #EventStoreError
+    self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted, #WorkflowCompleted)
+    self assert: self store workflowIds equals: #("wf-1")
+
+  // It has not closed, so there is nothing to answer.
+  testAParentKeepsWaitingForASuspendedChild -> Nil =>
+    steps := #({#child, #c, #({#now}), #{}}, {#result, #c, 50})
+    self givenParent: steps after: #(self childStarted: #({#now}) policy: #terminate)
+    self
+      givenChild: #({#now})
+      policy: #terminate
+      after: #(ScratchStore event: #TimerStarted payload: #{#duration => 5, #fireAt => 5})
+    self engine restart
+    self resume: self childId
+    self assert: (self engine await: self childId) suspended notNil
+    self resume: "wf-1"
+    #[_, raised] := (self resultOf: "wf-1") asArray
+    {_, class, _} := raised
+    self assert: class equals: #WaitTimeoutError
+
+  // === Ids ===
+
+  // Each level only has the token of the level above (review case 2).
+  testAChildIdStaysShortAtAnyDepth -> Nil =>
+    leaf := #({#sleep, 1})
+    steps := (1 to: 6) asList
+      inject: leaf
+      into: [:inner :_ | #({#child, #c, inner, #{}}, {#result, #c, #infinity})]
+    root := "r" repeat: 200
+    self engine run: root steps: steps
+    self assert: (self engine await: root) status equals: #completed
+    current := root
+    (1 to: 6) do: [:_ |
+      children := self engine childIdsOf: current
+      self assert: children size equals: 1
+      current := children first
+      self assert: current size equals: 34
+      self assert: (self engine core getExecution: current) status equals: #completed
+    ]
+    self assert: (self engine childIdsOf: current) isEmpty
+    self assert: self store workflowIds size equals: 7
+
+  // === Close policies ===
+
+  /// Start a parent whose child has `policy`, is in the activity "work", and
+  /// would run the activity "cleanup" if it were cancelled. Answers the
+  /// child's id.
+  parentWith: policy :: Symbol then: steps :: List -> String =>
+    childSteps := #({#activity, "work"}, {#activity, "cleanup"})
+    self engine
+      run: "wf-1"
+      steps: #({#child, #c, childSteps, #{#parentClosePolicy => policy}}, {#hold, "parent"})
+        ++ steps
+    childId := self onlyChild
+    self engine awaitActivity: "work"
+    self engine release: "parent"
+    childId
+
+  tasksAreGone -> Nil =>
+    tasks := (ActivityTaskSupervisor named: #executionChildTestTasks) unwrap
+    ScratchCore waitFor: "the tasks to be gone" until: [tasks count =:= 0]
+
+  /// Check that the child was stopped at once, and closed itself.
+  terminated: childId :: String as: closing :: Symbol -> ExecutionRecord =>
+    record := self engine await: childId
+    self assert: record suspended isNil
+    self
+      assert: (self engine typesOf: childId)
+      equals: #(#WorkflowStarted, #ActivityScheduled, closing)
+    self tasksAreGone
+    self engine open
+    self assert: (self engine attemptsOf: "cleanup") equals: 0
+    self assert: (self engine processOfOrNil: childId) isNil
+    record
+
+  testTerminateFailsTheChildWhenTheParentCompletes -> Nil =>
+    childId := self parentWith: #terminate then: #()
+    record := self terminated: childId as: #WorkflowFailed
+    self assert: record status equals: #failed
+    self assert: record error equals: "Parent workflow closed"
+    self assert: (self engine await: "wf-1") status equals: #completed
+    self replaysTheSame: "wf-1"
+
+  testTerminateFailsTheChildWhenTheParentFails -> Nil =>
+    childId := self parentWith: #terminate then: #({#fail, "boom"})
+    record := self terminated: childId as: #WorkflowFailed
+    self assert: record error equals: "Parent workflow closed"
+    self assert: (self engine await: "wf-1") status equals: #failed
+    self replaysTheSame: "wf-1"
+
+  testTerminateCancelsTheChildWhenTheParentIsCancelled -> Nil =>
+    childId := self parentWith: #terminate then: #({#uncaught, {#result, #c, #infinity}})
+    self engine core cancel: "wf-1"
+    record := self terminated: childId as: #WorkflowCancelled
+    self
+      assert: record status
+      equals: #cancelled
+    self
+      assert: (self engine await: "wf-1") status
+      equals: #cancelled
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ChildWorkflowStarted, #CancelRequested, #WorkflowCancelled)
+    self replaysTheSame: "wf-1"
+
+  // The policy is applied when the parent closes, not when it is asked to.
+  testAChildRunsOnWhileItsCancelledParentCleansUp -> Nil =>
+    childId := self
+      parentWith: #terminate
+      then: #({#signal, "go", 3600000}, {#result, #c, #infinity})
+    self engine core cancel: "wf-1"
+    self engine open
+    self assert: (self engine await: childId) status equals: #completed
+    self assert: (self engine await: "wf-1") status equals: #cancelled
+    self replaysTheSame: "wf-1"
+
+  // The child's history holds a cancel request, so it closes cancelled
+  // (SPEC.md §5.2), although its parent completes.
+  testTerminateDuringTheCleanupOfACancelledChild -> Nil =>
+    childId := self parentWith: #terminate then: #({#signal, "go", 3600000})
+    self engine core cancel: childId
+    self engine awaitActivity: "cleanup"
+    self engine core signal: "wf-1" name: "go" payload: 1
+    self
+      assert: (self engine await: childId) status
+      equals: #cancelled
+    self
+      assert: (self engine typesOf: childId)
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #CancelRequested, #ActivityScheduled,
+        #WorkflowCancelled
+      )
+    self tasksAreGone
+
+  testRequestCancelLetsTheChildCleanUp -> Nil =>
+    childId := self parentWith: #requestCancel then: #()
+    self assert: (self engine await: "wf-1") status equals: #completed
+    self engine awaitActivity: "cleanup"
+    self assert: (self engine core getExecution: childId) status equals: #running
+    self engine open
+    self
+      assert: (self engine await: childId) status
+      equals: #cancelled
+    self
+      assert: (self engine typesOf: childId)
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #CancelRequested, #ActivityScheduled,
+        #ActivityCompleted, #WorkflowCancelled
+      )
+    self replaysTheSame: "wf-1"
+    self replaysTheSame: childId
+
+  testAbandonLeavesTheChildRunning -> Nil =>
+    childId := self parentWith: #abandon then: #()
+    self assert: (self engine await: "wf-1") status equals: #completed
+    self assert: (self engine core getExecution: childId) status equals: #running
+    self engine open
+    self assert: (self engine await: childId) status equals: #completed
+    self replaysTheSame: "wf-1"
+    self replaysTheSame: childId
+
+  testAChildThatHasClosedIsLeftAlone -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#child, #c, #(), #{}}, {#result, #c, #infinity}, {#signal, "go", #infinity})
+    childId := self onlyChild
+    self engine await: "wf-1" event: #ChildWorkflowCompleted
+    before := self engine history: childId
+    self engine core signal: "wf-1" name: "go" payload: 1
+    self engine await: "wf-1"
+    self assert: (self engine history: childId) equals: before
+
+  testTerminateReachesTheGrandchildren -> Nil =>
+    inner := {#child, #c, #({#activity, "work"}), #{}}
+    self engine
+      run: "wf-1"
+      steps: #({#child, #c, #(inner, {#result, #c, #infinity}), #{}}, {#signal, "go", #infinity})
+    childId := self onlyChild
+    grandchildId := (self engine awaitChildren: 1 of: childId) first
+    self engine awaitActivity: "work"
+    self engine core signal: "wf-1" name: "go" payload: 1
+    #(childId, grandchildId) do: [:id |
+      record := self engine await: id
+      self assert: record status equals: #failed
+      self assert: record error equals: "Parent workflow closed"
+    ]
+    self tasksAreGone
+
+  // === The close of a child races with the close of its parent ===
+
+  // Only the child's own process writes its closing event, so there is
+  // exactly one, whichever way it closes (review case 5).
+  testAChildClosesOnceWhenItsParentClosesToo -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    ids do: [:id |
+      self engine
+        run: id
+        steps: #(
+          {#child, #a, #({#sleep, 1}, {#activity, "{id}-a"}), #{}},
+          {#child, #b, #({#sleep, 2}, {#sleep, 1}), #{#parentClosePolicy => #requestCancel}},
+          {#child, #c, #({#sleep, 3}), #{#parentClosePolicy => #abandon}},
+          {#sleep, 2},
+          {#result, #c, 1}
+        )
+    ]
+    self engine open
+    closings := #(#WorkflowCompleted, #WorkflowFailed, #WorkflowCancelled)
+    ids do: [:id |
+      self assert: (self engine await: id) status equals: #completed
+      children := self engine childIdsOf: id
+      self assert: children size equals: 3
+      children do: [:childId |
+        self assert: (self engine await: childId) suspended isNil
+        types := self engine typesOf: childId
+        self assert: (types select: [:type | closings includes: type]) size equals: 1
+        self assert: (closings includes: types last)
+        self assert: (types select: [:type | type =:= #WorkflowStarted]) size equals: 1
+      ]
+      self assert: (self engine replayedOutcomeOf: id) equals: (self engine outcomeOf: id)
+    ]
+
+  // An activity that ends after the terminate cannot add its outcome.
+  testALateOutcomeIsNotRecordedAfterATerminate -> Nil =>
+    childId := self parentWith: #terminate then: #({#signal, "go", #infinity})
+    child := self engine processOf: childId
+    self engine core signal: "wf-1" name: "go" payload: 1
+    self engine await: childId
+    before := self engine history: childId
+    child bodyReturned: "late"!
+    child activityCompleted: Reference new result: "late"!
+    child parentClosed: true!
+    ScratchCore waitFor: "the child to stop" until: [child isAlive not]
+    self assert: (self engine history: childId) equals: before
+    self assert: (self engine typesOf: childId) last equals: #WorkflowFailed
+
+  // === Closes that belong to another run ===
+
+  // A child of an earlier run has another token in its id (review case 1).
+  testTheCloseOfAnotherRunsChildIsDiscarded -> Nil =>
+    self engine run: "wf-1" steps: #({#child, #c, #({#hold, "a"}), #{}}, {#result, #c, #infinity})
+    childId := self onlyChild
+    // This one was abandoned by an earlier run under the same id.
+    self givenChild: #({#sleep, 1}) policy: #abandon after: #()
+    self resume: self childId
+    self assert: (self engine await: self childId) status equals: #completed
+    self engine release: "a"
+    self results: #(childId, #(#held)) events: #(#ChildWorkflowStarted, #ChildWorkflowCompleted)
+
+  testASecondCloseOfAChildIsDiscarded -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        {#child, #c, #(), #{}},
+        {#result, #c, #infinity},
+        {#signal, "go", #infinity},
+        {#result, #c, #infinity}
+      )
+    childId := self onlyChild
+    self engine await: "wf-1" event: #ChildWorkflowCompleted
+    record := (self engine core getExecution: childId) withResult: "other"
+    (self engine processOf: "wf-1") childClosed: record!
+    self engine core signal: "wf-1" name: "go" payload: 1
+    self
+      results: #(childId, #(), 1, #())
+      events: #(#ChildWorkflowStarted, #ChildWorkflowCompleted, #SignalReceived)
+
+  // === The parent resumes ===
+  childAndResult -> List =>
+    #({#child, #c, #({#sleep, 1}), #{}}, {#result, #c, #infinity})
+
+  // The crash came between `ChildWorkflowStarted` and the child's start.
+  testAChildThatWasNeverStartedIsStarted -> Nil =>
+    recorded := self childStarted: #({#activity, "recorded"}) policy: #requestCancel
+    self givenParent: self childAndResult after: #(recorded)
+    self engine open
+    self resume: "wf-1"
+    self results: #(self childId, #(1)) events: #(#ChildWorkflowStarted, #ChildWorkflowCompleted)
+    started := (self engine history: self childId) first payload
+    self assert: (started at: #workflowId) equals: self childId
+    self assert: (started at: #parentWorkflowId) equals: "wf-1"
+    self assert: (started at: #parentClosePolicy) equals: #requestCancel
+
+  // The child closed while the parent was down, so its message is lost.
+  testAChildThatClosedMeanwhileIsCollected -> Nil =>
+    self givenParent: self childAndResult after: #(self childStarted: #() policy: #terminate)
+    self
+      givenChild: #()
+      policy: #terminate
+      after: #(ScratchStore event: #WorkflowCompleted payload: #{#result => "collected"})
+    self engine restart
+    before := self engine history: self childId
+    self resume: "wf-1"
+    self
+      results: #(self childId, "collected")
+      events: #(#ChildWorkflowStarted, #ChildWorkflowCompleted)
+    self assert: (self engine history: self childId) equals: before
+
+  // It is collected although the body is parked in something else.
+  testAChildIsCollectedApartFromTheStepInFlight -> Nil =>
+    waiting := ScratchStore
+      event: #WaitStarted
+      payload: #{#kind => #signal, #name => "go", #deadline => Time nowMs + 3600000}
+    self
+      givenParent: #({#child, #c, #(), #{}}, {#signal, "go", 3600000}, {#result, #c, #infinity})
+      after: #(self childStarted: #() policy: #terminate, waiting)
+    self
+      givenChild: #()
+      policy: #terminate
+      after: #(ScratchStore event: #WorkflowFailed payload: #{#error => "boom"})
+    self engine restart
+    self resume: "wf-1"
+    self engine await: "wf-1" event: #ChildWorkflowFailed
+    self engine core signal: "wf-1" name: "go" payload: 1
+    self
+      results: #(self childId, 1, {#raised, #Error, "Child workflow failed: boom"})
+      events: #(#ChildWorkflowStarted, #WaitStarted, #ChildWorkflowFailed, #SignalReceived)
+
+  // The marker closes the child, whatever its history holds.
+  testAChildClosedByAMarkerIsNeverStarted -> Nil =>
+    self givenParent: self childAndResult after: #(self childStarted: #() policy: #terminate)
+    self store markCancelled: (ExecutionRecord new: #{#workflowId => self childId})
+    self engine restart
+    self resume: "wf-1"
+    self
+      results: #(self childId, {#raised, #Error, "Child workflow failed: Child workflow cancelled"})
+      events: #(#ChildWorkflowStarted, #ChildWorkflowFailed)
+    self assert: (self engine typesOf: self childId) isEmpty
+
+  testAnExecutionWithAMarkerIsNotResumed -> Nil =>
+    self givenChild: #({#sleep, 1}) policy: #terminate after: #()
+    marked := self store markCancelled: (self store partialRecordFor: self childId)
+    self engine restart
+    child := self resume: self childId
+    ScratchCore waitFor: "the child to stop" until: [child isAlive not]
+    self assert: (self engine typesOf: self childId) equals: #(#WorkflowStarted)
+    self assert: (self engine core getExecution: self childId) equals: marked
+
+  testAParentWhoseProcessCrashesFindsItsChild -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#child, #c, #({#activity, "work"}), #{}}, {#result, #c, #infinity})
+    childId := self onlyChild
+    self engine awaitActivity: "work"
+    crashed := self engine processOf: "wf-1"
+    crashed kill
+    ScratchCore
+      waitFor: "the parent to start again"
+      until: [(self engine processOf: "wf-1") =/= crashed]
+    self engine open
+    self results: #(childId, #(1)) events: #(#ChildWorkflowStarted, #ChildWorkflowCompleted)
+    self assert: (self engine attemptsOf: "work") equals: 1
+
+  // The child closes at some moment around the crash of its parent.
+  testARaceBetweenAParentsCrashAndItsChildsClose -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    ids do: [:id | self engine run: id steps: self childAndResult]
+    ids eachWithIndex: [:id :n |
+      (1 to: n) do: [:_ | self engine core getExecution: id]
+      (self engine processOfOrNil: id) ifNotNil: [:process | process kill]
+    ]
+    ids do: [:id |
+      record := self engine await: id
+      self assert: record status equals: #completed
+      childId := (self engine childIdsOf: id) first
+      self
+        assert: record result
+        equals: #(childId, #(nil))
+      self
+        assert: (self engine typesOf: id)
+        equals: #(
+          #WorkflowStarted, #ChildWorkflowStarted, #ChildWorkflowCompleted, #WorkflowCompleted
+        )
+      self
+        assert: (self engine typesOf: childId)
+        equals: #(#WorkflowStarted, #TimerStarted, #TimerFired, #WorkflowCompleted)
+      self
+        assert: (self engine replayedOutcomeOf: id)
+        equals: (self engine outcomeOf: id)
+    ]
+
+  // The old code got the signal and the close at its wait for the child.
+  testAVersionPointThatIsNotRecordedLeavesTheCloseToTheWait -> Nil =>
+    self
+      givenParent: #(
+        {#on, "a", #x},
+        {#child, #c, #(), #{}},
+        {#version, "new", 2, 2},
+        {#result, #c, #infinity},
+        {#get, #x},
+        {#sleep, 1}
+      )
+      after: #(
+        self childStarted: #() policy: #terminate,
+        ScratchStore event: #SignalReceived payload: #{#signalName => "a", #payload => 1},
+        ScratchStore
+          event: #ChildWorkflowCompleted
+          payload: #{#childWorkflowId => self childId, #result => 7},
+        ScratchStore event: #TimerStarted payload: #{#duration => 1, #fireAt => 1}
+      )
+    self resume: "wf-1"
+    self assert: (self resultOf: "wf-1") equals: #(nil, self childId, 0, 7, #(1), nil)
+
+  testAnotherChildClassSuspends -> Nil =>
+    self
+      givenParent: #({#childOf, PassthroughWorkflow, #run:, #(1)})
+      after: #(
+        self childStarted: #() policy: #terminate,
+        ScratchStore
+          event: #ChildWorkflowCompleted
+          payload: #{#childWorkflowId => self childId, #result => 1}
+      )
+    self resume: "wf-1"
+    reason := (self engine await: "wf-1") suspended ifNil: [""]
+    self assert: (reason includesSubstring: "event 2: recorded child workflow ScriptedWorkflow, but the workflow code asked for child workflow PassthroughWorkflow"
+    )
+    self assert: self store workflowIds equals: #("wf-1")
+
+  // === The close policy after a crash (review case 4) ===
+  closing: type :: Symbol -> ExduraEvent =>
+    ScratchStore event: type payload: #{}
+
+  // The parent's closing event is on disk, but no message was sent.
+  testAChildFindsThatItsParentHasClosed -> Nil =>
+    #(
+      {#terminate, #WorkflowCompleted, #failed},
+      {#terminate, #WorkflowFailed, #failed},
+      {#terminate, #WorkflowCancelled, #cancelled},
+      {#requestCancel, #WorkflowCompleted, #cancelled},
+      {#abandon, #WorkflowCancelled, #completed}
+    )
+      eachWithIndex: [:case :n |
+        {policy, closing, expected} := case
+        parentId := "wf-{n}"
+        token := WorkflowId newRunToken
+        childId := "{token}#2"
+        self engine
+          write: parentId
+          history: #(
+            self started: parentId steps: #() token: token parent: nil policy: nil,
+            self closing: closing
+          )
+        self engine
+          write: childId
+          history: #(
+            self
+              started: childId
+              steps: #({#sleep, 1})
+              token: WorkflowId newRunToken
+              parent: parentId
+              policy: policy
+          )
+        self engine restart
+        self resume: childId
+        self assert: (self engine await: childId) status equals: expected
+      ]
+
+  testAnotherRunOfTheParentMeansThatItsOwnHasClosed -> Nil =>
+    self engine
+      write: "wf-1"
+      history: #(
+        self started: "wf-1" steps: #() token: WorkflowId newRunToken parent: nil policy: nil
+      )
+    self givenChild: #({#sleep, 1}) policy: #terminate after: #()
+    self engine restart
+    self resume: self childId
+    record := self engine await: self childId
+    self assert: record status equals: #failed
+    self assert: record error equals: "Parent workflow closed"
+
+  testAChildWhoseParentStillRunsGoesOn -> Nil =>
+    self givenParent: self childAndResult after: #(self childStarted: #() policy: #terminate)
+    self givenChild: #({#sleep, 1}) policy: #terminate after: #()
+    self engine restart
+    self resume: self childId
+    self assert: (self engine await: self childId) status equals: #completed
+    self resume: "wf-1"
+    self results: #(self childId, #(nil)) events: #(#ChildWorkflowStarted, #ChildWorkflowCompleted)
+
+  // The parent closed before the child's process was there to be told.
+  testAChildThatStartsAfterItsParentClosedIsTerminated -> Nil =>
+    self
+      givenParent: #()
+      after: #(self childStarted: #() policy: #terminate, self closing: #WorkflowCompleted)
+    self engine restart
+    self engine core registry startChild: (ExecutionRecord new: #{
+      #workflowId => self childId,
+      #workflowType => "ScriptedWorkflow",
+      #args => #((self engine script: #({#signal, "never", #infinity}))),
+      #parentWorkflowId => "wf-1",
+      #parentClosePolicy => #terminate
+    }
+    )
+    self assert: (self engine await: self childId) error equals: "Parent workflow closed"
+    self assert: (self engine typesOf: self childId) equals: #(#WorkflowStarted, #WorkflowFailed)
+
+  // The check comes before the replay, which would suspend this child.
+  testAChildThatWouldBeSuspendedIsTerminated -> Nil =>
+    self
+      givenParent: #()
+      after: #(self childStarted: #() policy: #terminate, self closing: #WorkflowCompleted)
+    self
+      givenChild: #({#now})
+      policy: #terminate
+      after: #(ScratchStore event: #TimerStarted payload: #{#duration => 5, #fireAt => 5})
+    self engine restart
+    self resume: self childId
+    record := self engine await: self childId
+    self assert: record suspended isNil
+    self
+      assert: record status
+      equals: #failed
+    self
+      assert: (self engine typesOf: self childId)
+      equals: #(#WorkflowStarted, #TimerStarted, #WorkflowFailed)
+
+  // A process that died after the closing event is started again.
+  testAParentsProcessAppliesThePolicyAfterItsCrash -> Nil =>
+    // The engine has not read these files, so the child sees no parent yet.
+    self givenChild: #({#activity, "work"}) policy: #terminate after: #()
+    self
+      givenParent: #()
+      after: #(self childStarted: #() policy: #terminate, self closing: #WorkflowCancelled)
+    self resume: self childId
+    self engine awaitActivity: "work"
+    self resume: "wf-1"
+    self terminated: self childId as: #WorkflowCancelled
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ChildWorkflowStarted, #WorkflowCancelled)
+
+  // The parents close and their processes are killed, at any moment.
+  testAPolicyIsAppliedHoweverTheParentCrashes -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    ids do: [:id |
+      child := {#child, #c, #({#signal, "never", #infinity}), #{}}
+      self engine run: id steps: #(child, child, {#sleep, 2})
+    ]
+    ids eachWithIndex: [:id :n |
+      (1 to: n) do: [:_ | self engine core getExecution: id]
+      (self engine processOfOrNil: id) ifNotNil: [:process | process kill]
+    ]
+    ids do: [:id |
+      self assert: (self engine await: id) status equals: #completed
+      children := self engine childIdsOf: id
+      self assert: children size equals: 2
+      children do: [:childId |
+        self assert: (self engine await: childId) error equals: "Parent workflow closed"
+        self assert: (self engine typesOf: childId) equals: #(#WorkflowStarted, #WorkflowFailed)
+      ]
+    ]
