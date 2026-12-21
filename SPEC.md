@@ -353,9 +353,15 @@ An event has `eventId` (1-based position in its history), `eventType`, `timestam
 command when other events lie between them.
 
 A history ends with exactly one closing event: `WorkflowCompleted`, `WorkflowFailed`,
-`WorkflowCancelled` or `WorkflowContinuedAsNew`. Nothing is appended after it: an input that
-reaches an execution's process after it has closed, such as a late activity result or a
-terminate message, is discarded.
+`WorkflowCancelled` or `WorkflowContinuedAsNew`. Nothing is appended after it. An input that
+reaches an execution's process after the body has returned or the execution has closed is
+not recorded:
+
+- a signal or cancel request, whose sender is waiting for an answer, is answered with the
+  same structured "not running" error as §4.5 rule 4, so the sender never hangs and is never
+  told the input was recorded;
+- an input with no one waiting for it, such as a late activity result, a child's closing
+  message or a terminate message, is discarded silently.
 
 ### 5.2 Who writes, and when
 
@@ -402,12 +408,18 @@ Replay appends nothing. Replaying a closed history leaves it unchanged.
 
 ### 6.2 Resuming a step that was in flight
 
-| The history ends after | On resume |
+The step in flight is the one whose command event is the last in the history with no result
+event. Input events recorded after it, such as a `SignalReceived` that arrived while an
+activity was parked, do not change which row applies. They are delivered again, in order, as
+the step resumes. If one of them is `CancelRequested`, the step raises `CancellationError`
+instead of resuming, as it would have live.
+
+| The step in flight is | On resume |
 |---|---|
 | `ActivityScheduled` | the activity is dispatched again, from attempt 1 |
 | `TimerStarted` | the timer is armed for `fireAt`, or fires at once if that has passed |
 | `WaitStarted` | the wait continues until `deadline` |
-| a wait with no deadline | the wait continues |
+| none (every command has its result) | the body runs on; if it is in a wait with no deadline, the wait continues |
 | `ChildWorkflowStarted` | the parent reconciles with the child (§4.7): if the child has no execution record, the parent starts it with the recorded type and arguments; if the child has closed, its closing event is delivered as an input; otherwise the parent waits for the child's message, and the child resumes from its own history |
 
 At node start every execution whose record is `#running` is resumed this way
@@ -442,7 +454,12 @@ and what the code asked for. The execution closes `failed`.
   process; a step that must wait is parked and answered when its result is delivered. That
   call has no time limit.
 - **Activity workers** are supervised processes that report an outcome by message. A pool
-  admits at most `#maxConcurrentActivities` at once.
+  admits at most `#maxConcurrentActivities` at once. A worker is linked to the execution
+  process that dispatched it, so when that process dies its workers die with it. Each dispatch
+  also carries a token that is unique to that dispatch, and the worker's outcome carries it
+  back. The execution process accepts an outcome only if its token matches the step's current
+  dispatch, and discards any other outcome. A stale attempt therefore never completes a step,
+  not even one with the same `commandId`.
 - **Timers, deadlines and retry backoff** are messages scheduled for a later time.
 - **A registry** maps workflow ids to execution processes. It starts executions, lists them
   and routes signals, queries and cancel requests. It never waits on an execution.
@@ -502,8 +519,11 @@ POST   /api/v1/workflows/:id/cancel         cancel
 - Execution records are stored so that `list:` and `getExecution:` are correct after a
   restart.
 - An append is on disk before the call that caused it answers.
-- A file that cannot be read to its end is an error reported with the workflow id; the
-  readable prefix is not used silently.
+- A torn final record, one that a crash cut off part-way through its append, is an append
+  that was never acknowledged. The file is truncated back to the last complete event, the
+  truncation is logged with the workflow id, and the execution resumes from what is left.
+- Any other record that cannot be read, including a damaged record before the last one, is an
+  error reported with the workflow id. The readable prefix is not used silently.
 - Continue-as-new must leave the file holding only the new run's events, so a restart does
   not replay the old run.
 
