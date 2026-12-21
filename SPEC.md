@@ -268,17 +268,19 @@ execution with that id can only be this run's child, because the id contains the
 The parent never raises "already running" for its own child, and never restarts a child that
 has a history.
 
-A child reports its close to its parent by message. That message is lost if the parent's
-process is down, so the message is never the only route to the result. Before the parent waits
-on a child, at its start and on every resume (§6.2), it registers with the registry as the
-child's parent and then reads the child's execution record. If the record says the child has
-closed, the parent delivers the child's closing event as an input, as if the message had
-arrived. A child that closes after that read notifies the parent by message, addressed by the
+A child reports its close to its parent by message. That message is lost if the parent's process
+is down, so the message is never the only route to the result. Before the parent waits on a
+child, at its start and on every resume (§6.2), it registers with the registry as the child's
+parent and then reads the child's execution record. If the record says the child has closed, the
+parent delivers the child's closing event as an input, as if the message had arrived. A child
+closed by a `.cancelled` marker (§6.3) has no closing event in its history. For that child the
+parent builds a `ChildWorkflowFailed` from the record, with the error "Child workflow
+cancelled". A child that closes after that read notifies the parent by message, addressed by the
 parent's workflow id. The parent accepts a child's closing input only if this run's history
 holds a `ChildWorkflowStarted` with that `childWorkflowId` and no closing event for it yet. It
-discards any other closing input silently (§5.1): a second one for the same child, or one from
-a child of an earlier run or an earlier execution under the same id, such as an `#abandon`ed
-child that outlived a continue-as-new.
+discards any other closing input silently (§5.1): a second one for the same child, or one from a
+child of an earlier run or an earlier execution under the same id, such as an `#abandon`ed child
+that outlived a continue-as-new.
 
 `#parentClosePolicy` says what happens to a child still running when its parent closes:
 
@@ -446,7 +448,9 @@ recorded is delivered, that input is never acted on, live or on replay. The one 
 Each execution has a record: `workflowId`, `workflowType`, `args`, `runToken`, `status`
 (`#running`, `#completed`, `#failed`, `#cancelled`), `suspended` (the reason, or `nil`;
 §6.3), `result`, `error`, `parentWorkflowId`, `startedAt`, `closedAt`. Records are held in
-memory only. They are a view of the histories, never a second store. At node start the event
+memory only. They are a view of the histories, never a second store. There is one exception,
+the `.cancelled` marker (§6.3). It closes an execution whose history cannot be appended to,
+and a record built for that execution is `#cancelled`. At node start the event
 store reads every history and builds each record from it
 ([BT-6648](https://linear.app/beamtalk/issue/BT-6648)), so `list:` and `getExecution:` are
 correct after a restart. The registry owns the table of records. If the registry restarts, it
@@ -500,17 +504,17 @@ parent starts it with the recorded id, type and arguments. If the child has clos
 delivers its closing event as an input. Otherwise the parent waits for the child's message,
 and the child resumes from its own history.
 
-Node start runs in this order. First, every history file is read (§9), and a file left with
-no complete frame is deleted. Second, every history whose last event is
-`WorkflowContinuedAsNew` is a continue-as-new whose swap (§9) did not finish. The engine
-finishes each one, starting the new run from the event's `args` with a fresh run token,
-before anything is resumed. Third, the records are built (§5.3), so every record carries its
-current run's token. Fourth, every execution whose history has no closing event is resumed
-this way ([BT-6647](https://linear.app/beamtalk/issue/BT-6647)). Because the swaps finish
-first, a child that checks its parent at resume (§4.7) always sees the parent's current run
-token, and a parent run that ended in a continue-as-new is seen as closed. An execution whose
-class cannot be found, or whose history cannot be read, is suspended (§6.3) and reported by
-workflow id. It is never dropped or closed silently.
+Node start runs in this order. First, every history file is read (§9), and a file left with no
+complete frame is deleted. `.cancelled` markers are read alongside the histories. Second, every
+history whose last event is `WorkflowContinuedAsNew` is a continue-as-new whose swap (§9) did
+not finish. The engine finishes each one, starting the new run from the event's `args` with a
+fresh run token, before anything is resumed. Third, the records are built (§5.3), so every
+record carries its current run's token. Fourth, every execution whose history has no closing
+event is resumed this way ([BT-6647](https://linear.app/beamtalk/issue/BT-6647)). Because the
+swaps finish first, a child that checks its parent at resume (§4.7) always sees the parent's
+current run token, and a parent run that ended in a continue-as-new is seen as closed. An
+execution whose class cannot be found, or whose history cannot be read, is suspended (§6.3) and
+reported by workflow id. It is never dropped or closed silently.
 
 ### 6.3 Matching
 
@@ -552,7 +556,10 @@ history stays unreadable, is ended. Nothing can be appended to an unreadable his
 close is recorded in a marker file, `<name>.cancelled` beside it. The marker is written to a
 temporary file, fsynced, renamed, and followed by a directory fsync. At node start, and
 whenever records are rebuilt, an execution with that marker is `#cancelled`. It is neither
-resumed nor suspended, and its children's close policy is not applied again.
+resumed nor suspended. The engine sends the close-policy messages after the marker is durable.
+A child that misses them, because of a crash in between, closes itself when it next resumes.
+It sees its parent's record as `#cancelled` (§4.7), so the policy is never applied twice and
+never skipped.
 
 ## 7. Runtime structure
 
@@ -653,7 +660,8 @@ start of a fragment, so it is sent as `%23`.
   and a 4-byte CRC32 of the ETF bytes. All three fields are big-endian.
 - `<name>` is the workflow id. Caller-chosen ids are at most 200 ASCII characters, and child
   ids are at most about 45, so every name stays under the 255-byte file name limit, even with
-  `.etf.torn` or `.etf.new` added.
+  `.etf.torn`, `.etf.new` or `.cancelled` added. The `.cancelled` marker (§6.3) is the only
+  status that an execution keeps on disk outside its history.
 - **Failure model.** An append is written and fsynced before the call that caused it
   answers. Each input is appended, with its own fsync, when it arrives (§5.2). Events that one
   message produces together share one write and one fsync. Creating or renaming a file is
