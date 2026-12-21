@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// Run on a second, freshly started node to open an `EventStore` over a data
-/// directory another node wrote.
+/// directory another node wrote. The test stops that whole node, so no method
+/// stops its store. No method sends to `self`: the test calls the compiled
+/// class methods directly, with no class object to send to.
 typed Object subclass: FreshNodeReader
 
   /// Reload `dataDir` with a new store and answer the history of
@@ -10,8 +12,23 @@ typed Object subclass: FreshNodeReader
   ///
   ///   FreshNodeReader read: "data" workflowId: "wf-1"   // => #(ExduraEvent(1: ...))
   class read: dataDir :: String workflowId: workflowId :: String -> List(ExduraEvent) =>
-    store := EventStore spawnWith: #{#dataDir => dataDir}
-    events := store readEvents: workflowId fromSeq: 1
-    store destroy
-    store stop
-    events
+    (EventStore spawnWith: #{#dataDir => dataDir}) readEvents: workflowId fromSeq: 1
+
+  /// Reload `dataDir` and answer the execution record of `workflowId`.
+  ///
+  ///   FreshNodeReader record: "data" workflowId: "wf-1"
+  class record: dataDir :: String workflowId: workflowId :: String -> WorkflowExecution | Nil =>
+    (EventStore spawnWith: #{#dataDir => dataDir}) getExecution: workflowId
+
+  /// Reload `dataDir` and answer the snapshot of `workflowId`, with the
+  /// events after it.
+  ///
+  ///   FreshNodeReader snapshot: "data" workflowId: "wf-1"
+  class snapshot: dataDir :: String workflowId: workflowId :: String -> SnapshotResult | Nil =>
+    (EventStore spawnWith: #{#dataDir => dataDir}) readEventsFromSnapshot: workflowId
+
+  /// Reload `dataDir` and answer the stored HTTP server config.
+  ///
+  ///   FreshNodeReader httpConfig: "data"   // => #{#port => 4100, ...}
+  class httpConfig: dataDir :: String -> Dictionary | Nil =>
+    (EventStore spawnWith: #{#dataDir => dataDir}) getHttpConfig

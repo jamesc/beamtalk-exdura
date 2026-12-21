@@ -17,11 +17,14 @@ typed Value subclass: StoredSnapshot
 
   /// Deserialize an ETF-encoded binary into a StoredSnapshot.
   ///
-  /// Checks the Dynamic return of `Binary deserialize:` at a single
+  /// Checks the Dynamic return of the decode at a single
   /// well-named boundary so callers can work in typed code. Signals an
   /// Error if the binary does not decode to a StoredSnapshot.
+  ///
+  /// Decoded without `safe` mode, so only for files the store wrote itself:
+  /// right after a restart an atom in a snapshot may not exist yet.
   class fromBinary: content :: Binary -> StoredSnapshot =>
-    result := Binary deserialize: content
+    result := (Erlang erlang) binary_to_term: content
     (result isKindOf: StoredSnapshot)
       ifFalse: [Error signal: "snapshot binary does not contain a StoredSnapshot"]
     result

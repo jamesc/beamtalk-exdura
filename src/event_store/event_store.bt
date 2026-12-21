@@ -500,7 +500,9 @@ typed Actor subclass: EventStore
     readResult isError ifTrue: [^nil]
     content := readResult unwrap
     content size =:= 0 ifTrue: [^nil]
-    result := Binary deserialize: content
+    // Not `safe` mode: the file is the store's own, and right after a restart
+    // an atom in it may not exist yet.
+    result := (Erlang erlang) binary_to_term: content
     (result isKindOf: Dictionary) ifFalse: [^nil]
     result
 
