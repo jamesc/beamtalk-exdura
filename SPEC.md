@@ -229,8 +229,9 @@ run's `runToken` (§4.9) and `n` is the event id of the parent's `ChildWorkflowS
 Caller-chosen workflow ids are 1 to 200 characters from `[A-Za-z0-9._-]`, and do not start with
 `.`. `start:` and the HTTP API both reject any other id with a structured error before anything
 is written. Such an id cannot contain `/`, `\`, NUL or `..` as a path component, so it always
-names a file inside `<dataDir>/events/` (§9), and it cannot contain `#`. A child id adds only
-`#` and the hex run token to a valid id, so it is safe as a file name too. No caller-chosen id
+stays inside `<dataDir>/events/` (§9), and it cannot contain `#`. A child id is longer than its
+parent's by at least 35 characters per level of nesting, so it is not used as a file name when
+it is long. §9 maps every id to a file name of bounded length. No caller-chosen id
 can equal a child id, and children of different parent runs never share an
 id. This holds across a continue-as-new, where event ids restart at 1, and across a new
 execution started under a closed id (§8). The id is recorded in `ChildWorkflowStarted` and
@@ -238,10 +239,12 @@ read from there on replay. A child has its own history and its own process. Its 
 `parentWorkflowId` names the parent.
 
 Starting a child is idempotent by id. The parent appends `ChildWorkflowStarted`, then starts the
-child with the recorded type and arguments. An execution with that id already exists if its
-record or its history file is present. Its history's `WorkflowStarted` is appended before its
-record is written, so after a crash a history can exist with no record. The record is then
-rebuilt from the history and the child is resumed from it, not started again. An existing
+child with the recorded type and arguments. An execution with that id already exists if it has
+a record, or a history: a history file holding at least one complete frame after a torn tail
+is removed (§9). A history file with no complete frame is deleted and counts as no execution,
+so the parent starts the child. Its history's `WorkflowStarted` is appended before its record
+is written, so after a crash a history can exist with no record. The record is then rebuilt
+from the history and the child is resumed from it, not started again. An existing
 execution with that id can only be this run's child, because the id contains the run token.
 The parent never raises "already running" for its own child, and never restarts a child that
 has a history.
@@ -405,9 +408,8 @@ Each execution has a record: `workflowId`, `workflowType`, `args`, `status` (`#r
 `#completed`, `#failed`, `#cancelled`, `#continued_as_new`), `result`, `error`,
 `parentWorkflowId`, `startedAt`, `closedAt`. Records survive a restart
 ([BT-6648](https://linear.app/beamtalk/issue/BT-6648)). A record can be rebuilt from its
-history; the history is the source of truth. A record is marked closed only after the closing
-event is on disk, so a record that says closed always has an acknowledged closing event behind
-it.
+history; the history is the source of truth. Whenever the two disagree, the record is
+rebuilt from the history (§9).
 
 ## 6. Replay
 
@@ -445,13 +447,16 @@ Children are reconciled apart from the step in flight. `startChildWorkflow:` doe
 a body can have several children outstanding and be parked on something else. On every resume,
 before the body is answered, the parent reconciles each `ChildWorkflowStarted` in its history
 that has no `ChildWorkflowCompleted` or `ChildWorkflowFailed` (§4.7). If the child has no
-execution, meaning neither a record nor a history file (§4.7), the parent starts it with the
+execution, meaning neither a record nor a history with a complete frame (§4.7), the parent
+starts it with the
 recorded id, type and arguments. If the child has closed, the parent delivers its closing event as an input. Otherwise the parent waits for
 the child's message, and the child resumes from its own history.
 
 At node start every execution whose record is `#running` is resumed this way
-([BT-6647](https://linear.app/beamtalk/issue/BT-6647)). A history file with no record first gets
-a record rebuilt from it. A history whose last event is `WorkflowContinuedAsNew` is a
+([BT-6647](https://linear.app/beamtalk/issue/BT-6647)). Before that, every history file is read
+(§9). A file left with no complete frame is deleted. A record that is missing, or that
+disagrees with its history, is rebuilt from the history, so the set of `#running` records is
+taken from the histories. A history whose last event is `WorkflowContinuedAsNew` is a
 continue-as-new whose swap (§9) did not finish. The engine finishes it: it starts the new run
 from the event's `args` with a fresh run token, and the new run is then resumed like any
 other. An execution whose class cannot be
@@ -552,10 +557,16 @@ start of a fragment, so it is sent as `%23`.
 
 ## 9. Persistence
 
-- One append-only file per execution, `<dataDir>/events/<workflowId>.etf`, holding its events
+- One append-only file per execution, `<dataDir>/events/<name>.etf`, holding its events
   in order. Each event is one frame, made of a 12-byte header and then the ETF bytes. The
   header holds a 4-byte big-endian length of the ETF bytes, a 4-byte CRC32 of that length,
   and a 4-byte CRC32 of the ETF bytes. All three fields are big-endian.
+- `<name>` is the workflow id when the id is at most 200 bytes. Every caller-chosen id is that
+  short, and so are v0.2.0's file names. A longer id, such as a deeply nested child id, maps to
+  `#` followed by the 64 hex characters of the id's SHA-256. No caller-chosen id starts with
+  `#`, so the two kinds of name never collide. Every name, with `.etf.torn` or `.etf.new` added,
+  stays well under the 255-byte file name limit. Nesting depth is therefore unlimited. The full
+  id is in the history's `WorkflowStarted`, so it is never recovered from the file name.
 - Execution records are stored so that `list:` and `getExecution:` are correct after a
   restart.
 - An append is on disk before the call that caused it answers.
@@ -563,7 +574,7 @@ start of a fragment, so it is sent as `%23`.
   the file ends inside its 12-byte header, or its header checks out against its length CRC
   and the length runs past the end of the file. Only a crash part-way through an append leaves
   one, and that append was never acknowledged. The cut-off bytes are moved to
-  `<workflowId>.etf.torn` rather than discarded, the file is truncated to the last complete
+  `<name>.etf.torn` rather than discarded, the file is truncated to the last complete
   frame, the truncation is logged with the workflow id, and the execution resumes from what is
   left.
 - Any other frame that cannot be read is an error reported with the workflow id, and the
@@ -573,14 +584,16 @@ start of a fragment, so it is sent as `%23`.
   the file, the last frame included. A complete
   but corrupt closing event is therefore never truncated away, and a closed execution is never
   reopened.
-- If the execution record says closed but the history, after any truncation, has no closing
-  event, the two disagree in a way that §5.3's write order rules out. The execution is reported
-  under the rule in §6.2 and not resumed. A record that says `#running` over a closed history is
-  rebuilt from the history.
+- When an execution record and its history disagree in either direction, the record is rebuilt
+  from the history, which is the source of truth. A record that says closed over a history with
+  no closing event is one case. A crash between the rename and the record update of a swap
+  (below) leaves exactly that. A record that says `#running` over a closed history is the
+  other. The execution is then handled by what the history says: it is resumed if open, and
+  left as it is if closed.
 - Continue-as-new must leave the file holding only the new run's events, so a restart does
   not replay the old run. The swap is atomic, and runs in four steps. First,
   `WorkflowContinuedAsNew` is appended to the old file. Second, the new run's `WorkflowStarted`
-  is written to `<workflowId>.etf.new` and synced. Third, that file is renamed over the old one
+  is written to `<name>.etf.new` and synced. Third, that file is renamed over the old one
   and the directory is synced. Fourth, the record is updated. A crash leaves either the old run's
   file, ending in `WorkflowContinuedAsNew`, which node start finishes (§6.2), or the new run's
   file. A leftover `.etf.new` is deleted at node start. Starting a closed id again (§8) uses the
