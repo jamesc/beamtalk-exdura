@@ -639,6 +639,10 @@ typed Actor subclass: WorkflowEngine
     wfType := workflowClass name asString
     policy := options at: #parentClosePolicy ifAbsent: [#terminate]
 
+    // Reject a child id createExecution would refuse before the parent's
+    // history or maps change, so a failure leaves the parent untouched.
+    self eventStore requireNewExecutionId: childWorkflowId
+
     // Record ChildWorkflowStarted event in parent's history
     startedEvent := ExduraEvent new: #{
       #eventType => #ChildWorkflowStarted,
