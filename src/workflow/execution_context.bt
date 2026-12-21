@@ -175,6 +175,9 @@ typed Value subclass: ExecutionContext
   /// the version point was in the code. If the recorded version is above
   /// `maxVersion`, newer code wrote it, and the execution is suspended.
   ///
+  /// Signals and a cancel request that wait are not delivered here, but at
+  /// the next step.
+  ///
   /// Raises, and records nothing, unless `1 <= defaultVersion <= maxVersion`.
   ///
   ///   v := ctx version: "payment-flow" defaultVersion: 2 maxVersion: 2

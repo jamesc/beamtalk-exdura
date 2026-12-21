@@ -214,35 +214,81 @@ typed TestCase subclass: ExecutionValueTest
     self assert: (self resultOf: "wf-1") equals: #(nil, 0, nil, nil, #(1, 2))
     self replaysTheSame
 
-  testAPointThatIsRecordedDeliversSignals -> Nil =>
+  testAPointThatIsRecordedDeliversNoSignals -> Nil =>
     self engine
       run: "wf-1"
-      steps: #({#on, "a", #x}, {#hold, "a"}, {#version, "pay", 2, 2}, {#get, #x}, {#sleep, 1})
+      steps: #(
+        {#on, "a", #x},
+        {#hold, "a"},
+        {#version, "pay", 2, 2},
+        {#get, #x},
+        {#sleep, 1},
+        {#get, #x}
+      )
     self engine awaitHold: "a"
     self engine core signal: "wf-1" name: "a" payload: 1
     self engine release: "a"
-    self assert: (self resultOf: "wf-1") equals: #(nil, #held, 2, #(1), nil)
+    self assert: (self resultOf: "wf-1") equals: #(nil, #held, 2, nil, nil, #(1))
     self replaysTheSame
 
-  // The error kept the point from being recorded, and cleanup steps follow it.
-  testACancelThatAPointRaisedIsRaisedAgain -> Nil =>
-    self engine run: "wf-1" steps: #({#hold, "a"}, {#version, "pay", 2, 2}, {#sleep, 1})
+  // The first sleep raises, and the second one is cleanup.
+  testACancelBeforeAPointIsRaisedByTheNextStep -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#hold, "a"}, {#version, "pay", 2, 2}, {#sleep, 1}, {#sleep, 1})
     self engine awaitHold: "a"
     self engine core cancel: "wf-1"
     self engine release: "a"
+    self assert: (self engine await: "wf-1") status equals: #cancelled
+    self assert: (self engine typesOf: "wf-1") equals: self cancelledAtThePoint
+    self replaysTheSame
+
+  // Old code can have passed these points already, but no command shows it.
+  testPointsAfterTheLastCommandAreRecorded -> Nil =>
+    record := self engine
+      resume: "wf-1"
+      steps: #({#version, "p", 2, 2}, {#signal, "a", #infinity}, {#version, "q", 2, 2}, {#sleep, 1})
+      after: #(self signal: "a" payload: 1, self signal: "b" payload: 2)
+    self assert: record result equals: #(2, 1, 2, nil)
+    self replaysTheSame
+
+  testACrashBetweenACancelAndAPoint -> Nil =>
+    record := self engine
+      resume: "wf-1"
+      steps: #({#version, "pay", 2, 2}, {#sleep, 1}, {#sleep, 1})
+      after: #(ScratchStore event: #CancelRequested payload: #{})
+    self assert: record status equals: #cancelled
+    self assert: (self engine typesOf: "wf-1") equals: self cancelledAtThePoint
+    self replaysTheSame
+
+  cancelledAtThePoint -> List(Symbol) =>
+    #(
+      #WorkflowStarted, #CancelRequested, #VersionMarker, #TimerStarted, #TimerFired,
+      #WorkflowCancelled
+    )
+
+  // The old code got the cancel at its first sleep, and so does the new code.
+  testACancelBeforeAPointThatIsNotRecorded -> Nil =>
+    cancel := ScratchStore event: #CancelRequested payload: #{}
+    record := self engine
+      resume: "wf-1"
+      steps: #({#version, "pay", 2, 2}, {#sleep, 1}, {#sleep, 1})
+      after: ((self slept: 3) addFirst: cancel)
+    self assert: record suspended isNil
     self
-      assert: (self engine await: "wf-1") status
+      assert: record status
       equals: #cancelled
     self
       assert: (self engine typesOf: "wf-1")
       equals: #(#WorkflowStarted, #CancelRequested, #TimerStarted, #TimerFired, #WorkflowCancelled)
-    self replaysTheSame
 
-  testAHandlerErrorThatAPointRaisedIsRaisedAgain -> Nil =>
+  testAHandlerErrorIsRaisedByTheStepAfterAPoint -> Nil =>
     steps := #(
       {#on, "a", #x},
       {#hold, "a"},
       {#version, "pay", 2, 2},
+      {#get, #x},
+      {#sleep, 1},
       {#get, #x},
       {#sleep, 1},
       {#get, #x}
@@ -251,7 +297,9 @@ typed TestCase subclass: ExecutionValueTest
     self engine awaitHold: "a"
     #(1, #bad, 2) do: [:payload | self engine core signal: "wf-1" name: "a" payload: payload]
     self engine release: "a"
-    #[_, _, raised, before, _, after] := (self resultOf: "wf-1") asArray
+    #[_, _, version, atPoint, raised, before, _, after] := (self resultOf: "wf-1") asArray
+    self assert: version equals: 2
+    self assert: atPoint isNil
     {tag, _, message} := raised
     self assert: tag equals: #raised
     self assert: message equals: "bad payload"
@@ -291,4 +339,56 @@ typed TestCase subclass: ExecutionValueTest
     ids do: [:id |
       self assert: (self engine await: id) status equals: #cancelled
       self assert: (self engine replayedOutcomeOf: id) equals: (self engine outcomeOf: id)
+    ]
+
+  // The histories are those of code without points. Code with a point before
+  // each step must replay every one of them to the same end.
+  // The bad signal and the cancel can each end one sleep. A third one always
+  // leaves an event, so no point lies after the end of a history.
+  testPointsAddedToOldCodeChangeNoHistory -> Nil =>
+    point := {#version, "p", 2, 2}
+    old := #(
+      {#on, "a", #x},
+      {#now},
+      {#get, #x},
+      {#random},
+      {#get, #x},
+      {#sleep, 0},
+      {#get, #x},
+      {#signal, "stop", #infinity},
+      {#get, #x},
+      {#sleep, 0},
+      {#sleep, 0},
+      {#sleep, 0}
+    )
+    steps := old inject: #() into: [:all :step | (all add: point) add: step]
+    ids := (1 to: 40) asList collect: [:n | "wf-{n}"]
+    ids do: [:id | self engine run: id steps: old]
+    ids eachWithIndex: [:id :n |
+      self engine core signal: id name: "a" payload: 1
+      (1 to: n) do: [:_ | self engine core getExecution: id]
+      ScratchStore reasonFrom: [self engine core signal: id name: "a" payload: #bad]
+      n isEven ifTrue: [self engine core cancel: id]
+      // The cancel may have closed it already.
+      ScratchStore reasonFrom: [self engine core signal: id name: "a" payload: 2]
+      ScratchStore reasonFrom: [self engine core signal: id name: "stop" payload: 3]
+    ]
+    ids eachWithIndex: [:id :n |
+      record := self engine await: id
+      self assert: record status equals: (n isEven ifTrue: [#cancelled] ifFalse: [#completed])
+      history := self engine history: id
+      replayed := self engine
+        resume: "{id}-new"
+        steps: steps
+        after: (history rest take: history size - 2)
+      self assert: replayed suspended isNil
+      self assert: replayed status equals: record status
+      self assert: (self engine typesOf: "{id}-new") equals: (self engine typesOf: id)
+      n isEven ifFalse: [
+        answers :: List := replayed result
+        expected :: List := record result
+        self
+          assert: answers
+          equals: (expected inject: #() into: [:all :a :: Object | (all add: 0) add: a])
+      ]
     ]
