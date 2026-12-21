@@ -157,7 +157,7 @@ typed Actor subclass: EventStore
     backup := self corruptCopyPath: path
     copied := File writeBinary: backup contents: content
     copied isError ifTrue: [
-      Logger warning: "exdura: could not copy damaged event file {path} to {backup}; leaving it unrepaired"
+      Logger warning: "exdura: could not copy damaged event file {path} to {backup}; leaving it unrepaired, so later appends for that workflow are not durable"
       ^nil
     ]
     [
@@ -224,6 +224,21 @@ typed Actor subclass: EventStore
 
   // --- Execution CRUD ---
 
+  /// Raise unless `createExecution:` would accept `workflowId`: it must be a
+  /// safe file name and not already taken. Stores nothing, so a caller can
+  /// reject a bad id before it changes any other state.
+  ///
+  /// ## Examples
+  /// ```beamtalk
+  /// store requireNewExecutionId: "wf-1"    // => nil
+  /// store requireNewExecutionId: "a/b"     // raises: Invalid workflowId "a/b"...
+  /// ```
+  requireNewExecutionId: workflowId :: String -> Nil =>
+    self requireSafeWorkflowId: workflowId
+    (self.executions includesKey: workflowId)
+      ifTrue: [self error: "Execution already exists: {workflowId}"]
+    nil
+
   /// Store a new workflow execution. Raises if workflowId already exists.
   ///
   /// ## Examples
@@ -232,8 +247,7 @@ typed Actor subclass: EventStore
   /// ```
   createExecution: execution :: WorkflowExecution -> WorkflowExecution =>
     wfId := execution workflowId
-    self requireSafeWorkflowId: wfId
-    (self.executions includesKey: wfId) ifTrue: [self error: "Execution already exists: {wfId}"]
+    self requireNewExecutionId: wfId
     self persistExecution: execution
     self.executions at: wfId put: execution
     execution

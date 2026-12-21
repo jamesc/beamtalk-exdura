@@ -196,3 +196,60 @@ TestCase subclass: ChildWorkflowTest
     completedEvents := parentEvents select: [:e | e eventType =:= #ChildWorkflowCompleted]
     self assert: completedEvents size equals: 1
     self assert: ((completedEvents at: 1) payload at: #result) equals: 6
+
+  // === A rejected child id leaves the parent untouched ===
+
+  /// Give `parentId` a started history so a rejected child has something to leave alone.
+  seedParent: parentId :: String -> List =>
+    self.store createExecution: (WorkflowExecution new: #{
+      #workflowId => parentId,
+      #runId => parentId,
+      #workflowType => "SingleChildParent",
+      #status => #running
+    }
+    )
+    self.store
+      appendEvents: parentId
+      events: #(
+        ExduraEvent new: #{#eventType => #WorkflowStarted, #timestamp => 1, #payload => #{}}
+      )
+
+  testUnsafeChildIdRaisesAndLeavesParentUnchanged =>
+    self seedParent: "parent-bad-child"
+    before := self.store readEvents: "parent-bad-child" fromSeq: 1
+    self
+      should: [
+        self.engine
+          startChildWorkflow: ChildDoubler
+          id: "bad/child"
+          args: #(1)
+          parentWorkflowId: "parent-bad-child"
+          options: #{}
+      ]
+      raise: #user_error
+    self assert: (self.store readEvents: "parent-bad-child" fromSeq: 1) equals: before
+    self assert: (self.engine getChildWorkflows: "parent-bad-child") equals: #()
+    self assert: (self.store getExecution: "bad/child") isNil
+
+  testDuplicateChildIdRaisesAndLeavesParentUnchanged =>
+    self seedParent: "parent-dup-child"
+    self.store createExecution: (WorkflowExecution new: #{
+      #workflowId => "dup-child",
+      #runId => "dup-child",
+      #workflowType => "ChildDoubler",
+      #status => #running
+    }
+    )
+    before := self.store readEvents: "parent-dup-child" fromSeq: 1
+    self
+      should: [
+        self.engine
+          startChildWorkflow: ChildDoubler
+          id: "dup-child"
+          args: #(1)
+          parentWorkflowId: "parent-dup-child"
+          options: #{}
+      ]
+      raise: #user_error
+    self assert: (self.store readEvents: "parent-dup-child" fromSeq: 1) equals: before
+    self assert: (self.engine getChildWorkflows: "parent-dup-child") equals: #()
