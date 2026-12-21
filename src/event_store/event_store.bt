@@ -359,6 +359,19 @@ typed Actor subclass: EventStore
       nextId := nextId + 1
       e withEventId: nextId
     ]
+    // The old run's snapshot indexes the old history, and the new run
+    // restarts at eventId 1. Drop it before the swap: a snapshot is only an
+    // optimisation, so a crash after this leaves replay starting from event
+    // 1, while a crash after the swap with the snapshot still there would
+    // resume the new run from the old run's state.
+    snapshotPath := self snapshotFilePath: workflowId
+    (File isFile: snapshotPath) ifTrue: [
+      dropped := Erlang file delete: snapshotPath
+      ((dropped isKindOf: Result) and: [dropped isError]) ifTrue: [
+        self error: "Failed to drop the old snapshot of {workflowId}: "
+          ++ (dropped error) printString
+      ]
+    ]
     old := File readBinary: path
     (old isError not and: [old unwrap size > 0]) ifTrue: [
       archive := "{path}.{Time nowMs}-{System uniqueId}.run"
@@ -373,9 +386,6 @@ typed Actor subclass: EventStore
       contents: (EventStore encodeEvents: stamped)
       what: "event file for {workflowId}"
     self.events at: workflowId put: stamped
-    // The old run's snapshot indexes the old history; the new run restarts
-    // at eventId 1, so replaying it against the new history would misalign.
-    [(Erlang file delete: (self snapshotFilePath: workflowId))] on: Error do: [:e | nil]
     stamped
 
   // --- Snapshot persistence ---
