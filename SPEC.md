@@ -138,7 +138,11 @@ cap), `#nonRetryableErrors` (list of error class names that end retrying at once
 An attempt that raises, times out or misses its heartbeat is a failed attempt. A failed
 attempt is retried after the backoff interval if the policy allows. Each failed attempt that
 will be retried is recorded as `ActivityAttemptFailed` with its attempt number and reason, so
-`#maximumAttempts` counts attempts across restarts and the history shows every failure. The
+`#maximumAttempts` counts every recorded failure across restarts and the history shows each
+one. An attempt that is still running when the node dies is not recorded, and it runs again
+under the same number. An activity that brings the node down can therefore be retried without
+limit. Each recorded failure adds one fsynced event, so unlimited retry grows the history for
+as long as it lasts. The
 final outcome is recorded as `ActivityCompleted`, `ActivityFailed`, or `ActivityTimedOut` when
 the last attempt ended by a timeout. A final failure raises an `Error` in the body whose
 message carries the reason. Replay uses `ActivityAttemptFailed` only to count attempts. It is
@@ -255,8 +259,9 @@ child with the recorded type and arguments. An execution with that id already ex
 cases: it is registered with the registry, or it has a history. A history means a history
 file holding at least one complete frame. This check only reads. It never
 repairs or deletes a file, because the file's own execution process may be writing it at that
-moment. Torn tails are repaired, and files with no complete frame deleted, only at node start,
-before any execution process runs (§9). After that repair, an id with no registration and no
+moment. Torn tails are repaired, and files with no complete frame deleted, only while no
+process of that execution runs: at node start, before any execution process starts, and when a
+suspended execution is resumed (§9). After that repair, an id with no registration and no
 history counts as no execution, and the parent starts the child. A child that has a history
 is resumed from it, not started again. An existing
 execution with that id can only be this run's child, because the id contains the run token.
@@ -290,9 +295,17 @@ worker it was waiting for, and appends the child's closing event itself. A child
 already closed ignores the message.
 
 That message can be lost too, for example to a crash right after the parent's closing event.
-So on every resume, a child with a `#terminate` or `#requestCancel` policy reads its parent's
-record. If the parent has closed, the child acts as if the message had arrived. The policy is
-recorded in the child's `WorkflowStarted`.
+So a child with a `#terminate` or `#requestCancel` policy checks its parent on every resume,
+before it replays, so the check runs even for a child that would be suspended (§6.3). The child
+compares its parent's record with the run that started it, whose token is the first part of
+the child's id. The parent run has closed in two cases: the parent's record is closed, or the
+record's `runToken` differs from that token, meaning that run ended in a continue-as-new. In
+either case the child acts as if the message had arrived. The policy is recorded in the child's
+`WorkflowStarted`.
+
+A child's continue-as-new is not a close as far as its parent is concerned. The child sends its
+parent no closing message then. The parent keeps waiting, and receives the outcome of the
+child's final run.
 
 ### 4.8 Cancellation
 
@@ -344,7 +357,7 @@ A version point lets changed code keep replaying histories written by the old co
   and answers it. `defaultVersion` must be at least 1, and a call with a lower value raises.
   `0` is reserved for "this history predates the version point".
 - On replay, if the next command in the history is the marker for this name, it answers the
-  recorded version. A recorded version above `maxVersion` raises `NonDeterminismError`, which
+  recorded version. A recorded version above `maxVersion` is a `NonDeterminismError`, which
   suspends the execution (§6.3): the history was written by newer code.
 - On replay, if the next command in the history is anything else, the history predates this
   version point. It answers `0` and records nothing.
@@ -436,9 +449,12 @@ Each execution has a record: `workflowId`, `workflowType`, `args`, `runToken`, `
 memory only. They are a view of the histories, never a second store. At node start the event
 store reads every history and builds each record from it
 ([BT-6648](https://linear.app/beamtalk/issue/BT-6648)), so `list:` and `getExecution:` are
-correct after a restart. While a node runs, an execution's process updates its record after
-each append that changes it. A record is never written to disk, so it can never disagree with
-a history after a crash.
+correct after a restart. The registry owns the table of records. If the registry restarts, it
+rebuilds the table from the histories. While a node runs, an execution's process updates its
+record after each append that changes it. A restarted execution process first rebuilds its own
+record from its history. That covers a process that crashed between appending its closing
+event and updating the record. If the history is closed, the restarted process answers any
+waiting result handles and stops. A record is never written to disk.
 
 Start-up reads every history, so its cost grows with the number of executions kept. Nothing
 deletes a closed history in v0.3.0.
@@ -508,9 +524,11 @@ writes and the identity fields agree:
 | a wait with a deadline | `kind`, `name` |
 
 Arguments are not compared, so a change that only reorders calls to the same activity is
-not detected (§3). A mismatch, or a body that ends while unconsumed command events
-remain, raises `NonDeterminismError` naming the workflow id, the event id, what was recorded
-and what the code asked for.
+not detected (§3). A mismatch, or a body that ends while unconsumed command events remain, is
+detected by the execution process, not raised in the body. The execution process stops the
+body process at once, so body code never sees the error and a catch-all `on: Error do:` cannot
+swallow it. The engine reports a `NonDeterminismError` naming the workflow id, the event id,
+what was recorded and what the code asked for.
 
 `NonDeterminismError` does not fail the workflow. It **suspends** the execution. Its processes
 stop, nothing is appended, and the error is logged. The execution stays `#running` with its
@@ -519,8 +537,16 @@ code or the deployment that a fix can cure, so the history is kept intact for th
 to replay. The same applies to a workflow class that cannot be found, a history that cannot be
 read (§9), and an execution process that keeps crashing (§7). A suspended execution is
 replayed again by `client resume: workflowId`, after the code is rolled back or fixed, or at
-the next node start. Signals and cancel requests to a suspended execution raise the structured
-"not running" error. A parent waiting on a suspended child keeps waiting.
+the next node start. `resume:` on an execution that is not suspended raises a structured error.
+Of two concurrent `resume:` calls, one resumes and the other gets that error. Signals to a
+suspended execution raise the structured "not running" error. A parent waiting on a suspended
+child keeps waiting.
+
+`cancel:` on a suspended execution closes it without replay. The engine appends
+`CancelRequested` and `WorkflowCancelled`, then applies the close policy to the execution's
+running children (§4.7). That is how an execution whose class is gone for good, or whose
+history stays unreadable, is ended. An unreadable history is closed in the record only, because
+nothing can be appended to it.
 
 ## 7. Runtime structure
 
@@ -607,6 +633,7 @@ GET    /api/v1/workflows/:id/history        event history
 POST   /api/v1/workflows/:id/signal/:name   signal; the body is the payload
 GET    /api/v1/workflows/:id/query/:name    query
 POST   /api/v1/workflows/:id/cancel         cancel
+POST   /api/v1/workflows/:id/resume         resume a suspended execution
 ```
 
 `:id` is percent-encoded. A child id contains `#`, which a URL would otherwise read as the
@@ -622,16 +649,21 @@ start of a fragment, so it is sent as `%23`.
   ids are at most about 45, so every name stays under the 255-byte file name limit, even with
   `.etf.torn` or `.etf.new` added.
 - **Failure model.** An append is written and fsynced before the call that caused it
-  answers. Events produced by one step, such as delivered inputs and the step's own command,
-  share one write and one fsync. Creating or renaming a file is followed by an fsync of
-  `events/`. That covers a crash of the BEAM, a crash of the OS, and power loss on storage that
+  answers. Each input is appended, with its own fsync, when it arrives (§5.2). Events that one
+  message produces together share one write and one fsync. Creating or renaming a file is
+  followed by an fsync of `events/`. That covers a crash of the BEAM, a crash of the OS, and power loss on storage that
   honours fsync. The cost is about one fsync per step, so a body that runs many cheap steps,
   such as many `ctx now` calls, is bound by the disk's fsync rate. OTP has no portable
   directory fsync, and Beamtalk's `File` has no truncate. Both come from Erlang FFI.
+- A write or fsync that fails without a crash, such as ENOSPC, EIO or a failed fsync, is fatal
+  for that execution. Its process stops without appending anything more, the caller gets an
+  error, and the execution is suspended (§6.3). A failed fsync is never retried, because a
+  retry can report success for data the kernel already dropped. Any torn tail it left is
+  repaired when the execution is resumed or at the next node start.
 - A frame is torn only when the file ends before the frame does. That happens in two cases:
   the file ends inside its 12-byte header, or its header checks out against its length CRC
-  and the length runs past the end of the file. Only a crash part-way through an append leaves
-  one, and that append was never acknowledged. The cut-off bytes are moved to
+  and the length runs past the end of the file. Only a crash or a failed write part-way through
+  an append leaves one, and that append was never acknowledged. The cut-off bytes are moved to
   `<name>.etf.torn` rather than discarded, the file is truncated to the last complete
   frame, the truncation is logged with the workflow id, and the execution resumes from what is
   left.
@@ -650,9 +682,12 @@ start of a fragment, so it is sent as `%23`.
   file, ending in `WorkflowContinuedAsNew`, which node start finishes (§6.2), or the new run's
   file. A leftover `.etf.new` is deleted at node start.
 
-v0.3.0 writes `<dataDir>/FORMAT` holding `exdura-3` when it first uses a data directory. A
-data directory that has event files but no `FORMAT` file was written by v0.2.0. `connect:`
-then raises a structured error naming the directory, and touches nothing. v0.2.0 data is not
+v0.3.0 writes `<dataDir>/FORMAT` holding `exdura-3` when it first uses a data directory, and
+before any event file exists. It is written to a temporary file, which is fsynced, renamed
+and followed by a directory fsync. A data directory that has event files but no `FORMAT` file
+was written by v0.2.0. `connect:` then raises a structured error naming the directory, and
+touches nothing. A `FORMAT` file that is empty or holds anything other than `exdura-3` raises
+the same error, naming the value it found. v0.2.0 data is not
 read. To upgrade, let the workflows on v0.2.0 finish, then start v0.3.0 on a new data
 directory.
 
@@ -661,7 +696,7 @@ directory.
 | Error | Raised |
 |---|---|
 | `CancellationError` | in the body, at the step where a cancel request is delivered; in an activity that heartbeats after cancellation |
-| `NonDeterminismError` | replay finds a command that does not match (§6.3); suspends the execution, never fails it |
+| `NonDeterminismError` | never raised in the body. The engine reports it when replay finds a command that does not match (§6.3), and it suspends the execution, never fails it |
 | `WaitTimeoutError` | in the body, when a wait's deadline passes |
 | `Error` with the reason in its message | in the body, when an activity or a child fails; from `handle result`, when the workflow failed |
 
@@ -780,7 +815,7 @@ Still open, not decided by this document:
 
 - **Retention.** Nothing deletes a closed history, so the disk and start-up time grow without
   limit.
-- **Operator controls.** There is no `terminate:` for a stuck execution, and no way to delete
-  one.
+- **Operator controls.** `cancel:` ends a suspended execution (§6.3). There is no `terminate:`
+  for a running one that will not finish, and no way to delete an execution.
 - **Scope cuts.** `#requestCancel` and heartbeats (BT-6653) could be deferred past v0.3.0, if
   the rewrite needs to be smaller.
