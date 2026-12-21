@@ -1,0 +1,29 @@
+/// Workflow that sleeps for a caller-chosen time between two activity calls
+/// (BT-6654).
+///
+/// Used by ReplayPinTest to land a signal while the timer is pending. The
+/// sleep length comes from `#sleepMs` in the input dictionary.
+///
+/// ## Examples
+/// ```beamtalk
+/// engine startWorkflow: SignalledSleepWorkflow id: "wf-1" args: #(#{#input => "a", #sleepMs => 400})
+/// ```
+Workflow subclass: SignalledSleepWorkflow
+
+  /// Run an activity, sleep `#sleepMs`, run a second activity.
+  class run: input :: Object ctx: ctx :: WorkflowContext -> Dictionary =>
+    args :: Dictionary := input match: [
+      d :: Dictionary -> d;
+      _ -> #{#input => input}
+    ]
+    sleepMs := (args at: #sleepMs ifAbsent: [400]) match: [
+      n :: Integer -> n;
+      _ -> 400
+    ]
+    a :: Dictionary := ctx runActivity: CountingActivity method: #doWork: with: #(args)
+    ctx sleep: sleepMs
+    b := ctx
+      runActivity: CountingActivity
+      method: #doWork:
+      with: #(args merge: #{#input => (a at: #result)})
+    #{#first => a, #second => b}

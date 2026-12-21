@@ -1,1201 +1,553 @@
 # Exdura — Durable Workflow Engine Specification
 
-Status: Draft v1 (Beamtalk reference implementation)
-
-Purpose: Define a durable execution engine for long-running workflows on the BEAM, inspired by
-Temporal's programming model but built natively on OTP primitives.
-
-Exdura is first and foremost a **Beamtalk language exercise**. The domain (durable workflows) is
-chosen because it stresses language features that Symphony (the first Beamtalk application) did not:
-deep inheritance hierarchies, actor pools, complex error handling with compensation, ETF
-serialization, dynamic dispatch, and OTP supervision depth. Production readiness is a secondary,
-future goal — v1 prioritizes proving that Beamtalk can express a complex, real-world system
-correctly.
-
-## 1. Problem Statement
-
-Many business processes are long-running, stateful, and must survive failures: order fulfillment,
-CI/CD pipelines, data processing, multi-step integrations, approval flows. These are typically
-implemented as fragile state machines glued together with queues, databases, and retry logic.
-
-Temporal proved that a better abstraction exists: write workflows as ordinary sequential code, and
-let the runtime handle persistence, retries, and failure recovery transparently.
-
-Exdura brings this model to the BEAM. Each workflow is an Actor. Each activity is a supervised task.
-State is persisted as an event log and replayed on recovery. The BEAM provides lightweight processes,
-supervision, distribution, and hot code reload — things Temporal rebuilds from scratch in Go.
-
-Exdura solves four problems:
-
-- It lets developers write complex multi-step business logic as sequential Beamtalk code rather than
-  state machines, callbacks, or queue consumers.
-- It makes workflow state durable — workflows survive process crashes, node restarts, and
-  deployments through event-sourced replay.
-- It provides visibility into running and completed workflows through queries and a searchable
-  history.
-- It handles retries, timeouts, cancellation, and compensation as first-class primitives rather than
-  application-level concerns.
-
-Important boundary:
-
-- Exdura is a workflow runtime, not an application framework.
-- Business logic lives in workflow and activity code, not in Exdura's internals.
-- Exdura does not prescribe how activities communicate with external systems.
-
-## 2. Goals and Non-Goals
-
-### 2.1 Goals
-
-- Execute workflows as durable, replayable Actor processes.
-- Persist workflow state as an append-only event log.
-- Replay event history to recover workflow state after crashes.
-- Execute activities in supervised worker pools with configurable retries and timeouts.
-- Support signals (external events sent to running workflows).
-- Support queries (synchronous reads of workflow state without side effects).
-- Support child workflows with configurable parent-close policies.
-- Support durable timers that survive process restarts.
-- Support saga/compensation patterns for rollback on failure.
-- Provide a client API for starting, signalling, querying, and cancelling workflows.
-- Leverage OTP supervision and hot code reload (for activity classes; workflow classes use
-  versioning — see §6.4).
-- Expose structured observability (logs, metrics, workflow history).
-
-### 2.2 Non-Goals
-
-- Multi-node distribution (v1 targets a single BEAM node; multi-node clustering is future work once
-  Beamtalk's distribution story is proven).
-- Full compatibility with Temporal's gRPC protocol or client libraries.
-- General-purpose job queue (use Oban, Exq, etc.).
-- Prescribing specific persistence backends beyond the defined storage interface.
-- Web UI (v1 targets API and CLI visibility; UI is a future layer).
-
-## 3. System Overview
-
-### 3.1 Core Concepts
-
-#### Workflow
-
-A Workflow is a durable, long-running function that orchestrates Activities and other Workflows.
-Workflows are deterministic — given the same event history, they produce the same sequence of
-commands. Workflows are implemented as Beamtalk Actor subclasses.
-
-A Workflow's code runs in a Workflow Actor process. State mutations are recorded as events. On
-recovery, the runtime replays events to reconstruct the Actor's state without re-executing side
-effects.
-
-#### Activity
-
-An Activity is a single unit of work that may have side effects: calling an API, writing to a
-database, sending an email. Activities are non-deterministic and are executed by Activity Workers.
-Activity results are recorded in the workflow's event history.
-
-Activities are implemented as class methods on Activity classes. They execute in a supervised worker
-pool, separate from the Workflow Actor.
-
-#### Event History
-
-Every workflow has an append-only event log. Events record:
-- Workflow started/completed/failed/cancelled/timed out.
-- Activity scheduled/started/completed/failed/timed out.
-- Timer started/fired/cancelled.
-- Signal received.
-- Child workflow started/completed/failed.
-- Workflow state snapshots (periodic, for replay optimization).
-
-The event history is the source of truth. Workflow code is re-executed against the history during
-replay; activities are not re-executed — their recorded results are returned instead.
-
-#### Task Queue
-
-A named queue that routes workflow tasks and activity tasks to workers. Workers poll task queues for
-work. Multiple workers can listen on the same task queue for load distribution.
-
-#### Signal
-
-An external asynchronous message sent to a running workflow. Signals can carry data and trigger
-state transitions or unblock waiting workflows. Signals are recorded in the event history.
-
-Signals are not delivered directly to the Workflow Actor. They are sent to the Workflow Engine,
-which buffers them and delivers them at **safe points** — between workflow commands (after an
-activity completes, a timer fires, etc.). This avoids the problem of the Workflow Actor being
-blocked in a synchronous call when a signal arrives. See §6.5 for the full delivery model.
-
-#### Query
-
-A synchronous, read-only request to inspect workflow state. Queries are handled by the Workflow
-Engine, not the Workflow Actor directly. The Engine maintains a cached snapshot of each workflow's
-state (updated after each safe point) and evaluates registered query handlers against this snapshot.
-
-This means queries see state as of the last completed workflow command, not the in-progress state.
-Query handlers should be pure — no side effects, no activity calls. This is a convention enforced
-by documentation and testing, not a runtime guarantee (Beamtalk has no purity checking).
-
-#### Timer
-
-A durable delay. `Workflow sleep: duration` creates a timer event in the history. If the workflow
-process crashes and replays, the timer fires at the correct wall-clock time relative to when it was
-originally created.
-
-#### Child Workflow
-
-A workflow started by another workflow. Child workflows have their own event history and can outlive
-or be terminated with their parent, depending on the parent-close policy.
-
-### 3.2 Main Components
-
-1. **Workflow Engine**
-   - Manages workflow lifecycle (create, replay, signal, query, cancel).
-   - Routes tasks to workers via task queues.
-   - Persists events to the Event Store.
-
-2. **Workflow Worker**
-   - Polls a task queue for workflow tasks.
-   - Executes workflow code in a Workflow Actor.
-   - Workflow API methods (`runActivity:with:`, `sleep:`, `startChildWorkflow:`, etc.) are
-     synchronous calls that block the Actor process until a result is available. During replay,
-     these methods return cached results from the event history. See §6.5 for details.
-
-3. **Activity Worker**
-   - Polls a task queue for activity tasks.
-   - Executes activity code in supervised processes.
-   - Reports results (or failures) back to the engine.
-   - Supports heartbeating for long-running activities.
-
-4. **Event Store**
-   - Append-only persistent storage for workflow event histories.
-   - Supports read, append, and snapshot operations.
-   - v1 backend: ETS (in-memory) + append-only file (on-disk), with a pluggable storage interface
-     for future backends (Khepri, PostgreSQL, etc.).
-
-5. **Client**
-   - API for external code to interact with workflows.
-   - Start, signal, query, cancel, and list workflows.
-   - Synchronous (wait for result) and asynchronous (fire-and-forget) modes.
-
-6. **Scheduler** (optional)
-   - Cron-like scheduling for recurring workflows.
-   - Persists schedule state for crash recovery.
-
-7. **Visibility Store** (optional)
-   - Searchable index of workflow executions.
-   - Supports filtering by workflow type, status, start time, custom search attributes.
-
-### 3.3 Architecture Diagram
-
-```
-                    ┌─────────────────────────────────┐
-                    │           Client API             │
-                    │   start / signal / query / cancel│
-                    └──────────────┬──────────────────┘
-                                   │
-                    ┌──────────────▼──────────────────┐
-                    │        Workflow Engine           │
-                    │   (Supervisor + Router Actor)    │
-                    └───┬──────────────┬──────────────┘
-                        │              │
-           ┌────────────▼───┐   ┌──────▼────────────┐
-           │ Workflow Workers│   │ Activity Workers   │
-           │ (Actor per WF) │   │ (Supervised Pool)  │
-           └────────┬───────┘   └──────┬─────────────┘
-                    │                  │
-           ┌────────▼──────────────────▼──────────────┐
-           │            Event Store                    │
-           │   (ETS + file / Khepri / pluggable)       │
-           └──────────────────────────────────────────┘
-```
-
-### 3.4 External Dependencies
-
-- BEAM/OTP runtime (OTP 27+ / Beamtalk).
-- ETS (built-in) for in-memory workflow state; append-only file for on-disk event persistence.
-- Optional (future): Khepri for multi-node persistence, PostgreSQL for production deployments.
-- Optional: HTTP server for client API (REST/JSON).
-
-### 3.5 Serialization
-
-All data that crosses a persistence boundary — event payloads, activity arguments and results,
-workflow state snapshots, signal payloads — is serialized using **Erlang Term Format (ETF)** via
-`term_to_binary` / `binary_to_term`. ETF is the native BEAM serialization format, requires no
-external dependencies, and handles all standard Beamtalk types (integers, floats, strings, symbols,
-lists, dictionaries, tuples, `Value` subclasses).
-
-JSON serialization is used only at the optional HTTP API boundary (§7.2) for external clients.
-
-**Prohibited in persisted positions:**
-
-- **Blocks (closures)** — capture lexical environments containing Pids and module references that
-  cannot survive process or node restarts.
-- **Raw Pids / Actor references** — invalid after the owning process terminates or the node
-  restarts. Use workflow IDs or string identifiers instead.
-- **Arbitrary `Object` subclasses with mutable state** — no guaranteed round-trip serialization.
-  Use `Value` subclasses (immutable, auto-generated constructors) or plain dictionaries.
-
-The Workflow base class enforces these constraints at the `runActivity:with:` and state snapshot
-boundaries by validating that arguments and return values are ETF-serializable.
-
-## 4. Core Domain Model
-
-### 4.1 Entities
-
-#### 4.1.1 WorkflowExecution
-
-A single execution of a workflow.
-
-Fields:
-- `workflow_id` (string) — Caller-assigned or auto-generated unique identifier.
-- `run_id` (string) — Unique per-attempt identifier (new on each retry/continue-as-new).
-- `workflow_type` (string) — Class name of the Workflow Actor.
-- `task_queue` (string) — Task queue this workflow is assigned to.
-- `args` (list) — Arguments passed to the workflow start method.
-- `status` (enum: `running`, `completed`, `failed`, `cancelled`, `timed_out`, `continued_as_new`).
-- `result` (any, nullable) — Return value on completion.
-- `error` (map, nullable) — Failure info on error.
-- `parent_workflow_id` (string, nullable) — If this is a child workflow.
-- `started_at` (timestamp).
-- `closed_at` (timestamp, nullable).
-- `search_attributes` (map) — Custom searchable metadata.
-
-#### 4.1.2 Event
-
-A single entry in a workflow's event history.
-
-Fields:
-- `event_id` (integer) — Monotonically increasing sequence number within the workflow.
-- `event_type` (enum) — See Section 4.2.
-- `timestamp` (timestamp).
-- `payload` (map) — Event-type-specific data.
-
-#### 4.1.3 ActivityTask
-
-A unit of work dispatched to an Activity Worker.
-
-Fields:
-- `task_id` (string).
-- `workflow_id` (string).
-- `activity_type` (string) — Class + method name.
-- `args` (list).
-- `task_queue` (string).
-- `retry_policy` (RetryPolicy).
-- `timeout_config` (TimeoutConfig).
-- `heartbeat_timeout` (duration, nullable).
-- `attempt` (integer) — Current attempt number (1-based).
-
-#### 4.1.4 RetryPolicy
-
-Fields:
-- `initial_interval` (duration) — Default: 1 second.
-- `backoff_coefficient` (float) — Default: 2.0.
-- `maximum_interval` (duration, nullable) — Cap on backoff. Default: 100x initial.
-- `maximum_attempts` (integer, nullable) — 0 or null means unlimited.
-- `non_retryable_errors` (list of strings) — Error types that should not be retried.
-
-#### 4.1.5 TimeoutConfig
-
-Fields:
-- `workflow_execution_timeout` (duration, nullable) — Total time for workflow including retries.
-- `workflow_run_timeout` (duration, nullable) — Time for a single workflow run.
-- `schedule_to_close_timeout` (duration, nullable) — Total time for activity from schedule to close.
-- `start_to_close_timeout` (duration, nullable) — Time from worker pickup to completion.
-- `schedule_to_start_timeout` (duration, nullable) — Time waiting in task queue.
-- `heartbeat_timeout` (duration, nullable) — Maximum gap between heartbeats.
-
-#### 4.1.6 Signal
-
-Fields:
-- `signal_name` (string) — Named channel for the signal.
-- `payload` (any) — Signal data.
-- `timestamp` (timestamp).
-
-### 4.2 Event Types
-
-Workflow lifecycle:
-- `WorkflowStarted` — Workflow execution created.
-- `WorkflowCompleted` — Workflow returned a result.
-- `WorkflowFailed` — Workflow threw an unhandled error.
-- `WorkflowCancelled` — Workflow cancelled by client or parent.
-- `WorkflowTimedOut` — Workflow exceeded execution timeout.
-- `WorkflowContinuedAsNew` — Workflow restarted with new args and fresh history.
-
-Activity lifecycle:
-- `ActivityScheduled` — Workflow requested an activity execution.
-- `ActivityStarted` — Worker picked up the activity task.
-- `ActivityCompleted` — Activity returned a result.
-- `ActivityFailed` — Activity threw an error (may retry).
-- `ActivityTimedOut` — Activity exceeded timeout.
-- `ActivityCancelled` — Activity cancelled.
-- `ActivityHeartbeat` — Heartbeat received from activity.
-
-Timer lifecycle:
-- `TimerStarted` — Durable timer created.
-- `TimerFired` — Timer duration elapsed.
-- `TimerCancelled` — Timer cancelled before firing.
-
-Signal lifecycle:
-- `SignalReceived` — External signal delivered to workflow.
-
-Child workflow lifecycle:
-- `ChildWorkflowStarted` — Child workflow execution created.
-- `ChildWorkflowCompleted` — Child workflow returned a result.
-- `ChildWorkflowFailed` — Child workflow failed.
-- `ChildWorkflowCancelled` — Child workflow cancelled.
-
-Snapshot:
-- `StateSnapshot` — Periodic checkpoint of workflow state for replay optimization.
-
-## 5. Workflow Programming Model
-
-### 5.1 Defining a Workflow
-
-Workflows are Actor subclasses that extend `Workflow`:
+Status: contract for v0.3.0. It describes the engine that the rewrite in
+[BT-6645](https://linear.app/beamtalk/issue/BT-6645) builds, not v0.2.0. Where the two differ,
+§12 says how and names the issue that makes the change. §13 lists what is deliberately not
+built. §14 lists the decisions still open.
+
+Words used with a fixed meaning: **must** is a requirement on the engine; **today** means
+v0.2.0 behaviour that this document replaces.
+
+## 1. Purpose and scope
+
+Exdura runs long-lived workflows on one BEAM node. A workflow is ordinary sequential Beamtalk
+code. Everything it does to the outside world goes through recorded steps, so that after a
+crash or a restart the engine can run the code again from the top, hand back the recorded
+outcome of every step that already finished, and continue from the first one that did not.
+
+In scope:
+
+- workflows, activities with retry and timeouts, durable timers, signals, queries, child
+  workflows, cancellation, continue-as-new, code versioning;
+- a file-backed event history per workflow;
+- resuming in-flight workflows when the node starts;
+- a Beamtalk client and an optional HTTP API.
+
+Out of scope: more than one node, storage backends other than local files, compatibility with
+Temporal's protocol or SDKs, task queues, scheduling. §13 has the full list.
+
+## 2. Terms
+
+- **Workflow class**: a subclass of `Workflow` with a class-side `run:ctx:`.
+- **Execution**: one run of a workflow class, named by a caller-chosen **workflow id**.
+- **Body**: the code of `run:ctx:` for one execution.
+- **Context** (`ctx`): the object the body uses for every recorded step.
+- **Command**: a `ctx` call that records events: `runActivity:…`, `sleep:`,
+  `startChildWorkflow:…`, `version:…`, `now`, `random`, `continueAsNew:`.
+- **Wait**: a `ctx` call that may park the body until something is recorded: every command
+  that has a result, plus `waitForSignal:timeout:`, `waitForCondition:timeout:` and
+  `ChildWorkflowHandle result`.
+- **Step**: a command or a wait.
+- **History**: the ordered list of events of one execution.
+- **Input**: anything that reaches an execution from outside its body: an activity result, a
+  timer firing, a signal, a child's result, a cancel request.
+- **Replay**: running the body against an existing history.
+
+## 3. Guarantees
+
+1. **Durable progress.** An event that has been appended survives a node restart. A step
+   whose result event is in the history is never carried out again for that execution.
+2. **Activities run at least once.** An activity whose `ActivityScheduled` is recorded and
+   whose result is not is run again after a restart, from attempt 1. Activities must
+   therefore be safe to repeat. Heartbeat details (§4.3) let a repeat pick up where the last
+   attempt stopped.
+3. **Replay is exact or it fails.** Replaying a history with the code that wrote it reaches
+   the same position with the same local state and writes nothing. Replaying with code that
+   issues a different command fails the workflow with `NonDeterminismError` (§6.3). It never
+   hands one step the recorded result of another.
+4. **An acknowledged signal is recorded.** `signal:name:payload:` answers only after
+   `SignalReceived` is in the history.
+5. **One slow workflow does not slow another.** No call that serves one execution waits on
+   another execution's activity, timer or body.
+
+The engine does not check that a body is deterministic. Direct I/O, wall-clock reads and
+random numbers inside a body break guarantee 3 without being detected; use activities,
+`ctx now` and `ctx random`.
+
+## 4. Programming model
+
+### 4.1 Workflows
+
+A workflow class is stateless. Its state is the body's local variables plus the values it
+stores in `ctx`; replay rebuilds both.
 
 ```beamtalk
 Workflow subclass: OrderWorkflow
-  state: orderId :: String
-  state: status :: String = "pending"
-  state: items :: List = #()
 
-  /// Entry point — called when workflow starts.
-  run: orderId :: String items: items :: List -> Dictionary =>
-    self.orderId := orderId
-    self.items := items
-
-    // Step 1: Reserve inventory (activity)
-    reservation := self runActivity: OrderActivities >> #reserveInventory:
-      with: #{#orderId => orderId, #items => items}
-      options: #{#startToCloseTimeout => 30000}
-
-    // Step 2: Charge payment (activity)
-    payment := self runActivity: OrderActivities >> #chargePayment:
-      with: #{#orderId => orderId, #amount => reservation at: "total"}
-      options: #{
-        #startToCloseTimeout => 60000,
-        #retryPolicy => #{#maximumAttempts => 3}
-      }
-
-    // Step 3: Wait for shipping confirmation (signal)
-    self.status := "awaiting_shipment"
-    shipment := self waitForSignal: "shipment_confirmed" timeout: 86400000
-
-    // Step 4: Send confirmation email (activity)
-    self runActivity: OrderActivities >> #sendConfirmationEmail:
-      with: #{#orderId => orderId, #tracking => shipment at: "tracking_number"}
-
-    self.status := "completed"
-    #{#orderId => orderId, #status => "completed", #tracking => shipment at: "tracking_number"}
+  class run: order :: Object ctx: ctx :: WorkflowContext -> Dictionary =>
+    inventory := ctx
+      runActivity: OrderActivities
+      method: #reserveInventory:
+      with: #(order)
+    payment := ctx
+      runActivity: OrderActivities
+      method: #chargePayment:
+      with: #(order)
+      options: #{#startToCloseTimeout => 60000, #retryPolicy => #{#maximumAttempts => 3}}
+    #{#inventory => inventory, #payment => payment}
 ```
 
-### 5.2 Defining Activities
+`run:ctx:` receives the first element of the start arguments. Its return value is the
+workflow's result. An error that leaves the body fails the workflow.
 
-Activities are methods on classes that extend `Activity`:
+Everything stored in a history must survive `term_to_binary`: activity arguments and results,
+signal payloads, workflow arguments and results. Blocks, pids and actor references must not
+appear in them. The engine does not validate this (§13).
+
+### 4.2 Activities
+
+An activity is a class-side method on a subclass of `Activity`, taking the argument list
+given to `with:`. It runs in a worker process of its own, outside the workflow.
 
 ```beamtalk
 Activity subclass: OrderActivities
 
-  /// Reserves inventory for an order. May fail if items are out of stock.
-  class reserveInventory: args :: Dictionary -> Dictionary =>
-    orderId := args at: #orderId
-    items := args at: #items
-    // Call external inventory service...
-    result := HTTPClient post: "https://inventory.example.com/reserve"
-      body: (Json generate: #{#orderId => orderId, #items => items})
-    (result unwrap) bodyAsJson
-
-  /// Charges a payment method.
-  class chargePayment: args :: Dictionary -> Dictionary =>
-    // Call payment gateway...
-    #{#status => "charged", #transactionId => "txn_abc123"}
-
-  /// Sends a confirmation email.
-  class sendConfirmationEmail: args :: Dictionary =>
-    // Call email service...
-    nil
+  class reserveInventory: args :: List -> Dictionary =>
+    order := args at: 1
+    #{#status => "reserved", #itemId => (order at: #itemId)}
 ```
 
-### 5.3 Running Activities from Workflows
+`ctx runActivity: aClass method: aSelector with: args` and `…options:` park the body until the
+activity has a final outcome, then answer its result or raise.
 
-Activities are invoked through the Workflow base class API, which dispatches the call to a worker and
-records it in the event history:
+Options:
 
-```beamtalk
-// Simple activity call
-result := self runActivity: MyActivities >> #doWork:
-  with: #{#input => "data"}
+| Key | Meaning | Default |
+|---|---|---|
+| `#startToCloseTimeout` | Milliseconds one attempt may run before its worker is killed | none: no limit |
+| `#heartbeatTimeout` | Longest gap in milliseconds between heartbeats before the attempt is killed (§4.3) | none |
+| `#retryPolicy` | Dictionary, below | no retry |
 
-// With options
-result := self runActivity: MyActivities >> #doWork:
-  with: #{#input => "data"}
-  options: #{
-    #startToCloseTimeout => 30000,
-    #retryPolicy => #{
-      #initialInterval => 1000,
-      #backoffCoefficient => 2.0,
-      #maximumAttempts => 5,
-      #nonRetryableErrors => #("InvalidInput")
-    }
-  }
-```
+Retry policy keys: `#maximumAttempts` (absent means unlimited), `#initialInterval` (ms,
+default 1000), `#backoffCoefficient` (default 2.0), `#maximumInterval` (ms, absent means no
+cap), `#nonRetryableErrors` (list of error class names that end retrying at once).
 
-During normal execution, `runActivity:with:` dispatches the activity to a worker, waits for the
-result, and records `ActivityScheduled` + `ActivityCompleted` events.
+An attempt that raises, times out or misses its heartbeat is a failed attempt. A failed
+attempt is retried after the backoff interval if the policy allows. Only the final outcome
+is recorded: `ActivityCompleted`, `ActivityFailed`, or `ActivityTimedOut` when the last
+attempt ended by a timeout. A final failure raises an `Error` in the body whose message
+carries the reason.
 
-During replay, `runActivity:with:` returns the previously recorded result from the event history
-without dispatching to a worker.
+No timeout applies to an activity unless an option sets one. The number of activities running
+at once across all workflows is capped by `#maxConcurrentActivities`; further activities
+queue.
 
-### 5.4 Signals
+### 4.3 Heartbeats
 
-Signals are named messages sent to running workflows from external clients or other workflows.
-Signals are **buffered by the Engine** and delivered to the Workflow Actor at safe points — between
-workflow commands. This is necessary because the Workflow Actor's gen_server process is blocked in a
-synchronous call while executing activities, timers, or child workflows, and cannot receive messages
-directly.
+Specified by [BT-6653](https://linear.app/beamtalk/issue/BT-6653). Inside an activity:
 
-Signal delivery flow:
+- `Activity heartbeat` and `Activity heartbeat: details` tell the engine the attempt is alive
+  and optionally store progress details.
+- `Activity lastHeartbeatDetails` answers the details stored by the previous attempt of this
+  activity, or `nil`.
 
-1. Client sends signal to the Engine Actor (not the Workflow Actor).
-2. Engine records a `SignalReceived` event in the workflow's history.
-3. Engine buffers the signal for the target workflow.
-4. At the next safe point (when the current blocking command completes), the Workflow base class
-   drains buffered signals from the Engine and runs registered signal handlers.
-5. Signal handlers execute between commands — never during an activity call.
+Called outside an activity, each raises a structured error. With `#heartbeatTimeout` set, an
+attempt that does not heartbeat within the interval is killed and counts as timed out. The
+last details are recorded (`ActivityHeartbeat`), so they survive a restart; replay ignores
+them. A heartbeat after the workflow was cancelled raises `CancellationError` in the activity.
 
-This matches Temporal's model: signals are reliably recorded and processed in deterministic order,
-but are not "instant." What matters is that signals are never lost and replay processes them at the
-same history positions.
+### 4.4 Timers
+
+`ctx sleep: ms` parks the body for `ms` milliseconds. The fire time is recorded, so after a
+restart the timer fires at the original time, or at once if that time has passed. No process
+sleeps to implement a timer.
+
+### 4.5 Signals
+
+A signal is a named message with a payload, sent to a running execution by
+`ExduraClient signal:name:payload:`.
 
 ```beamtalk
 Workflow subclass: ApprovalWorkflow
-  state: approved :: Boolean = false
-  state: approverName :: String
 
-  /// Define signal handlers in the workflow.
-  initialize =>
-    self onSignal: "approve" do: [:data |
-      self.approved := true
-      self.approverName := data at: "name"
-    ]
-
-  run: requestId :: String -> Dictionary =>
-    // Block until signal received or timeout
-    self waitForCondition: [self.approved] timeout: 86400000
-
-    self.approved
-      ifTrue: [#{#status => "approved", #approver => self.approverName}]
-      ifFalse: [#{#status => "timed_out"}]
+  class run: _requestId :: String ctx: ctx :: WorkflowContext -> Dictionary =>
+    ctx setVar: #approved to: false;
+      onSignal: "approve" do: [:payload :vars | vars at: #approved put: true]
+    ctx waitForCondition: [:vars | vars at: #approved] timeout: 86400000
+    #{#status => "approved"}
 ```
 
-`waitForCondition:timeout:` is a special safe point: it repeatedly drains buffered signals, checks
-the condition block, and if the condition is still false, blocks until the Engine notifies it that
-new signals have arrived (or the timeout expires).
+- `ctx setVar: aSymbol to: value` and `ctx getVar: aSymbol` hold workflow variables.
+- `ctx onSignal: name do: [:payload :vars | …]` registers a handler. The handler answers the
+  new variables dictionary. It must be pure.
+- `ctx waitForSignal: name timeout: ms` answers the payload of the oldest recorded signal of
+  that name that no earlier `waitForSignal:` consumed, parking until there is one.
+- `ctx waitForCondition: aBlock timeout: ms` parks until `aBlock value: vars` is true.
 
-Sending a signal from a client:
+Rules:
+
+1. A signal is recorded when it is delivered (§5.2). Its handler, if one is registered for
+   its name at that moment, runs exactly once, immediately after the event is appended.
+2. A signal with no handler is kept until a `waitForSignal:` for its name consumes it.
+   Running a handler does not consume the signal.
+3. A signal sent before the body waits is not lost: it is delivered at the body's next step.
+4. A signal for an execution that is not running raises a structured error to the sender.
+
+`timeout:` is milliseconds, or `#infinity` for no deadline. A finite deadline is recorded
+when the wait starts, so a replay waits only for the time left. When the deadline passes the
+wait raises `WaitTimeoutError` in the body.
+
+### 4.6 Queries
+
+A query reads an execution's state without changing it.
 
 ```beamtalk
-client := ExduraClient new
-client signal: "approval-workflow-123"
-  name: "approve"
-  payload: #{#name => "Alice"}
+  class registerQueries: ctx :: WorkflowContext -> Nil =>
+    ctx setState: #status to: "pending";
+      onQuery: "getStatus" do: [:snap | snap status]
 ```
 
-### 5.5 Queries
+`registerQueries:` runs once when the execution's process starts, on first run and on replay
+alike. `ctx setState: aSymbol to: value` sets a field of the query state; a handler's
+argument answers each field by name. Handlers must be pure.
 
-Queries read workflow state without modifying it. Queries are handled by the **Engine**, not the
-Workflow Actor — because the Workflow Actor may be blocked in a synchronous call and unable to
-respond.
+A query is answered by the execution's own process and never waits for the body: while the
+body is parked in an activity, a timer or a wait, a query answers at once with the state as
+of the body's last `ctx` call. Queries are not recorded. A query on a closed execution
+answers from the state it closed with, for as long as the node stays up.
 
-The Engine maintains a cached snapshot of each workflow's state, updated at every safe point (after
-each command completes). When a query arrives, the Engine evaluates the registered query handler
-block against the cached state and returns the result.
+### 4.7 Child workflows
 
-Query handlers are registered in the workflow's `initialize` method. Each handler receives a
-snapshot proxy as its argument:
+`ctx startChildWorkflow: aClass method: #run: with: args` and `…options:` start another
+execution and answer a `ChildWorkflowHandle` without waiting. `handle result` parks until the
+child closes and answers its result, or raises if it failed or was cancelled.
+`handle result: ms` does the same with a deadline, under the rules of §4.5.
+
+The child's workflow id is `"<parent id>-child-<n>"`, where `n` is the event id of the
+parent's `ChildWorkflowStarted`. A child has its own history and its own process.
+
+`#parentClosePolicy` says what happens to a child still running when its parent closes:
+
+| Policy | Effect |
+|---|---|
+| `#terminate` (default) | The child is stopped without running cleanup. It closes `cancelled` if the parent was cancelled, otherwise `failed` with "Parent workflow closed". |
+| `#requestCancel` | The child receives a cancel request (§4.8) and runs its cleanup. |
+| `#abandon` | The child is left running. |
+
+### 4.8 Cancellation
+
+`ExduraClient cancel: workflowId` sends a cancel request. It is an input like a signal. When
+it is delivered, the step the body is parked in, or is entering, raises `CancellationError`;
+an activity that step was waiting for has its worker stopped. The body may catch the error
+and run further steps as cleanup; those are not cancelled. When the body ends, the execution
+closes `cancelled`, whatever the body returned. A second cancel request is ignored.
 
 ```beamtalk
-Workflow subclass: OrderWorkflow
-  state: status :: String = "pending"
-
-  initialize =>
-    self onQuery: "getStatus" do: [:snap | snap.status]
-    self onQuery: "getOrder" do: [:snap |
-      #{#orderId => snap.orderId, #status => snap.status, #items => snap.items}
-    ]
+    [ctx runActivity: OrderActivities method: #chargePayment: with: #(order)]
+      on: CancellationError
+      do: [:e |
+        ctx runActivity: OrderActivities method: #releaseInventory: with: #(order)
+        e signal
+      ]
 ```
 
-Queries see state as of the last completed workflow command. If the workflow is mid-activity, the
-query reflects the state before that activity was scheduled.
+### 4.9 Continue-as-new
 
-**Snapshot proxy:** Since queries execute in the Engine (not the blocked Workflow Actor), query
-handlers run against a read-only **snapshot proxy** — an `ActorSnapshot` object that captures the
-workflow's state via reflection (`fieldNames`, `fieldAt:`) and responds to field-name messages
-through `doesNotUnderstand:args:`. This lets query handlers use `snap.status`, `snap.orderId`, etc.
-with normal Beamtalk field access syntax, without touching the live Actor process.
+A body that answers `ctx continueAsNew: args` closes the current run and starts a new run of
+the same class under the same workflow id, with `args` and an empty history. This is the only
+mechanism for bounding history length. Signals recorded but not consumed in the old run are
+not carried over.
+
+### 4.10 Versioning
+
+A version point lets changed code keep replaying histories written by the old code.
 
 ```beamtalk
-Object subclass: ActorSnapshot
-  state: fields :: Dictionary
-
-  /// Capture a read-only snapshot of a live Actor's state fields.
-  class of: actor =>
-    data := Dictionary new
-    actor fieldNames do: [:name |
-      data at: name put: (actor fieldAt: name)
-    ]
-    self new: #{#fields => data}
-
-  /// Respond to any field getter by looking up the captured value.
-  doesNotUnderstand: selector args: arguments =>
-    self.fields includesKey: selector
-      ifTrue: [self.fields at: selector]
-      ifFalse: [Error signal: "ActorSnapshot: no field '{selector}'"]
+    v := ctx version: "payment-flow" defaultVersion: 2 maxVersion: 2
+    v < 2
+      ifTrue: [ctx runActivity: Payments method: #chargeV1: with: #(order)]
+      ifFalse: [ctx runActivity: Payments method: #chargeV2: with: #(order)]
 ```
 
-At each safe point, the Engine captures a snapshot from the live Workflow Actor. When a query
-arrives, the Engine evaluates the registered query handler block, passing the snapshot as an
-argument:
+- At the end of the history (a new step), it records `VersionMarker` with `defaultVersion`
+  and answers it.
+- On replay, if the next command in the history is the marker for this name, it answers the
+  recorded version. A recorded version above `maxVersion` raises `NonDeterminismError`: the
+  history was written by newer code.
+- On replay, if the next command in the history is anything else, the history predates this
+  version point. It answers `0` and records nothing.
+
+A version point may be removed from the code only when no history that contains its marker
+will be replayed again.
+
+### 4.11 Time and randomness
+
+`ctx now` answers the current time in milliseconds. `ctx random` answers a `Float` in
+`[0, 1)`. Each call records the value it answered and answers the recorded value on replay.
+
+## 5. History
+
+### 5.1 Events
+
+An event has `eventId` (1-based position in its history), `eventType`, `timestamp`
+(seconds) and `payload`. The engine writes exactly these types:
+
+| Event | Payload | Written when |
+|---|---|---|
+| `WorkflowStarted` | `workflowId`, `workflowType`, `args` | an execution or a new run starts |
+| `WorkflowCompleted` | `result` | the body returns |
+| `WorkflowFailed` | `error` | an error leaves the body, or a `#terminate` child's parent closed |
+| `WorkflowCancelled` | `workflowId` | the body ends after a cancel request, or a `#terminate` child's parent was cancelled |
+| `WorkflowContinuedAsNew` | `args` | the body answers `continueAsNew:` |
+| `ActivityScheduled` | `activityClass`, `selector`, `args`, `options` | `runActivity:…` |
+| `ActivityCompleted` | `commandId`, `result` | the activity succeeds |
+| `ActivityFailed` | `commandId`, `error` | the last attempt fails |
+| `ActivityTimedOut` | `commandId` | the last attempt times out |
+| `ActivityHeartbeat` | `commandId`, `details` | heartbeat details are stored (§4.3) |
+| `TimerStarted` | `duration`, `fireAt` | `sleep:` |
+| `TimerFired` | `commandId`, `duration` | the timer fires |
+| `WaitStarted` | `kind`, `name`, `deadline` | a wait with a finite deadline starts |
+| `WaitTimedOut` | `commandId` | that deadline passes first |
+| `SignalReceived` | `signalName`, `payload` | a signal is delivered |
+| `CancelRequested` | none | a cancel request is delivered |
+| `ChildWorkflowStarted` | `childWorkflowId`, `workflowType`, `args`, `parentClosePolicy` | `startChildWorkflow:…` |
+| `ChildWorkflowCompleted` | `childWorkflowId`, `result` | the child completes |
+| `ChildWorkflowFailed` | `childWorkflowId`, `error` | the child fails or is cancelled |
+| `VersionMarker` | `name`, `version` | a version point records (§4.10) |
+| `ValueRecorded` | `kind` (`#now` or `#random`), `value` | `ctx now`, `ctx random` |
+
+`commandId` is the `eventId` of the event that started the step. It ties a result to its
+command when other events lie between them.
+
+A history ends with exactly one closing event: `WorkflowCompleted`, `WorkflowFailed`,
+`WorkflowCancelled` or `WorkflowContinuedAsNew`. Nothing is appended after it.
+
+### 5.2 Who writes, and when
+
+Each execution has one process that owns its history. **It is the only writer.** No other
+process appends to that history.
+
+An input reaches that process as a message. The process **delivers** it, meaning it appends
+the input's event and acts on it, at one of two moments only:
+
+- at once, if the body is parked in a wait;
+- otherwise as the first thing the body's next step does, before that step's own event.
+
+Inputs are delivered in arrival order. Calls that are not steps (`getVar:`, `setVar:to:`,
+`setState:to:`, `onSignal:do:`, `onQuery:do:`) never deliver anything.
+
+The consequence is the property replay depends on: **the order of events in a history is the
+order in which the body could observe them.** Between two steps the body sees a fixed set of
+variables, because no signal handler runs there.
+
+### 5.3 Execution records
+
+Each execution has a record: `workflowId`, `workflowType`, `args`, `status` (`#running`,
+`#completed`, `#failed`, `#cancelled`, `#continued_as_new`), `result`, `error`,
+`parentWorkflowId`, `startedAt`, `closedAt`. Records survive a restart
+([BT-6648](https://linear.app/beamtalk/issue/BT-6648)). A record can be rebuilt from its
+history; the history is the source of truth.
+
+## 6. Replay
+
+### 6.1 Procedure
+
+The process loads the history, runs `registerQueries:`, then runs the body from the top with
+a cursor at event 1. For each step the body takes:
+
+1. Events between the cursor and the step's own event that are inputs are delivered again in
+   order, without being appended: signal handlers run, a `CancelRequested` raises.
+2. A command is matched against the next command event in the history (§6.3).
+3. If the step's result event is in the history, the cursor moves to it, delivering inputs
+   on the way, and the step answers the recorded result or raises the recorded failure.
+4. If the history ends first, replay is over. The execution is live and the step continues
+   from what was recorded (§6.2).
+
+Replay appends nothing. Replaying a closed history leaves it unchanged.
+
+### 6.2 Resuming a step that was in flight
+
+| The history ends after | On resume |
+|---|---|
+| `ActivityScheduled` | the activity is dispatched again, from attempt 1 |
+| `TimerStarted` | the timer is armed for `fireAt`, or fires at once if that has passed |
+| `WaitStarted` | the wait continues until `deadline` |
+| a wait with no deadline | the wait continues |
+| `ChildWorkflowStarted` | nothing is started; the child resumes from its own history |
+
+At node start every execution whose record is `#running` is resumed this way
+([BT-6647](https://linear.app/beamtalk/issue/BT-6647)). An execution whose class cannot be
+found, or whose history cannot be read, is reported by workflow id and left `#running`; it is
+never dropped or closed silently.
+
+### 6.3 Matching
+
+A replayed command matches a recorded one when the event type is the one that command
+writes and the identity fields agree:
+
+| Command | Must agree |
+|---|---|
+| `runActivity:…` | `activityClass`, `selector` |
+| `sleep:` | nothing further |
+| `startChildWorkflow:…` | `workflowType` |
+| `version:…` | `name` (a different event means "no marker", §4.10) |
+| `now`, `random` | `kind` |
+| a wait with a deadline | `kind`, `name` |
+
+Arguments are not compared. A mismatch, or a body that ends while unconsumed command events
+remain, raises `NonDeterminismError` naming the workflow id, the event id, what was recorded
+and what the code asked for. The execution closes `failed`.
+
+## 7. Runtime structure
+
+- **One process per execution**, under a dynamic supervisor. It owns the history, the cursor,
+  the variables, the query state, the pending inputs and the cancel state.
+- **The body runs in a second process** linked to it. A step is a call to the execution
+  process; a step that must wait is parked and answered when its result is delivered. That
+  call has no time limit.
+- **Activity workers** are supervised processes that report an outcome by message. A pool
+  admits at most `#maxConcurrentActivities` at once.
+- **Timers, deadlines and retry backoff** are messages scheduled for a later time.
+- **A registry** maps workflow ids to execution processes. It starts executions, lists them
+  and routes signals, queries and cancel requests. It never waits on an execution.
+- **The event store** appends and reads histories and execution records.
+
+Nothing polls: no wait, timer, backoff or result handle is implemented by sleeping in a loop.
+
+A crash of the body process fails the workflow. A crash of the execution process is a
+restart: the supervisor starts it again and it replays.
+
+## 8. Client API
 
 ```beamtalk
-// In Engine, on query:
-handler := queryHandlers at: queryName
-handler value: snap  // handler block receives snapshot, uses snap.status etc.
-```
+client := ExduraClient connect: #{#dataDir => "data", #maxConcurrentActivities => 10}
 
-This exercises Beamtalk's reflection API (`fieldNames`, `fieldAt:`), dynamic dispatch
-(`doesNotUnderstand:args:`), and the proxy pattern — all with no language changes.
-
-Querying from a client:
-
-```beamtalk
-client := ExduraClient new
-status := client query: "order-workflow-456" name: "getStatus"
-```
-
-### 5.6 Durable Timers
-
-`Workflow sleep:` creates a durable timer. If the process crashes, replay reconstructs the timer
-and fires it at the correct time:
-
-```beamtalk
-run: orderId :: String -> Dictionary =>
-  // Reserve items
-  self runActivity: OrderActivities >> #reserveInventory: with: #{#orderId => orderId}
-
-  // Wait 24 hours for payment
-  self sleep: 86400000
-
-  // Check if payment received (query state set by signal handler)
-  self.paymentReceived
-    ifTrue: [self runActivity: OrderActivities >> #shipOrder: with: #{#orderId => orderId}]
-    ifFalse: [self runActivity: OrderActivities >> #cancelReservation: with: #{#orderId => orderId}]
-```
-
-### 5.7 Child Workflows
-
-Workflows can start child workflows for decomposition:
-
-```beamtalk
-Workflow subclass: BatchProcessor
-  run: items :: List -> List =>
-    // Fan out to child workflows
-    handles := items collect: [:item |
-      self startChildWorkflow: ProcessItem >> #run: with: #{#item => item}
-    ]
-
-    // Wait for all children to complete
-    handles collect: [:h | h result]
-```
-
-Parent-close policies:
-- `#terminate` — Child is terminated when parent closes (default).
-- `#requestCancel` — Cancellation is requested but child may finish.
-- `#abandon` — Child continues running independently.
-
-### 5.8 Cancellation
-
-Workflows can be cancelled by clients. Cancellation propagates to pending activities and child
-workflows:
-
-```beamtalk
-client := ExduraClient new
-client cancel: "order-workflow-456"
-```
-
-Workflows can handle cancellation for cleanup:
-
-```beamtalk
-run: orderId :: String -> Dictionary =>
-  reservation := self runActivity: OrderActivities >> #reserveInventory: with: #{#orderId => orderId}
-  [
-    payment := self runActivity: OrderActivities >> #chargePayment: with: #{#orderId => orderId}
-    self runActivity: OrderActivities >> #shipOrder: with: #{#orderId => orderId}
-  ] on: CancellationError do: [:e |
-    // Compensation — release reservation
-    self runActivity: OrderActivities >> #releaseInventory: with: #{#reservation => reservation}
-    e signal  // Re-raise cancellation
-  ]
-```
-
-### 5.9 Saga / Compensation Pattern
-
-For multi-step workflows that need rollback on failure:
-
-```beamtalk
-Workflow subclass: TransferWorkflow
-  run: from :: String to :: String amount :: Integer -> Dictionary =>
-    saga := Saga new
-
-    // Step 1: Debit source account
-    debit := self runActivity: AccountActivities >> #debit:
-      with: #{#account => from, #amount => amount}
-    saga addCompensation: [
-      self runActivity: AccountActivities >> #credit: with: #{#account => from, #amount => amount}
-    ]
-
-    // Step 2: Credit destination account
-    [
-      credit := self runActivity: AccountActivities >> #credit:
-        with: #{#account => to, #amount => amount}
-    ] on: Error do: [:e |
-      // Rollback all compensations in reverse order
-      saga compensate
-      e signal
-    ]
-
-    #{#status => "transferred", #debitRef => debit, #creditRef => credit}
-```
-
-### 5.10 Continue-As-New
-
-Long-running workflows can reset their event history to prevent unbounded growth:
-
-```beamtalk
-Workflow subclass: PollerWorkflow
-  run: cursor :: String -> String =>
-    // Process a batch
-    result := self runActivity: BatchActivities >> #fetchBatch: with: #{#cursor => cursor}
-    nextCursor := result at: "nextCursor"
-
-    nextCursor isNil
-      ifTrue: ["done"]
-      ifFalse: [self continueAsNew: #(nextCursor)]
-```
-
-## 6. Deterministic Replay
-
-### 6.1 Replay Invariant
-
-Workflow code must be deterministic: given the same event history, it must produce the same sequence
-of commands (activity calls, timer starts, child workflow starts, etc.).
-
-Non-deterministic operations are forbidden in workflow code:
-- Direct I/O (file, network, database).
-- Random number generation (use `Workflow random` which is seeded from history).
-- Current time (use `Workflow now` which returns replay-safe time).
-- Spawning unsupervised processes.
-
-All side effects must go through activities.
-
-### 6.2 Replay Mechanics
-
-When a Workflow Actor starts (or restarts after a crash):
-
-1. Load the event history from the Event Store.
-2. Create the Workflow Actor with initial state.
-3. Re-execute the workflow code from the beginning.
-4. For each `runActivity:`, `sleep:`, `startChildWorkflow:`, etc.:
-   - Check the event history for a matching recorded result.
-   - If found: return the recorded result immediately (no dispatch).
-   - If not found: this is a new command — dispatch normally and record the result.
-5. Continue until the workflow blocks on a pending command or completes.
-
-### 6.3 State Snapshots
-
-To optimize replay for long-running workflows, the engine periodically records `StateSnapshot`
-events containing a serialized copy of the Workflow Actor's state. On replay, the engine can skip
-to the most recent snapshot and replay only subsequent events.
-
-Snapshot interval is configurable (default: every 100 events or every 5 minutes).
-
-### 6.4 Versioning
-
-When workflow code changes between deployments, old workflows may need to replay with the new code.
-The `Workflow version:` API enables branching:
-
-```beamtalk
-run: orderId :: String =>
-  v := self version: "payment-flow" defaultVersion: 1 maxVersion: 2
-  v == 1
-    ifTrue: [self runActivity: PaymentActivities >> #chargeV1: with: #{#orderId => orderId}]
-    ifFalse: [self runActivity: PaymentActivities >> #chargeV2: with: #{#orderId => orderId}]
-```
-
-### 6.5 Replay Programming Contract
-
-Workflow API methods — `runActivity:with:`, `sleep:`, `startChildWorkflow:`, `waitForSignal:`,
-`waitForCondition:timeout:` — are **synchronous blocking calls** on the Workflow Actor process. No
-coroutines, continuations, or compiler transforms are involved.
-
-During **normal (non-replay) execution:**
-
-1. The method sends a command message to the Workflow Engine (e.g., "schedule activity X").
-2. The Engine records the command as an event (`ActivityScheduled`).
-3. The Workflow Actor process blocks, waiting for a result message.
-4. When the activity completes, the Engine records the result (`ActivityCompleted`) and sends the
-   result back to the Workflow Actor.
-5. The blocking method returns the result, and workflow code continues.
-
-During **replay execution** (after a crash or restart):
-
-1. The method checks the event history at the current replay cursor position.
-2. If a matching result event exists (e.g., `ActivityCompleted` for this activity call), the method
-   returns the recorded result immediately — no message is sent, no blocking occurs.
-3. If no matching event exists, this is a **new command** — execution switches to normal mode and
-   the activity is dispatched as above.
-
-This model works because:
-
-- Beamtalk Actors are BEAM processes. BEAM processes are cheap and can block indefinitely without
-  affecting other processes.
-- The workflow code is sequential — each `runActivity:with:` call naturally suspends the workflow
-  until the result arrives, whether from a real activity execution or from the event history.
-- No special language support is needed. The Workflow base class methods handle the replay logic
-  internally. Workflow authors write ordinary sequential Beamtalk code against the `self` API.
-
-**Determinism contract:** Workflow code must only perform side effects through `self` methods on the
-Workflow base class. Direct I/O, random number generation, or time queries outside of `self now` and
-`self random` will produce different results on replay and corrupt the workflow.
-
-**Safe points and signal delivery:** Workflow commands (`runActivity:with:`, `sleep:`,
-`startChildWorkflow:`, `waitForSignal:`, `waitForCondition:timeout:`) are **safe points**. Between
-safe points, workflow code runs atomically — no signals are delivered, no queries are served. At each
-safe point, after the blocking call returns:
-
-1. The Workflow base class drains any buffered signals from the Engine.
-2. Registered signal handlers execute against the current workflow state.
-3. Signal handling events are recorded in the history (for deterministic replay).
-4. The Engine's cached state snapshot is updated (for query serving).
-5. Workflow code continues to the next command.
-
-This model keeps signal delivery deterministic: during replay, signals appear at the same history
-positions as in the original execution. The Workflow Actor's gen_server is never interrupted
-mid-command.
-
-**Why signals go through the Engine:** The Workflow Actor process is blocked in a synchronous
-gen_server:call while waiting for activity results. BEAM gen_servers process one message at a time —
-while blocked, the Actor cannot receive signals or queries. Routing signals and queries through the
-Engine (which is always responsive) avoids this limitation. This is the same approach Temporal uses:
-signals queue up and are delivered between workflow tasks.
-
-**Durable timer reconstruction:** `self sleep: duration` records a `TimerStarted` event. On replay,
-if `TimerFired` is already in the history, `sleep:` returns immediately. If `TimerStarted` exists
-but `TimerFired` does not, the engine calculates the remaining wall-clock duration and arms a new
-`erlang:send_after` for the remainder (or fires immediately if the original fire time has passed).
-The stdlib `Timer` class is not used — durable timers are a Workflow Engine primitive.
-
-## 7. Client API
-
-### 7.1 Workflow Operations
-
-```beamtalk
-client := ExduraClient connect: #{#host => "localhost", #port => 4100}
-
-// Start a workflow
-handle := client start: OrderWorkflow
+handle := client
+  start: OrderWorkflow
   id: "order-123"
-  args: #("order-123", #(#{#sku => "ABC", #qty => 2}))
-  taskQueue: "orders"
-  options: #{
-    #workflowExecutionTimeout => 86400000,
-    #retryPolicy => #{#maximumAttempts => 3}
-  }
+  args: #(#{#itemId => "SKU-42"})
+  taskQueue: "default"
+  options: #{}
 
-// Wait for result
-result := handle result  // Blocks until workflow completes
+handle result            // parks until the workflow closes
+handle result: 30000     // the same, with a deadline in milliseconds
 
-// Get result with timeout
-result := handle result: 30000  // Timeout in ms
-
-// Signal a running workflow
-client signal: "order-123" name: "shipment_confirmed"
-  payload: #{#tracking_number => "1Z999AA10123456784"}
-
-// Query workflow state
-status := client query: "order-123" name: "getStatus"
-
-// Cancel a workflow
+client signal: "order-123" name: "approve" payload: #{#approver => "alice"}
+client query: "order-123" name: "getStatus"
 client cancel: "order-123"
-
-// List workflows
-workflows := client list: #{
-  #status => "running",
-  #workflowType => "OrderWorkflow",
-  #startedAfter => "2026-01-01T00:00:00Z"
-}
+client list: #{#status => #running, #workflowType => "OrderWorkflow"}
+client getExecution: "order-123"
+client destroy
 ```
 
-### 7.2 HTTP API (Optional)
+- `connect:` boots the supervision tree. Keys: `#dataDir`, `#maxConcurrentActivities`,
+  `#http` (a dictionary with `#port` and `#workflows`, the classes the HTTP API may start).
+- `start:…` answers a `WorkflowHandle`. Starting an id that is already `#running` raises.
+  `taskQueue:` and `options:` are accepted and ignored (§13).
+- `handle result` answers the result, or raises if the workflow failed or was cancelled.
+- `list:` filters on `#status` and `#workflowType`; both are optional.
 
-For non-Beamtalk clients, Exdura exposes an optional REST/JSON API:
-
-```
-POST   /api/v1/workflows                    — Start a workflow
-GET    /api/v1/workflows/:id                — Get workflow status
-POST   /api/v1/workflows/:id/signal/:name   — Send a signal
-GET    /api/v1/workflows/:id/query/:name    — Execute a query
-POST   /api/v1/workflows/:id/cancel         — Cancel a workflow
-GET    /api/v1/workflows                    — List/search workflows
-GET    /api/v1/workflows/:id/history        — Get event history
-```
-
-## 8. Worker Configuration
-
-Workers are configured and started as part of the application's supervision tree:
-
-```beamtalk
-// In application supervisor
-ExduraWorker start: #{
-  #taskQueue => "orders",
-  #workflows => #(OrderWorkflow, ApprovalWorkflow, BatchProcessor),
-  #activities => #(OrderActivities, PaymentActivities, EmailActivities),
-  #maxConcurrentWorkflows => 100,
-  #maxConcurrentActivities => 50
-}
-```
-
-### 8.1 Worker Supervision
-
-Each worker runs under an OTP supervisor:
+The HTTP API, when `#http` is given, exposes the same operations as JSON:
 
 ```
-ExduraSupervisor (one_for_one)
-├── WorkflowEngine (Actor)
-├── EventStore (Actor — wraps ETS+file/Khepri/etc.)
-├── WorkflowWorkerPool (pool_supervisor)
-│   ├── WorkflowWorker-1
-│   ├── WorkflowWorker-2
-│   └── ...
-├── ActivityWorkerPool (pool_supervisor)
-│   ├── ActivityWorker-1
-│   ├── ActivityWorker-2
-│   └── ...
-├── TimerManager (Actor)
-├── HttpServer (optional)
-└── Scheduler (optional)
+POST   /api/v1/workflows                    start
+GET    /api/v1/workflows                    list (?status=, ?workflowType=)
+GET    /api/v1/workflows/:id                status
+GET    /api/v1/workflows/:id/history        event history
+POST   /api/v1/workflows/:id/signal/:name   signal; the body is the payload
+GET    /api/v1/workflows/:id/query/:name    query
+POST   /api/v1/workflows/:id/cancel         cancel
 ```
-
-### 8.2 Task Queue Routing
-
-- Workflows and activities are assigned to named task queues.
-- Workers register for specific task queues.
-- Multiple workers can serve the same queue (load balancing).
-- Different queues can have different worker pools with different concurrency limits.
 
 ## 9. Persistence
 
-### 9.1 Event Store Interface
+- One append-only file per execution, `<dataDir>/events/<workflowId>.etf`, holding its events
+  as ETF terms in order.
+- Execution records are stored so that `list:` and `getExecution:` are correct after a
+  restart.
+- An append is on disk before the call that caused it answers.
+- A file that cannot be read to its end is an error reported with the workflow id; the
+  readable prefix is not used silently.
+- Continue-as-new must leave the file holding only the new run's events, so a restart does
+  not replay the old run.
 
-The Event Store is a pluggable interface with these operations:
+Event files written by v0.2.0 remain readable: closed executions from them load and list.
+A v0.2.0 execution that was still running is not guaranteed to replay, because its signal
+events were written at arrival time (§12); it is reported under the rule in §6.2.
 
-```beamtalk
-// Append events to a workflow's history
-appendEvents: workflowId :: String events: events :: List -> Result
+## 10. Errors
 
-// Read all events for a workflow (from optional sequence number)
-readEvents: workflowId :: String from: fromSeq :: Integer -> Result
-
-// Read events from the latest snapshot
-readEventsFromSnapshot: workflowId :: String -> Result
-
-// Save a state snapshot
-saveSnapshot: workflowId :: String state: state :: Dictionary eventId: eventId :: Integer -> Result
-
-// Get workflow execution metadata
-getExecution: workflowId :: String -> Result
-
-// Update workflow execution status
-updateExecution: workflowId :: String status: status :: Symbol result: result -> Result
-
-// List/search workflow executions
-listExecutions: filter :: Dictionary -> Result
-```
-
-### 9.2 ETS + File Backend (v1 Default)
-
-v1 ships with a minimal, single-node Event Store:
-
-- **ETS tables** (in-memory, via Beamtalk's `Ets` class):
-  - `exdura_executions` — Workflow execution metadata, keyed by `workflow_id`.
-  - `exdura_timers` — Pending durable timers.
-- **Append-only files** (on-disk, via Beamtalk's `File` class):
-  - One file per workflow: `data/events/{workflow_id}.etf` — ETF-encoded event history.
-  - Snapshot file: `data/snapshots/{workflow_id}.etf` — latest state snapshot.
-
-This backend is simple and exercises Beamtalk's `Ets` and `File` stdlib classes directly. It
-provides durability for single-node restarts with no external dependencies.
-
-Limitations: no concurrent writer safety (single-node only), no built-in indexing for visibility
-queries (linear scan), no replication.
-
-### 9.3 Khepri Backend (Future — Multi-Node)
-
-For multi-node BEAM clusters, Khepri provides Raft-based consensus and replication — solving the
-split-brain problems that make Mnesia unsuitable for distributed workflows. Khepri's tree-structured
-data model maps naturally to workflow event histories keyed by path
-(`/workflows/{id}/events/{seq}`).
-
-### 9.4 PostgreSQL Backend (Future — Production)
-
-For production deployments with stronger durability and operational tooling:
-- Standard schema with `workflow_executions`, `workflow_events`, `workflow_snapshots` tables.
-- Connection pooling via a supervised pool Actor.
-- Indexed `workflow_type`, `status`, `started_at`, and custom search attributes for visibility
-  queries.
-
-## 10. Observability
-
-### 10.1 Structured Logging
-
-All workflow and activity lifecycle events emit structured log entries:
-- Workflow started/completed/failed/cancelled.
-- Activity scheduled/started/completed/failed (with duration).
-- Signal received.
-- Timer started/fired.
-- Replay started/completed (with event count and duration).
-
-### 10.2 Metrics
-
-Key metrics to expose:
-- `exdura_workflow_started_total` (counter, by workflow_type).
-- `exdura_workflow_completed_total` (counter, by workflow_type, status).
-- `exdura_workflow_duration_seconds` (histogram, by workflow_type).
-- `exdura_activity_scheduled_total` (counter, by activity_type).
-- `exdura_activity_duration_seconds` (histogram, by activity_type).
-- `exdura_task_queue_depth` (gauge, by task_queue).
-- `exdura_replay_duration_seconds` (histogram).
-- `exdura_replay_events_total` (counter).
-
-### 10.3 Workflow History
-
-Every workflow's complete event history is queryable through the client API. This provides a
-detailed audit trail of every step, decision, and side effect.
-
-## 11. Error Handling
-
-### 11.1 Activity Errors
-
-Activity failures are retried according to the RetryPolicy. After exhausting retries, the error
-propagates to the workflow as an `ActivityError`.
-
-Workflows handle activity errors using standard Beamtalk error handling:
-
-```beamtalk
-result := [
-  self runActivity: MyActivities >> #riskyOperation: with: #{#data => data}
-] on: ActivityError do: [:e |
-  // Handle failure — maybe run compensation or use fallback
-  self runActivity: MyActivities >> #fallbackOperation: with: #{#data => data}
-]
-```
-
-### 11.2 Workflow Errors
-
-Unhandled errors in workflow code cause the workflow to fail. The error is recorded in the event
-history and the workflow's status becomes `failed`.
-
-### 11.3 Non-Retryable Errors
-
-Activities can throw non-retryable errors to skip the retry policy:
-
-```beamtalk
-class validateInput: args :: Dictionary =>
-  input := args at: #input
-  input isNil ifTrue: [
-    NonRetryableError signal: "Input is required"
-  ]
-```
-
-## 12. Testing
-
-### 12.1 Workflow Testing
-
-Exdura provides a test environment that executes workflows synchronously without persistence:
-
-```beamtalk
-TestCase subclass: OrderWorkflowTest
-
-  testHappyPath =>
-    env := ExduraTestEnv new
-    env mockActivity: OrderActivities >> #reserveInventory:
-      returning: #{#total => 99.99, #reservationId => "res-1"}
-    env mockActivity: OrderActivities >> #chargePayment:
-      returning: #{#status => "charged", #transactionId => "txn-1"}
-    env mockActivity: OrderActivities >> #sendConfirmationEmail:
-      returning: nil
-
-    // Arrange signal to fire when workflow waits for it
-    env onSignalWait: "shipment_confirmed"
-      deliver: #{#tracking_number => "1Z999"}
-
-    result := env run: OrderWorkflow with: #("order-1", #(#{#sku => "ABC", #qty => 2}))
-    self assert: (result at: "status") equals: "completed"
-    self assert: (result at: "tracking") equals: "1Z999"
-
-  testPaymentFailure =>
-    env := ExduraTestEnv new
-    env mockActivity: OrderActivities >> #reserveInventory:
-      returning: #{#total => 99.99}
-    env mockActivity: OrderActivities >> #chargePayment:
-      raising: (ActivityError new: "card_declined")
-
-    result := [env run: OrderWorkflow with: #("order-1", #())]
-      on: WorkflowError do: [:e | e]
-    self assert: result message includesSubstring: "card_declined"
-```
-
-### 12.2 Activity Testing
-
-Activities are plain class methods and can be tested directly:
-
-```beamtalk
-TestCase subclass: OrderActivitiesTest
-
-  testReserveInventory =>
-    result := OrderActivities reserveInventory: #{
-      #orderId => "test-1",
-      #items => #(#{#sku => "ABC", #qty => 1})
-    }
-    self assert: (result at: "total") > 0
-```
-
-## 13. What Exdura Does Differently
-
-Exdura is inspired by Temporal's programming model but is not a Temporal clone. Key differences
-arise from building natively on the BEAM:
-
-### 13.1 Supervision Instead of External Orchestration
-
-Temporal requires a separate server cluster (Go binary) running alongside your application. Exdura
-is an OTP application — the workflow engine, workers, and event store are supervised Actors in your
-application's own supervision tree. No external process to operate.
-
-```beamtalk
-// Your application IS the workflow engine
-Supervisor subclass: MyApp
-  strategy => #oneForOne
-  childSpecs => #(ExduraSupervisor, MyHttpServer, MyMetrics)
-```
-
-### 13.2 Actor State Is Workflow State
-
-In Temporal, workflow state is reconstructed entirely from the event history — the workflow function
-is stateless between tasks. In Exdura, the Workflow Actor's `state:` fields are live, mutable state
-that persists across activity calls (the Actor process stays alive). Event sourcing provides crash
-recovery, not primary state management.
-
-This means workflows can use normal Actor patterns — accumulating state, responding to queries via
-cached fields — without constantly reconstructing from history.
-
-### 13.3 BEAM-Native Error Handling
-
-Temporal uses language-specific error wrapping (Go `error`, Java exceptions). Exdura uses
-Beamtalk's `on:do:` blocks, which compile to Erlang's `try/catch` — the same error handling that
-OTP supervisors, gen_servers, and the entire BEAM ecosystem uses. No wrapper types, no special
-error SDK.
-
-### 13.4 Hot Activity Reload
-
-Activity classes can be hot-reloaded while the system is running — a BEAM-native capability that
-Temporal cannot offer. New activity code takes effect immediately for newly scheduled activities
-without restarting workers or draining task queues. (Workflow classes use versioning instead — see
-§6.4.)
-
-## 14. Beamtalk Language Features Exercised
-
-This project exercises Beamtalk features that Symphony did not stress:
-
-| Feature | How Exdura exercises it |
+| Error | Raised |
 |---|---|
-| Deep inheritance | Workflow, Activity, EventStore base classes with user subclasses |
-| Actor pools | Activity worker pools (many instances of same class) |
-| Complex error handling | Saga compensation, `on:do:` chains, non-retryable errors |
-| Serialization | Event history persistence (ETF), state snapshots |
-| Method chaining | Client API fluent interface, query/filter builders |
-| Heavy `on:do:` blocks | Compensation logic, cancellation handlers, retry interceptors |
-| `>>` method references | Activity dispatch via `Class >> #selector:` (CompiledMethod lookup) |
-| DNU proxy pattern | `ActorSnapshot` uses `doesNotUnderstand:args:` + `fieldAt:` for read-only Actor state proxies |
-| Reflection API | `fieldNames`, `fieldAt:` for snapshot capture; `perform:withArguments:` for dynamic dispatch |
-| Dynamic dispatch | Activity routing by type name, signal handler lookup |
-| Large state maps | Workflow state accumulated over many events |
-| Hot code reload | Activity classes only — workflow classes must use versioning (§6.4) to avoid breaking the replay invariant. Hot-reloading workflow code while executions are in-flight produces different commands on replay and corrupts workflows. |
-| Multi-node distribution | Future goal — v1 is single-node. Will exercise once Beamtalk clustering is proven. |
-| OTP supervision depth | Per-workflow supervisors under pool supervisors under engine |
+| `CancellationError` | in the body, at the step where a cancel request is delivered; in an activity that heartbeats after cancellation |
+| `NonDeterminismError` | replay finds a command that does not match (§6.3); closes the workflow `failed` |
+| `WaitTimeoutError` | in the body, when a wait's deadline passes |
+| `Error` with the reason in its message | in the body, when an activity or a child fails; from `handle result`, when the workflow failed |
 
-## 15. Implementation Phases
+Errors that cross the client API (unknown workflow id, signal to a closed execution, unknown
+query name, starting a running id) are structured errors, never `nil`.
 
-### Phase 0: Proof of Mechanism
+## 11. Observability
 
-Prove the core replay mechanism works before building the full API surface.
+The event history is the audit trail and is readable through `client eventStore
+readEvents: id fromSeq: 1` and the HTTP history route. Lifecycle steps are logged with the
+workflow id in the log context. There are no metrics (§13).
 
-- Workflow Actor base class with `run:` and `runActivity:with:`.
-- Single Activity class with one class method.
-- In-memory event store (ETS only, no file persistence).
-- Execute a workflow that calls one activity, crash the Workflow Actor, restart it, verify replay
-  produces the same result without re-executing the activity.
-- No client API, no task queue — direct Actor message sends.
+## 12. Changes from v0.2.0
 
-Success criterion: a test that demonstrates correct replay after crash.
+Each row is behaviour that v0.2.0 has and this document replaces.
 
-### Phase 1: Core Engine (MVP)
+| Area | v0.2.0 | v0.3.0 | Issue |
+|---|---|---|---|
+| Activity duration | an activity longer than 5 s fails with a call timeout | no limit unless an option sets one | BT-6646 |
+| Concurrency | every activity runs inside the one engine process, so activities of all workflows run one at a time | §3 guarantee 5 | BT-6646 |
+| Replay matching | compares event types only; pairs a command with the event directly after it | §6.3, with `commandId` | BT-6646 |
+| History writer | the engine appends `SignalReceived` when a signal arrives; the workflow's own events are appended separately | one writer, delivery order (§5.2) | BT-6649 |
+| Signal during a timer | leaves `TimerStarted, SignalReceived, TimerFired`; replay then appends a second `TimerFired` and runs the next completed activity again (`ReplayPinTest`) | replays cleanly | BT-6649 |
+| Signal handlers | run only inside `waitForSignal:` / `waitForCondition:`, once per polling round | once, at delivery (§4.5) | BT-6649 |
+| Waits | poll every 50 ms; the deadline restarts on replay; expiry raises a plain `Error` | no polling, recorded deadline, `WaitTimeoutError`, `#infinity` | BT-6649 |
+| Timers | the workflow process sleeps | scheduled message (§4.4) | BT-6649 |
+| Queries | answered by the engine from a snapshot taken after the last command | answered by the execution's process (§4.6) | BT-6649 |
+| Cancellation | `WorkflowCancelled` is written at the request, before cleanup events | `CancelRequested` at delivery, `WorkflowCancelled` when the body ends (§4.8) | BT-6649 |
+| `#requestCancel` | identical to `#terminate` | the child runs its cleanup (§4.7) | BT-6650 |
+| Version point on a history with no marker | appends a `VersionMarker` to that history and answers `defaultVersion` (`ReplayPinTest`) | answers `0`, records nothing (§4.10) | BT-6650 |
+| `maxVersion` | ignored | checked on replay (§4.10) | BT-6650 |
+| Replay snapshots | `StateSnapshot` events and `ReplaySnapshot` are written; replay still starts at event 1 with the full history | removed; continue-as-new bounds history | BT-6650 |
+| `ctx now`, `ctx random` | absent | §4.11 | BT-6650 |
+| Replay of a closed history | appends another `WorkflowCompleted` | appends nothing (§6.1) | BT-6646 |
+| Execution records | held in memory only; `list:` is empty after a restart | persisted (§5.3) | BT-6648 |
+| Start-up | nothing resumes | §6.2 | BT-6647 |
+| Continue-as-new | clears the in-memory history; the file keeps the old run's events | §9 | BT-6650 |
+| Heartbeats | absent | §4.3 | BT-6653 |
 
-- Full `Workflow` base class: `runActivity:with:options:`, `sleep:`.
-- `Activity` base class and supervised activity worker pool (DynamicSupervisor).
-- ETS + append-only file event store (§9.2).
-- Deterministic replay from persisted event history (survives node restart).
-- Client API: start, wait for result.
-- Single task queue, single worker.
+The rows for the history writer, replay snapshots, execution records, start-up and
+continue-as-new come from reading the v0.2.0 source. The two `ReplayPinTest` rows and the two
+activity rows were reproduced by running it.
 
-### Phase 2: Signals, Queries, and Timers
+## 13. Not implemented
 
-- Signal and query handler registration.
-- `waitForSignal:`, `waitForCondition:timeout:`.
-- Durable timers with reconstruction on replay (§6.5).
-- State snapshots for replay optimization.
+Named so that nothing here is assumed to exist. Each was in the v0.2.0 specification.
 
-### Phase 3: Advanced Patterns
+- **Workflows as actors with `state:` fields**, `self runActivity:`, `>>` method references:
+  the API is the `ctx` API in §4.
+- **Task queues.** `taskQueue:` is accepted and ignored. A `TaskQueue` actor was built and
+  removed as unused.
+- **`Saga` helper.** Built and removed as unused. Compensation is written with `on:do:`.
+- **`ExduraTestEnv`** and activity mocking. Tests run real workflows against a temporary
+  data directory.
+- **`ActivityError`, `WorkflowError`, `NonRetryableError` classes.** Failures are `Error`
+  with the reason in the message; `#nonRetryableErrors` matches class names.
+- **Workflow execution and run timeouts**, `WorkflowTimedOut`, the `timed_out` status.
+- **`scheduleToClose` and `scheduleToStart` activity timeouts.**
+- **`ActivityStarted`, `ActivityCancelled`, `TimerCancelled`, `StateSnapshot` events.**
+- **Validation that payloads are ETF-serialisable.**
+- **A history size limit.**
+- **Workflow retry policy** (`options:` on `start:…` is ignored).
+- **`run_id`, search attributes, filtering `list:` by start time.**
+- **Scheduler, visibility store, metrics.**
+- **Other storage backends** (Khepri, PostgreSQL) and **multi-node operation.**
 
-- Child workflows with parent-close policies.
-- Saga helper class.
-- Cancellation propagation.
-- Continue-as-new.
-- Workflow versioning (§6.4).
-- Activity heartbeating.
+## 14. Open decisions
 
-### Phase 4: Production Readiness
-
-- Khepri or PostgreSQL event store backend.
-- HTTP API for non-Beamtalk clients.
-- Visibility store and workflow search.
-- Cron scheduler.
-- Metrics export.
-- Multi-node task queue routing (requires Beamtalk clustering support).
-
-## 16. Resolved Design Questions
-
-1. **Replay determinism enforcement**: Rely on documentation and testing for v1. Compiler-level
-   enforcement would require a purity/effect system that Beamtalk doesn't have. Temporal takes the
-   same approach. A lint rule can be added later if non-determinism bugs become a recurring problem.
-
-2. **Event serialization format**: ETF internally, JSON at HTTP API boundary (§3.5).
-
-3. **Workflow identity**: Caller-assigned with auto-generated fallback. `client start: Workflow
-   id: "order-123"` uses the caller's ID. Omit `id:` and the engine generates a UUID.
-
-4. **Task queue implementation**: Dedicated queue Actor wrapping an ETS-backed queue. Process
-   mailboxes are FIFO with no visibility — no depth inspection, no backpressure, no prioritization.
-   A queue Actor provides `depth`, `peek`, and a natural extension point for backpressure. Also
-   exercises more Beamtalk features (Actor + ETS composition).
-
-5. **Multi-tenancy**: Deferred. v1 does not support namespace isolation — use separate deployments.
-   This is a language exercise, not a multi-tenant SaaS platform.
-
-6. **Workflow size limits**: 50,000 events per workflow execution, matching Temporal's default. The
-   engine logs a warning at 40,000 events (80%) and returns an error at the limit, requiring
-   `continueAsNew:` to reset the history.
+1. **Marker-less version answer.** §4.10 answers `0`. The alternative is a fourth argument
+   naming the pre-change version. `0` needs no API change but reserves a value.
+2. **Per-attempt activity events.** Only the final outcome is recorded, so a restart loses
+   the attempt count and a policy with `#maximumAttempts` can run more attempts in total.
+   Recording each failed attempt would fix that at the cost of longer histories.
+3. **Signal acknowledgement while the body is computing.** §3 guarantee 4 makes `signal:`
+   wait until the body's next step. A body that computes for a long time between steps delays
+   the sender. The alternative is a separate arrival log, which brings back two writers.
+4. **Event timestamps.** They are in seconds, except `TimerStarted`, which v0.2.0 writes in
+   milliseconds. Left as is to keep the file format; `fireAt` and `deadline` are milliseconds.
+5. **Query on a closed execution after a restart.** §4.6 answers only while the node stays
+   up. Answering later means replaying closed histories on demand.
