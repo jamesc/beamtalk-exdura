@@ -111,14 +111,20 @@ typed Server subclass: ExecutionRegistry
     ]
     (self.entries at: key) record
 
-  /// The record of an execution, or nil if there is none.
+  /// Whether the parent run of a child was cancelled, or nil if it has not
+  /// closed (SPEC.md §4.7). It is also nil if there is no such parent.
   ///
-  ///   registry recordOf: "order-123"
-  recordOf: workflowId :: String -> ExecutionRecord | Nil =>
-    (self.entries at: (WorkflowId caseKey: workflowId) ifAbsent: [nil]) match: [
-      nil -> nil;
-      entry -> entry record
-    ]
+  ///   registry parentCloseOf: childId   // => nil
+  parentCloseOf: childId :: String -> Boolean | Nil =>
+    entry := self entryOf: childId
+    entry parentCancelled isNil ifFalse: [^entry parentCancelled]
+    parentId := entry record parentWorkflowId ifNil: [^nil]
+    parent := (self.entries at: (WorkflowId caseKey: parentId) ifAbsent: [^nil]) record
+    // Another token means that the parent run ended in a continue-as-new. A
+    // history that cannot be read has none.
+    token := parent runToken
+    (token notNil and: [token =/= (WorkflowId runTokenOfChild: childId)]) ifTrue: [^false]
+    parent isClosed ifTrue: [parent status =:= #cancelled] ifFalse: [nil]
 
   /// The record of an execution. Raises an `EventStoreError` if there is
   /// none.
@@ -240,10 +246,17 @@ typed Server subclass: ExecutionRegistry
   /// A parent run closed while these children of it were running. Sent with
   /// `!`, after the closing event is stored.
   ///
+  /// It is also kept, for a child whose process is starting just now.
+  ///
   ///   registry parentClosed: #(childId) cancelled: false!
   parentClosed: childIds :: List(String) cancelled: cancelled :: Boolean -> Nil =>
     childIds do: [:childId |
-      (self runningProcess: childId) ifNotNil: [:child | child parentClosed: cancelled!]
+      key := WorkflowId caseKey: childId
+      (self.entries includesKey: key) ifTrue: [
+        entry := (self.entries at: key) withParentCancelled: cancelled
+        self.entries := self.entries at: key put: entry
+        entry process ifNotNil: [:child | child parentClosed: cancelled!]
+      ]
     ]
     nil
 
@@ -306,16 +319,10 @@ typed Server subclass: ExecutionRegistry
   /// reads the record when it resumes. The parent ignores a child it does not
   /// wait for.
   tellParent: record :: ExecutionRecord -> Nil =>
-    record parentWorkflowId ifNotNil: [:parentId |
-      (self runningProcess: parentId) ifNotNil: [:parent | parent childClosed: record!]
-    ]
+    parentId := record parentWorkflowId ifNil: [^nil]
+    entry := self.entries at: (WorkflowId caseKey: parentId) ifAbsent: [^nil]
+    entry process ifNotNil: [:parent | parent childClosed: record!]
     nil
-
-  runningProcess: workflowId :: String -> ExecutionProcess | Nil =>
-    (self.entries at: (WorkflowId caseKey: workflowId) ifAbsent: [nil]) match: [
-      nil -> nil;
-      entry -> entry process
-    ]
 
   answerWaiters: key :: String -> Nil =>
     entry := self.entries at: key

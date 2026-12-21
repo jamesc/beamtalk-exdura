@@ -26,6 +26,10 @@
 /// to, so a process that starts also reads the records of its children and
 /// its parent (SPEC.md §4.7).
 ///
+/// A run that ends in a continue-as-new does not end the process. The process
+/// swaps the history for that of the next run, forgets what belonged to the
+/// old one, and goes on (SPEC.md §4.9).
+///
 /// It ends in one of three ways:
 ///
 /// - The execution closes: the closing event is stored, and it stops.
@@ -341,14 +345,23 @@ typed Server subclass: ExecutionProcess
     self.inbox := self.inbox withHandlers: (self.inbox handlers at: name put: block)
     nil
 
-  /// The body returned. Sent with `!`.
+  /// The body returned. A `ContinueAsNewRequest` starts the next run. Sent with
+  /// `!`.
   ///
   ///   execution bodyReturned: 42!
   bodyReturned: result :: Object -> Nil =>
-    self
-      closeWith: #WorkflowCompleted
-      payload: #{#result => result}
-      asked: "the end of the workflow"
+    result match: [
+      next :: ContinueAsNewRequest ->
+        self
+          closeWith: #WorkflowContinuedAsNew
+          payload: #{#args => next args}
+          asked: "a continue-as-new";
+      _ ->
+        self
+          closeWith: #WorkflowCompleted
+          payload: #{#result => result}
+          asked: "the end of the workflow"
+    ]
 
   /// An error left the body. Sent with `!`.
   ///
@@ -512,17 +525,14 @@ typed Server subclass: ExecutionProcess
       Result ok: _ -> nil;
       Result error: e -> ^self suspend: e message
     ]
-    self.record := ExecutionRecord new: #{#workflowId => self.workflowId}
-    started := self
-      record: #WorkflowStarted
-      payload: #{
-        #workflowId => self.workflowId,
-        #workflowType => self.workflowType,
-        #args => self.args,
-        #runToken => WorkflowId newRunToken,
-        #parentWorkflowId => self.parentWorkflowId,
-        #parentClosePolicy => self.parentClosePolicy
-      }
+    self.record := ExecutionRecord new: #{
+      #workflowId => self.workflowId,
+      #workflowType => self.workflowType,
+      #args => self.args,
+      #parentWorkflowId => self.parentWorkflowId,
+      #parentClosePolicy => self.parentClosePolicy
+    }
+    started := self record: #WorkflowStarted payload: self.record startOfRun payload
     started isNil ifFalse: [
       self report
       self heedClosedParent
@@ -546,6 +556,9 @@ typed Server subclass: ExecutionProcess
       self stopWith: #normal
       ^nil
     ]
+    // Or in the middle of a continue-as-new.
+    last := events last
+    last eventType =:= #WorkflowContinuedAsNew ifTrue: [^self startNextRun: last]
     self heedClosedParent
     self reconcileChildren
     self startBody
@@ -588,14 +601,42 @@ typed Server subclass: ExecutionProcess
 
   close: type :: Symbol payload: payload :: Dictionary -> Nil =>
     closing := self record: type payload: payload
-    closing isNil ifFalse: [
-      self.ended := true
-      self stopActivity
-      self registryProcess closed: self.record queries: self.queries!
-      self releaseChildren
-      self stopWith: #normal
-    ]
+    closing isNil ifTrue: [^nil]
+    self stopActivity
+    type =:= #WorkflowContinuedAsNew ifTrue: [^self startNextRun: closing]
+    self.ended := true
+    self registryProcess closed: self.record queries: self.queries!
+    self releaseChildren
+    self stopWith: #normal
     nil
+
+  /// Replace the history by that of the next run, and start it. `closing` is
+  /// the `WorkflowContinuedAsNew` at the end of the old run.
+  ///
+  /// The old run's children are told first. Once its history is gone, no
+  /// process could tell them after a crash.
+  startNextRun: closing :: ExduraEvent -> Nil =>
+    self releaseChildren
+    args :: List := closing payload at: #args
+    next := self.record withArgs: args |> startOfRun
+    (Result tryDo: [self.store startNextRun: self.workflowId events: #(next)]) match: [
+      Result ok: stored -> self beginNextRun: stored;
+      Result error: e -> self suspend: e message
+    ]
+
+  beginNextRun: events :: List(ExduraEvent) -> Nil =>
+    self.record := ExecutionRecord fromHistory: self.workflowId events: events
+    self.lastEventId := events last eventId
+    self.unread := #()
+    self.step := nil
+    self.inbox := SignalInbox new
+    self.queries := QueryState new
+    self.heldQueries := #()
+    self.openChildren := #{}
+    self.closedChildren := #{}
+    self report
+    self heedClosedParent
+    self startBody
 
   /// Close without letting the body clean up, because the parent closed
   /// (SPEC.md §4.7).
@@ -659,23 +700,13 @@ typed Server subclass: ExecutionProcess
   /// Act on the close of the parent run if its message was lost, or came
   /// before this process could get it (SPEC.md §4.7).
   heedClosedParent -> Nil =>
-    parentId := self.record parentWorkflowId
-    (parentId isNil or: [self.record parentClosePolicy =:= #abandon]) ifTrue: [^nil]
-    parent :: ExecutionRecord | Nil := self registryProcess
-      perform: #recordOf:
-      withArguments: #(parentId)
+    self.record parentWorkflowId isNil ifTrue: [^nil]
+    cancelled :: Boolean | Nil := self registryProcess
+      perform: #parentCloseOf:
+      withArguments: #(self.workflowId)
       timeout: #infinity
-    parent match: [
-      nil -> nil;
-      found -> [
-        token := found runToken
-        // Another token means that the run ended in a continue-as-new.
-        replaced := token notNil and: [token =/= (WorkflowId runTokenOfChild: self.workflowId)]
-        (found isClosed or: [replaced])
-          ifTrue: [self parentClosed: (replaced not and: [found status =:= #cancelled])]
-          ifFalse: [nil]
-      ] value
-    ]
+    cancelled isNil ifFalse: [self parentClosed: cancelled]
+    nil
 
   /// Start the children that a crash kept from starting, and collect the
   /// ones that closed meanwhile (SPEC.md §6.2).

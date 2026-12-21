@@ -79,6 +79,24 @@ typed Value subclass: ExecutionRecord
   ///   ExecutionRecord fromMarker: record asMarker   // => the same record
   class fromMarker: fields :: Dictionary -> ExecutionRecord => self new: fields
 
+  /// The `WorkflowStarted` event of a new run of this execution, with a new
+  /// run token (SPEC.md §4.9). It has the class, arguments, parent and close
+  /// policy of this record.
+  ///
+  ///   (record withArgs: #(cursor) |> startOfRun) eventType   // => #WorkflowStarted
+  startOfRun -> ExduraEvent =>
+    ExduraEvent new: #{
+      #eventType => #WorkflowStarted,
+      #payload => #{
+        #workflowId => self.workflowId,
+        #workflowType => self.workflowType,
+        #args => self.args,
+        #runToken => WorkflowId newRunToken,
+        #parentWorkflowId => self.parentWorkflowId,
+        #parentClosePolicy => self.parentClosePolicy
+      }
+    }
+
   /// The fields as a plain dictionary, the form a `.cancelled` marker holds.
   /// It lists every field but `suspended`, which a closed execution does not
   /// have.

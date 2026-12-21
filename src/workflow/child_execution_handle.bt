@@ -6,6 +6,9 @@
 /// `ctx startChildWorkflow:method:with:` answers one. It belongs to the body
 /// that got it, and must not be put in a history.
 ///
+/// SPEC.md calls it `ChildWorkflowHandle`. In the source, that is the name of
+/// the v0.2.0 engine's handle.
+///
 /// ## Examples
 /// ```beamtalk
 /// handle := ctx startChildWorkflow: ProcessItem method: #run: with: #(item)

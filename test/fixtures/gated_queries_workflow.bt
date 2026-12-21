@@ -21,6 +21,7 @@ Workflow subclass: GatedQueriesWorkflow
     (table at: #fail ifAbsent: [false]) ifTrue: [self error: "cannot register"]
     ctx setState: #status to: "ready"
 
-  /// Wait for the signal "stop".
+  /// Wait for the signal "stop". The payload "again" starts another run.
   class run: _input :: Object ctx: ctx :: WorkflowContext -> Object =>
-    ctx waitForSignal: "stop" timeout: 60000
+    payload := ctx waitForSignal: "stop" timeout: 60000
+    payload =:= "again" ifTrue: [ctx continueAsNew: #()] ifFalse: [payload]
