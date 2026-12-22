@@ -88,14 +88,14 @@ typed Value subclass: WorkflowExecution
           started := evt
           tail := #()
         ]
-        ifFalse: [tail := tail add: evt]
+        ifFalse: [tail := tail addFirst: evt]
     ]
     started isNil ifTrue: [^nil]
     payload := started payload
     status := #running
     result := nil
     closedAt := nil
-    tail do: [:evt |
+    tail reversed do: [:evt |
       type := evt eventType
       closes := #(#WorkflowCompleted, #WorkflowFailed, #WorkflowCancelled, #WorkflowContinuedAsNew)
         includes: type
