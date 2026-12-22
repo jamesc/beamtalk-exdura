@@ -5,6 +5,10 @@
 typed TestCase subclass: ExecutionQueryTest
   field: bench :: EngineBench | Nil = nil
 
+  /// `ExecutionContinueTest` makes the same named table, the gate of
+  /// `GatedQueriesWorkflow`, so this class must not run beside it.
+  class serial -> Boolean => true
+
   setUp -> Self =>
     self.bench := EngineBench start: "executionQueryTest"
     self
