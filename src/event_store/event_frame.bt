@@ -56,14 +56,16 @@ typed Object subclass: EventFrame
 
   /// Read consecutive frames up to the end of `bytes`, a torn frame, or a
   /// damaged one. The events must have the ids 1, 2, 3 and so on. One that is
-  /// repeated, missing or out of order is damage too. The header of the file, if
-  /// it has one, counts as good bytes.
+  /// repeated, missing or out of order is damage too, and so is one that follows a
+  /// closing event (SPEC.md §5.1). The header of the file, if it has one, counts
+  /// as good bytes.
   ///
   ///   EventFrame decode: bytes   // => a HistoryScan
   class decode: bytes :: Binary -> HistoryScan =>
     events := #()
     offset := FileIdentity headerSizeIn: bytes
     lastId := 0
+    closing := nil
     total := bytes size
     [offset < total] whileTrue: [
       (self frameIn: bytes at: offset) match: [
@@ -80,6 +82,14 @@ typed Object subclass: EventFrame
               ending: #damaged
               problem: "event {event eventId printString} {place}, where event {lastId + 1} belongs"
           ]
+          closing isNil ifFalse: [
+            ^self
+              scan: events
+              upTo: offset
+              ending: #damaged
+              problem: "event {event eventId} comes after the end of the run ({closing})"
+          ]
+          event isClosing ifTrue: [closing := event eventType]
           lastId := lastId + 1
           events := events addFirst: event
           offset := next

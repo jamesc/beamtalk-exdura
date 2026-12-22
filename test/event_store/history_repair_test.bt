@@ -131,7 +131,13 @@ typed TestCase subclass: HistoryRepairTest
 
   // === Files of earlier builds, without a header ===
   testAHistoryWithoutAHeaderIsRead -> Nil =>
-    events := self threeEvents
+    events := self.store
+      append: "wf-1"
+      after: 0
+      events: #(
+        ScratchStore started: "wf-1",
+        ScratchStore event: #TimerFired payload: #{#commandId => 1}
+      )
     frames := self frames
     self put: frames
     self assert: (self.store hasHistory: "wf-1")
@@ -141,10 +147,10 @@ typed TestCase subclass: HistoryRepairTest
     self assert: self frames equals: frames
     self.store
       append: "wf-1"
-      after: 3
+      after: 2
       events: #(ScratchStore event: #TimerFired payload: #{})
       to: held file
-    self assert: (self.store read: "wf-1") size equals: 4
+    self assert: (self.store read: "wf-1") size equals: 3
 
   // === Damage ===
   refusesDamageAt: offset :: Integer -> Nil =>

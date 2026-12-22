@@ -110,6 +110,22 @@ typed TestCase subclass: EventFrameTest
       assert: (self problemOf: #(2))
       equals: "event 2 is the first, where event 1 belongs"
 
+  testAnEventAfterAClosingEventIsDamage -> Nil =>
+    #(#WorkflowCompleted, #WorkflowFailed, #WorkflowCancelled, #WorkflowContinuedAsNew)
+      do: [:type |
+        closing := self events last withEventType: type
+        whole := EventFrame encode: #(self events first, closing)
+        self assert: (EventFrame decode: whole) ending equals: #complete
+        late := EventFrame encode: #((self events first withEventId: 3))
+        scan := EventFrame decode: <<whole/binary, late/binary>>
+        self assert: scan ending equals: #damaged
+        self assert: scan goodBytes equals: whole size
+        self assert: scan problem equals: "event 3 comes after the end of the run ({type})"
+        // An append that was cut short was never acknowledged.
+        half := late part: 0 size: 20
+        self assert: (EventFrame decode: <<whole/binary, half/binary>>) ending equals: #torn
+      ]
+
   // After a restart the atoms in a payload may not exist yet. The event's
   // own atoms do, so only the payload value is hand-built here, as the
   // external format of a symbol nothing in this node has named.

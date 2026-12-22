@@ -108,6 +108,9 @@ typed Server subclass: ExecutionProcess
   state: activityLosses :: AttemptLosses = AttemptLosses new
   // Whether the body is being killed, to be started again.
   state: renewing :: Boolean = false
+  // Whether the body may still come to a recorded event that its code does not
+  // match.
+  state: replaying :: Boolean = false
   // The activity that ran when the body was lost, until the new body is in its
   // step.
   state: kept :: KeptActivity | Nil = nil
@@ -462,8 +465,17 @@ typed Server subclass: ExecutionProcess
   /// Record a cancel request and answer its sender, as for a signal. A second
   /// request is ignored.
   ///
+  /// During a replay, the registry is told first. If the replay suspends the
+  /// execution, the registry cancels it. Without a registry, it raises an
+  /// `EventStoreError` with reason `{#engineNotRunning}`.
+  ///
   ///   execution cancel
   cancel -> Nil =>
+    self.replaying ifTrue: [
+      registry := ExecutionRegistry named: self.registry
+      registry isOk ifFalse: [EventStoreError engineNotRunning]
+      registry unwrap cancelAccepted: self.workflowId process: self!
+    ]
     self.cancelRequested ifTrue: [nil] ifFalse: [self input: #CancelRequested payload: #{}]
 
   /// Answer a query from the state as of the body's last `ctx` call. While a
@@ -692,6 +704,7 @@ typed Server subclass: ExecutionProcess
     ]
     self.lastEventId := events last eventId
     self.unread := self stepsIn: events
+    self.replaying := true
     events do: [:event | self note: event]
     self report
     // The last process may have died between the closing event and what
@@ -754,6 +767,15 @@ typed Server subclass: ExecutionProcess
     self stopWith: #normal
     nil
 
+  /// Tell the registry once the replay has come to its end: all that is left
+  /// are inputs, which match any code.
+  noteReplayed -> Nil =>
+    self.replaying ifFalse: [^nil]
+    (self.unread allSatisfy: [:event | self isInput: event]) ifFalse: [^nil]
+    self.replaying := false
+    self registryProcess replayed: self.workflowId process: self!
+    nil
+
   /// Keep what an event of the history says about the run.
   note: event :: ExduraEvent -> Nil =>
     event eventType match: [
@@ -794,6 +816,7 @@ typed Server subclass: ExecutionProcess
     self.body := nil
     // Inputs that no step delivered are never acted on (SPEC.md §5.2).
     self.unread do: [:event | (self isInput: event) ifFalse: [^self mismatch: event asked: asked]]
+    self noteReplayed
     self.cancelRequested ifTrue: [self closeCancelled] ifFalse: [self close: type payload: payload]
 
   closeCancelled -> Nil =>
@@ -832,6 +855,7 @@ typed Server subclass: ExecutionProcess
     self.record := ExecutionRecord fromHistory: self.workflowId events: events
     self.lastEventId := events last eventId
     self.unread := #()
+    self.replaying := false
     // Queries that still wait are answered by the new run.
     self.heldQueries := self.heldQueries ifNil: [#()]
     self.queryProgress := QueryProgress new
@@ -937,6 +961,7 @@ typed Server subclass: ExecutionProcess
       Result ok: events -> [
         self forgetBody
         self.unread := self stepsIn: events
+        self.replaying := true
         events do: [:event | self note: event]
         self startBody
       ] value;
@@ -1225,11 +1250,15 @@ typed Server subclass: ExecutionProcess
           do: [:e | self crash: e]
     ]
 
-  /// Whether the body is in no other step. It can be in one if it runs
-  /// processes of its own. A body that is being replaced gets no answer.
+  /// Whether the body is in no other step, and may take this one. It can be in
+  /// one if it runs processes of its own. A body that is being replaced gets no
+  /// answer.
   isFree: caller :: ReplyTo -> Boolean =>
     self.renewing ifTrue: [^false]
-    self.step isNil ifTrue: [^true]
+    self.step isNil ifTrue: [
+      self noteReplayed
+      ^true
+    ]
     caller replyError: (self errorOf: [self error: "The workflow is already in another step"])
     false
 
@@ -1269,6 +1298,7 @@ typed Server subclass: ExecutionProcess
       ];
       _ -> nil
     ]
+    self noteReplayed
     self handlePostponed
     // The replaced body was not beyond a step that is still open.
     (self.step notNil and: [self.unread isEmpty])

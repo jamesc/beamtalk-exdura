@@ -30,7 +30,8 @@
 ///   that query.
 /// - `{#queryFailed, workflowId, name}`: the query's handler raised an error.
 /// - `{#queryStateNotAvailable, workflowId}`: the execution closed before the
-///   engine started, so its query state is gone (SPEC.md §4.6).
+///   engine started, or without running its code, so there is no query state
+///   (SPEC.md §4.6).
 /// - `{#wrongFormat, dataDir, found}`: the directory was not written by
 ///   v0.3.0. `found` is the value in `FORMAT`, or nil if there is none.
 /// - `{#eventTooLarge, bytes}`: an event does not fit in a frame.
