@@ -53,6 +53,8 @@ jobs:
   bench:
     name: Load test, in small
     runs-on: ubuntu-latest
+    # It takes about 5 minutes. A load test that hangs is a failure.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 

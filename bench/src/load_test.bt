@@ -333,12 +333,15 @@ typed Object subclass: LoadTest
       self row: #(count, LoadFigures ms: (LoadFigures percentile: 50 of: times), took div: 3)
       listed =:= count ifFalse: [self error: "{listed} of {count} are known after a restart"]
     ]
+    client destroy
+    nil
 
   /// Kill the registry, and answer the microseconds until a request is answered.
   class restartOf: client :: ExduraClient -> Integer =>
     name := "{client supervisor name}Registry" asAtom
     old := NodeFigures processNamed: name
     began := self now
+    old =:= #undefined ifTrue: [self error: "The engine does not run"]
     MixedLoad killNamed: name
     [(NodeFigures processNamed: name) =:= old] whileTrue: [Timer sleep: 1]
     MixedLoad retry: [client list: #{#status => #running}] unless: #none

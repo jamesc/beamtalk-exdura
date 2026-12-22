@@ -85,9 +85,11 @@ typed Object subclass: MixedLoad
     nil
 
   /// Evaluate `request` until it is not refused for the state of the engine.
-  /// `done` is the reason that says that an earlier try did it.
+  /// `done` is the reason that says that an earlier try did it. Fails after two
+  /// minutes.
   class retry: request :: Block(Object) unless: done :: Symbol -> Object =>
-    [true] whileTrue: [
+    ended := (Time monotonic: #millisecond) + 120000
+    [(Time monotonic: #millisecond) < ended] whileTrue: [
       (Result tryDo: request) match: [
         Result ok: answer -> ^answer;
         Result error: e -> [
@@ -100,7 +102,7 @@ typed Object subclass: MixedLoad
         ] value
       ]
     ]
-    nil
+    self failed: "The engine did not come back within 2 minutes"
 
   class reasonOf: e :: Exception -> Object =>
     e match: [
