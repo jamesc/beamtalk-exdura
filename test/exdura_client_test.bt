@@ -248,9 +248,12 @@ typed TestCase subclass: ExduraClientTest
         #args => #(self.table),
         #runToken => WorkflowId newRunToken
       }
-    self connected eventStore append: "wf-1" after: 0 events: #(started, timer)
+    // While no engine runs: one that starts deletes the staging file of a write.
+    store := self connected eventStore
+    self connected destroy
+    store append: "wf-1" after: 0 events: #(started, timer)
     (Ets named: self.table) at: #changed put: true
-    self reconnect
+    self connect
     record := ScratchCore await: "wf-1" in: self connected engine
     self assert: record status equals: #running
     self assert: record suspended notNil
