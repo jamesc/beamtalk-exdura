@@ -213,10 +213,20 @@ typed Supervisor subclass: ExduraCore
     nil
 
   /// The records of the executions that match a filter, in the order of their
-  /// ids. Both keys are optional. A suspended execution is `#running`, and its
-  /// record's `suspended` says why.
+  /// ids, compared without regard to case. A suspended execution is `#running`,
+  /// and its record's `suspended` says why.
+  ///
+  /// All keys are optional. `#limit` is the most records to answer; without it,
+  /// all are answered. `#after` is an id, and the answer begins with the next
+  /// one. For the next page, pass the id of the last record. If there are fewer
+  /// records than `#limit`, they were the last.
+  ///
+  /// Raises an `EventStoreError` with reason `{#invalidLimit, limit}` if the
+  /// limit is not an Integer of 1 or more, or `{#invalidWorkflowId, id}` if
+  /// `#after` is no id.
   ///
   ///   core list: #{#status => #running, #workflowType => "OrderWorkflow"}
+  ///   core list: #{#limit => 100, #after => "order-100"}
   list: filter :: ExecutionFilter -> List(ExecutionRecord) =>
     self read: #list: withArguments: #(filter)
 

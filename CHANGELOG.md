@@ -53,6 +53,11 @@ lists every difference in behaviour.
 - HTTP: `:id` and `:name` are percent-encoded.
 - HTTP: errors answered 400 or 404. They can be 409, 500 and 503 too; the README has the list.
 - HTTP: an unknown `?status=` is a 400, where it listed everything.
+- HTTP: `GET /api/v1/workflows` answers at most 100 workflows, where it listed all. If there are more,
+  the answer has `next`: send it as `?after=` for the next page. `?limit=` asks for 1 to 1000. The
+  README says what holds while workflows change.
+- `list:` takes `#limit` and `#after` too, and still answers all workflows without them. The order is
+  that of the ids, now without regard to case.
 - HTTP: a value that JSON has no form for, such as a tuple, is written as the text that it prints
   as. It made the whole answer a 500.
 - HTTP: an unexpected error is a 500 with "internal error", and its message is in the log.

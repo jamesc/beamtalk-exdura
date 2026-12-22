@@ -202,6 +202,33 @@ typed TestCase subclass: ExduraClientTest
     self assert: (filtered collect: [:e | e workflowId]) equals: #("client-type-1")
     self assert: filtered first workflowType equals: "PassthroughWorkflow"
 
+  testListInPages -> Nil =>
+    #("b", "C", "a", "D") do: [:id | (self start: PassthroughWorkflow id: id args: #(1)) result]
+    client := self connected
+    ids := [:filter :: ExecutionFilter | (client list: filter) collect: [:e | e workflowId]]
+    // The case of an id does not count.
+    self assert: (ids value: #{}) equals: #("a", "b", "C", "D")
+    self assert: (ids value: #{#limit => 2}) equals: #("a", "b")
+    self assert: (ids value: #{#limit => 2, #after => "b"}) equals: #("C", "D")
+    self assert: (ids value: #{#limit => 5}) equals: #("a", "b", "C", "D")
+    self assert: (ids value: #{#after => "c"}) equals: #("D")
+    // There need not be an execution with that id.
+    self assert: (ids value: #{#after => "bb"}) equals: #("C", "D")
+    self assert: (ids value: #{#after => "D"}) equals: #()
+    self assert: (ids value: #{#status => #running, #limit => 1}) equals: #()
+
+  testListRefusesAWrongLimitOrId -> Nil =>
+    client := self connected
+    self
+      assert: (self reasonOf: [client list: #{#limit => 0}])
+      equals: {#invalidLimit, 0}
+    self
+      assert: (self reasonOf: [client list: #{#limit => -1}])
+      equals: {#invalidLimit, -1}
+    self
+      assert: (self reasonOf: [client list: #{#after => "a/b"}])
+      equals: {#invalidWorkflowId, "a/b"}
+
   // === Signal/query/cancel/resume ===
   testSignalReturnsNil -> Nil =>
     self run: "wf-1" steps: #({#signal, "test", #infinity})

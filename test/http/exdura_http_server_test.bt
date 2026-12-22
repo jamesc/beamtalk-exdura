@@ -2,7 +2,7 @@
 /// on a free port and a real engine.
 ///
 /// Fixtures: test/fixtures/passthrough_workflow.bt, order_workflow.bt,
-///           slow_workflow.bt
+///           slow_workflow.bt, scripted_workflow.bt, single_child_parent.bt
 TestCase subclass: ExduraHttpServerTest
   field: client = nil
   field: baseUrl = nil
@@ -154,6 +154,155 @@ TestCase subclass: ExduraHttpServerTest
     self assert: (body at: "error") equals: "unknown status: bogus"
     all := (HTTPClient get: self.baseUrl ++ "/api/v1/workflows?status=") unwrap
     self assert: all status equals: 200
+
+  // === Pages of GET /api/v1/workflows ===
+
+  /// Start workflows that end at once, and answer when all have ended.
+  startMany: ids :: List(String) =>
+    ids do: [:id | self startWorkflow: PassthroughWorkflow id: id args: #(1)]
+    ids do: [:id | self awaitStatus: id timeout: 10000]
+
+  /// The ids "p-001", "p-002" and so on.
+  idsTo: count :: Integer -> List(String) =>
+    (1 to: count) asList collect: [:n | "p-{n asString padLeft: 3 with: "0"}"]
+
+  /// The ids on one page, and its `next`, or nil.
+  page: query :: String -> Tuple =>
+    resp := self get: query
+    self assert: resp status equals: 200
+    body :: Dictionary := resp bodyAsJson unwrap
+    workflows :: List(Dictionary) := body at: "workflows"
+    {workflows collect: [:each | each at: "workflowId"], body at: "next" ifAbsent: [nil]}
+
+  /// The ids on each page, from the first to the last. `between` is evaluated
+  /// after each page that has a `next`, with the number of pages so far.
+  walk: query :: String between: between :: Block -> List =>
+    pages := #()
+    {ids, next} := self page: "?{query}"
+    pages := pages add: ids
+    [next notNil] whileTrue: [
+      pages size > 20 ifTrue: [self fail: "the walk does not end"]
+      between value: pages size
+      {more, following} := self page: "?{query}&after={next}"
+      pages := pages add: more
+      next := following
+    ]
+    pages
+
+  walk: query :: String -> List => self walk: query between: [:_ | nil]
+
+  testListOfNoWorkflows => self assert: (self page: "") equals: {#(), nil}
+
+  testListAnswers100WorkflowsAtATime =>
+    ids := self idsTo: 250
+    self startMany: (ids take: 100)
+    // Exactly one page has no next.
+    self assert: (self page: "") equals: {ids take: 100, nil}
+    self startMany: #(ids at: 101)
+    self assert: (self walk: "") equals: #(ids take: 100, #(ids at: 101))
+    self startMany: (ids drop: 101)
+    self assert: (self walk: "") equals: #(ids take: 100, (ids drop: 100) take: 100, ids drop: 200)
+    self assert: (self walk: "limit=250") equals: #(ids)
+    self assert: (self walk: "limit=249") equals: #(ids take: 249, #(ids at: 250))
+    self assert: (self page: "?limit=1000") equals: {ids, nil}
+    // Without a limit, Beamtalk answers all.
+    self assert: (self.client list: #{}) size equals: 250
+
+  testPagesOfAFilteredList =>
+    self startMany: #("a", "c", "e", "g")
+    #("b", "d", "f") do: [:id | self startWorkflow: SlowWorkflow id: id args: #(60000)]
+    self
+      assert: (self walk: "status=completed&limit=3")
+      equals: #(#("a", "c", "e"), #("g"))
+    self
+      assert: (self walk: "status=running&limit=2")
+      equals: #(#("b", "d"), #("f"))
+    self
+      assert: (self walk: "workflowType=PassthroughWorkflow&limit=2")
+      equals: #(#("a", "c"), #("e", "g"))
+    self
+      assert: (self walk: "workflowType=SlowWorkflow&status=running&limit=1")
+      equals: #(#("b"), #("d"), #("f"))
+    self
+      assert: (self walk: "workflowType=SlowWorkflow&status=completed&limit=1")
+      equals: #(#())
+
+  // A client that ignores the case would otherwise see ids twice or miss them.
+  testPagesAreInTheOrderOfIdsWithoutRegardToCase =>
+    self startMany: #("b", "C", "a", "D")
+    self assert: (self walk: "limit=1") equals: #(#("a"), #("b"), #("C"), #("D"))
+
+  testAPageCanEndWithAChild =>
+    self startWorkflow: SingleChildParent id: "zz-parent" args: #(21)
+    self awaitStatus: "zz-parent" timeout: 5000
+    child := (self.client list: #{#workflowType => "ChildDoubler"}) first
+    self assert: (self walk: "limit=1") equals: #(#(child workflowId), #("zz-parent"))
+
+  testAWalkWhileWorkflowsStartAndFinish =>
+    self startMany: #("b", "d", "f", "h")
+    #("c", "e", "g") do: [:id |
+      self
+        startWorkflow: ScriptedWorkflow
+        id: id
+        args: #(#{#table => #none, #steps => #({#signal, "go", #infinity})})
+    ]
+    pages := self
+      walk: "limit=2"
+      between: [:count |
+        count =:= 1 ifTrue: [
+          // "c" was the last of the page. "a" is too early for this walk.
+          self finish: #("c", "g")
+          self startMany: #("a", "bb", "ee")
+        ]
+      ]
+    self assert: pages equals: #(#("b", "c"), #("d", "e"), #("ee", "f"), #("g", "h"))
+
+  testAWalkOverAStatusWhileItChanges =>
+    #("a", "b", "c", "d", "e") do: [:id |
+      self
+        startWorkflow: ScriptedWorkflow
+        id: id
+        args: #(#{#table => #none, #steps => #({#signal, "go", #infinity})})
+    ]
+    // The workflow that the cursor names leaves the list, and so does a later one.
+    running := self
+      walk: "status=running&limit=2"
+      between: [:count | count =:= 1 ifTrue: [self finish: #("b", "c")]]
+    self assert: running equals: #(#("a", "b"), #("d", "e"))
+    completed := self
+      walk: "status=completed&limit=1"
+      between: [:count | count =:= 1 ifTrue: [self finish: #("a", "d")]]
+    self assert: completed equals: #(#("b"), #("c"), #("d"))
+
+  finish: ids :: List(String) =>
+    ids do: [:id |
+      self.client signal: id name: "go" payload: nil
+      self assert: (self awaitStatus: id timeout: 5000) status equals: #completed
+    ]
+
+  testAWrongLimitReturns400 =>
+    self startMany: #("a", "b")
+    #("0", "-1", "1001", "ten", "1.5", "1e2", "%201", "99999999999999999999") do: [:bad |
+      resp := self get: "?limit={bad}"
+      self assert: resp status equals: 400
+      body :: Dictionary(Dynamic, Dynamic) := resp bodyAsJson unwrap
+      self assert: (body at: "error") equals: "limit must be an integer from 1 to 1000"
+    ]
+    self assert: (self page: "?limit=") equals: {#("a", "b"), nil}
+
+  testAWrongCursorReturns400 =>
+    self startMany: #("a", "b")
+    // The last two are the base64 of "a/b" and of a byte that is not UTF-8.
+    #("a", "b-1", "!", "%20", "YS9i", "_w") do: [:bad |
+      resp := self get: "?after={bad}"
+      self assert: resp status equals: 400
+      body :: Dictionary(Dynamic, Dynamic) := resp bodyAsJson unwrap
+      self assert: (body at: "error") equals: "after must be the next of an earlier answer"
+    ]
+    self assert: (self page: "?after=") equals: {#("a", "b"), nil}
+    // The HTTP server refuses text that is not UTF-8 by itself.
+    self assert: (self get: "?after=%FF") status equals: 400
+    self assert: (self get: "?limit=%FF") status equals: 400
 
   // === GET /api/v1/workflows/:id/history ===
   testGetHistoryReturnsEvents =>
