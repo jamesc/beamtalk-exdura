@@ -628,16 +628,19 @@ keeps waiting, and so does `handle result`.
 `cancel:` on a suspended execution closes it without replay. The engine appends
 `CancelRequested`, unless the history has one, and `WorkflowCancelled`, then applies the close
 policy to the execution's running children (§4.7). That is how an execution whose class is gone
-for good, or whose history stays unreadable, is ended. If the history cannot be taken over
-(§9), nothing can be appended to it, so the close is recorded in a marker file,
-`<name>.cancelled` beside it. That is so for a history that is damaged or missing, and also for
-a whole one if a file operation fails, such as on a file that the engine may not open.
+for good, or whose history stays unreadable, is ended. If the history is damaged or missing,
+nothing can be appended to it, so the close is recorded in a marker file, `<name>.cancelled`
+beside it. If a file operation fails while the history is taken over (§9), as on a full disk,
+nothing is written. `cancel:` then raises `{#io, path, posix}`, and the execution stays
+suspended and can be cancelled again once the cause is fixed. If the file can never be opened
+or read again, an operator deletes it while the engine runs, and the history counts as missing.
 
 A `cancel:` that arrives while an execution is replayed, as after `resume:`, is recorded, and
 the workflow handles it once the replay is done. If the replay suspends the execution instead,
-the engine closes it like any suspended one. If the engine dies between the answer to `cancel:`
-and that close, the execution can be suspended after the restart with the request in its
-history. Another `cancel:` then closes it.
+the engine closes it like any suspended one. If a file operation fails then, the execution
+stays suspended, and the request holds for the replay after the next `resume:`. If the engine
+dies between the answer to `cancel:` and that close, the execution can be suspended after the
+restart with the request in its history. Another `cancel:` then closes it.
 
 The marker holds the execution's record as it stood at `cancel:`. That is every field the
 engine knew, which may be only the workflow id. It always includes `workflowId`, and it
@@ -931,7 +934,7 @@ Errors that cross the client API are structured errors, never `nil`. The `reason
 | `{#queryStateNotAvailable, workflowId}` | by `query:`, when a closed execution has no query state any more (§4.6) |
 | `{#wrongFormat, dataDir, found}` | by `connect:`, for a data directory that is not one of v0.3.0 (§9) |
 | `{#directoryInUse, dataDir, holder}` | by `connect:`, when another engine uses the data directory (§9) |
-| `{#io, path, posix}` | by `connect:`, when a file operation fails. After the start, a failed one suspends its execution instead (§9) |
+| `{#io, path, posix}` | by `connect:`, when a file operation fails. By `cancel:` on a suspended execution, when its history could not be taken over: nothing was recorded, and it is still suspended (§6.3). Any other failed file operation suspends its execution (§9) |
 
 A damaged or missing history raises nothing at the client. It suspends its execution, and the
 record's `suspended` says why.
