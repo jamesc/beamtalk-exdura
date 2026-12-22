@@ -105,6 +105,9 @@ typed Value subclass: HistoryStore
   /// is 0 and there is a history already (`#eexist`), or if it is not 0 and there
   /// is no file (`#noHistory`).
   ///
+  /// The `#eexist` check only helps a caller that breaks the rule of one owner.
+  /// Two that start the same history at the same moment can both pass it.
+  ///
   ///   store append: "wf-1" after: 3 events: #(completed)
   ///   // => #(ExduraEvent(4: WorkflowCompleted))
   append: workflowId :: String
@@ -213,7 +216,8 @@ typed Value subclass: HistoryStore
   /// logged; that can leave an empty file (see `deleteEmpty:`).
   ///
   /// Raises an `EventStoreError` if the history is damaged in any other way, or
-  /// if a file operation fails. The history is then as it was.
+  /// if a file operation fails. The history is then as it was, but `.torn` may
+  /// have the torn frame already, and gets it again next time.
   ///
   ///   store takeOver: "wf-1"   // => #(ExduraEvent(1: WorkflowStarted), ...)
   takeOver: workflowId :: String -> List(ExduraEvent) =>
