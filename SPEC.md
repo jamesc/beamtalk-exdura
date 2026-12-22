@@ -805,7 +805,10 @@ client destroy
   execution that closes meanwhile is answered once, with one of its two states.
 - `count` answers a dictionary with the number of executions that are `#running`, `#suspended`
   (which are also counted as `#running`), `#completed`, `#failed` and `#cancelled`. It counts
-  what is in memory and, by their folder, the files in `closed/`, and reads none of them.
+  each id once. The registry answers the open executions, and the closed ones that have not
+  moved yet. The caller's process then lists the names in `closed/`, takes all files of one
+  `<key>` as one execution with that folder's status, and leaves out the ids that the registry
+  answered. It reads no file.
 
 The HTTP API, when `#http` is given, exposes the same operations as JSON:
 
@@ -865,17 +868,32 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   `.etf.torn` file move with their history and keep their endings. So the place of a file says
   that the execution is closed and how, nothing has to be read to know it, and four lookups by
   name tell whether an id is taken, in any spelling.
-- **The move** happens after the closing event is acknowledged and the close is reported. It holds
-  up no request, and no caller waits for it. The files are linked into the new folder, that folder
-  is fsynced, and then the names in `events/` are deleted, the marker's last. A crash before the
-  fsync leaves the execution in `events/`, and node start finds the closing event and moves it
-  again. A crash after it leaves the files in both places. The events of a closed history never
-  change, so if the next move finds a file in `closed/` already, that one stays and the one in
-  `events/` is deleted. (A take-over between the two sets the claim byte of the shared file. That
-  byte means nothing in `closed/`.) No crash leaves an execution in neither place. On a system
-  without hard links the files are renamed instead. If a move fails, as on a full disk, that is
-  logged, the execution stays closed, in memory and in `events/`, and the next node start tries
-  again.
+- **All folders under `closed/` exist before anything moves.** The engine creates `closed/`, the
+  three status folders and the 256 in each of them before it writes `FORMAT`, and fsyncs each
+  folder that got a new entry, `<dataDir>` included. If that is cut short, there is no `exdura-4`
+  yet, and the next start does all of it again. So a move never creates a folder. If one is
+  missing later, the move fails.
+- **The move** happens after the closing event is acknowledged and fsynced, the close is
+  reported, and the execution's process has ended. It holds up no request, and no caller waits
+  for it. It has these steps:
+  1. Each file is linked into its new folder. If the name is there already, from a move that was
+     cut short, it stays as it is, because the events of a closed history never change.
+  2. The new folder is fsynced, also when every name was there already.
+  3. The names in `events/` are deleted: `.etf.torn` first, then `.etf`. If there is a
+     `.cancelled` marker, `events/` is then fsynced, and the marker is deleted last.
+
+  Until step 2 is done, everything is still in `events/`, so no crash and no power loss leaves
+  an execution in neither place. The last deletions are not fsynced. If they are lost, the files
+  are in both places, and node start finds the close and moves them again. The fsync before the
+  marker's deletion is needed, because a history that came back without its marker would look
+  open. A `.etf.torn` that came back alone is deleted at node start, if `closed/` has it. On a
+  system without hard links, step 1 writes a copy to a staging file, which is fsynced and renamed.
+- **Who moves.** The registry starts the move in a process of its own, for every close that it
+  learns of while the files are in `events/`: from the execution's process, from one that was
+  started again because the first died after its closing event, from a cancel by marker, or from
+  the histories read at node start. It drops the record from memory only after that process has
+  reported success. If the move fails, as on a full disk, or its process dies, that is logged,
+  the execution stays closed, in memory and in `events/`, and the next node start tries again.
 - **Who looks where.** A reader looks into `events/` first and then into `closed/`. Files move
   only in that direction, so it cannot miss one. A process that is started for an execution
   whose files have moved, because its predecessor died after the move, reports the close and
@@ -958,11 +976,11 @@ and before any event file exists. It is written to a temporary file, which is fs
 and followed by a directory fsync.
 
 A directory whose `FORMAT` holds `exdura-3` was written by v0.3.0, and is upgraded in place. It
-differs only in that nothing has moved to `closed/` yet. The engine takes the lock, replaces
-`FORMAT`, and starts. This first start reads every history, as v0.3.0 did at each start, and
+differs only in that nothing has moved to `closed/` yet. The engine takes the lock, creates the
+folders, replaces `FORMAT`, and starts. This first start reads every history, as v0.3.0 did at each start, and
 the closed ones then move while the engine works. A crash on the way needs no repair, because
-the next start goes on with what is left in `events/`. `FORMAT` is replaced before the first
-move, so v0.3.0 can never open a directory from which closed executions seem to be missing. It
+the next start goes on with what is left in `events/`. `FORMAT` is replaced after the folders
+under `closed/` are there and before the first move, so v0.3.0 can never open a directory from which closed executions seem to be missing. It
 refuses the directory with `{#wrongFormat, dataDir, found}`. To go back to v0.3.0, an operator
 runs `HistoryStore downgrade: dataDir` while no engine uses the directory. It moves every file
 back to `events/` under its original name, and writes `exdura-3` last.
