@@ -57,6 +57,26 @@ typed HistoryStore subclass: BlockableStore
   class slow: path :: String after: eventId :: Integer -> Nil =>
     (File mkdir: "{path}.slow{eventId}") unwrap
 
+  /// Have the start of the next run of the history `path` fail, though the
+  /// history can still be taken over.
+  ///
+  ///   BlockableStore blockSwap: "{dir}/events/wf-1.etf"
+  class blockSwap: path :: String -> Nil => (File mkdir: "{path}.noswap") unwrap
+
+  /// End what `blockSwap:` began.
+  ///
+  ///   BlockableStore unblockSwap: "{dir}/events/wf-1.etf"
+  class unblockSwap: path :: String -> Nil =>
+    (File deleteAll: "{path}.noswap") unwrap
+
+  startNextRun: workflowId :: String
+      events: events :: List(ExduraEvent)
+      to: held :: FileIdentity | Nil -> HeldHistory =>
+    path := self historyPath: workflowId
+    (File isDirectory: "{path}.noswap")
+      ifTrue: [EventStoreError signal: "Failed to rename to {path}" reason: {#io, path, #eio}]
+    super startNextRun: workflowId events: events to: held
+
   append: workflowId :: String
       after: lastEventId :: Integer
       events: events :: List(ExduraEvent)
