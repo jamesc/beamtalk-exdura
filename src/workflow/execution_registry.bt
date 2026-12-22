@@ -220,14 +220,7 @@ typed Server subclass: ExecutionRegistry
     entry := self entryOf: workflowId
     entry record isClosed ifTrue: [self notRunning: workflowId]
     entry record suspended isNil ifTrue: [^false]
-    record := entry record withSuspended: nil
-    self.entries := self.entries
-      at: (WorkflowId caseKey: workflowId)
-      put: (entry withRecord: record |> withCanceller: self deferReply)
-    (self launch: record cancelling: record) match: [
-      Result ok: _ -> nil;
-      Result error: e -> self suspended: workflowId reason: e message
-    ]
+    self closeSuspended: (entry withCanceller: self deferReply)
     true
 
   /// The records that match a filter, in the order of their ids. A suspended
@@ -292,8 +285,8 @@ typed Server subclass: ExecutionRegistry
     entry record
 
   /// The query state an execution closed with. Raises an `EventStoreError` if
-  /// the execution is not closed, or closed before the engine started
-  /// (SPEC.md §4.6).
+  /// the execution is not closed, closed before the engine started (SPEC.md
+  /// §4.6), or was cancelled while it was suspended.
   ///
   ///   (registry closedQueriesOf: "order-123") answer: "getStatus" for: "order-123"
   closedQueriesOf: workflowId :: String -> QueryState =>
@@ -301,10 +294,15 @@ typed Server subclass: ExecutionRegistry
     entry record isClosed ifFalse: [self notRunning: workflowId]
     entry queries match: [
       queries :: QueryState -> queries;
-      _ ->
+      _ -> [
+        // Only an execution that this engine has closed had a process here.
+        why := entry ended isNil
+          ifTrue: ["it closed before the engine last started"]
+          ifFalse: ["it was closed without running its code, as when it is cancelled while it is suspended"]
         EventStoreError
-          signal: "The query state of workflow {workflowId} is not available: it closed before the engine last started"
+          signal: "The query state of workflow {workflowId} is not available: {why}"
           reason: {#queryStateNotAvailable, workflowId}
+      ] value
     ]
 
   /// The deadline of a waiter has come.
@@ -429,6 +427,23 @@ typed Server subclass: ExecutionRegistry
     self.entries := self.entries at: key put: (entry withQueries: queries)
     self update: record
 
+  /// A process that still replays is about to accept a cancel request. If the
+  /// replay suspends the execution, that is cancelled like any suspended one, so
+  /// the request does not come to nothing. Sent with `!`.
+  ///
+  /// It is kept here, because the process may crash before its replay ends.
+  ///
+  ///   registry cancelAccepted: "order-123" process: self!
+  cancelAccepted: workflowId :: String process: process :: ExecutionProcess -> Nil =>
+    self cancelAccepted: true of: workflowId process: process
+
+  /// The replay of an execution has come to its end. From now on the workflow
+  /// handles its cancel requests itself, and may clean up. Sent with `!`.
+  ///
+  ///   registry replayed: "order-123" process: self!
+  replayed: workflowId :: String process: process :: ExecutionProcess -> Nil =>
+    self cancelAccepted: false of: workflowId process: process
+
   /// An execution's process stops, and the execution stays open
   /// (SPEC.md §6.3). Sent with `!`.
   ///
@@ -481,10 +496,44 @@ typed Server subclass: ExecutionRegistry
         |> withEnded: entry process
         |> withProcess: nil
         |> withCrashes: #()
+        |> withCancelAccepted: false
       )
+    entry cancelAccepted ifTrue: [self closeAccepted: key]
     nil
 
   // --- Private ---
+
+  /// Close a suspended execution whose cancel request was accepted before. If
+  /// the engine is stopping, the execution stays suspended: nobody waits for an
+  /// answer here, and the error would end this registry.
+  closeAccepted: key :: String -> Nil =>
+    suspended := self.entries at: key
+    [self closeSuspended: suspended]
+      on: EventStoreError
+      do: [:_e | self.entries := self.entries at: key put: suspended]
+    nil
+
+  cancelAccepted: accepted :: Boolean
+      of: workflowId :: String
+      process: process :: ExecutionProcess -> Nil =>
+    key := WorkflowId caseKey: workflowId
+    entry := self.entries at: key ifAbsent: [^nil]
+    entry process =:= process
+      ifTrue: [self.entries := self.entries at: key put: (entry withCancelAccepted: accepted)]
+    nil
+
+  /// Start a process that closes a suspended execution without a replay.
+  /// `entry` is the one to keep for it.
+  closeSuspended: entry :: RegistryEntry -> Nil =>
+    record := entry record withSuspended: nil
+    workflowId := record workflowId
+    self.entries := self.entries
+      at: (WorkflowId caseKey: workflowId)
+      put: (entry withRecord: record)
+    (self launch: record cancelling: record) match: [
+      Result ok: _ -> nil;
+      Result error: e -> self suspended: workflowId reason: e message
+    ]
 
   /// Start the process of an execution that is entered here. It is known at
   /// once, so that a request that comes before the process has begun waits
