@@ -498,10 +498,21 @@ typed Server subclass: ExecutionRegistry
         |> withCrashes: #()
         |> withCancelAccepted: false
       )
-    entry cancelAccepted ifTrue: [self closeSuspended: (self.entries at: key)]
+    entry cancelAccepted ifTrue: [self closeAccepted: key]
     nil
 
   // --- Private ---
+
+  /// Close a suspended execution whose cancel request was accepted before. If
+  /// the engine is stopping, the execution stays suspended: nobody waits for an
+  /// answer here, and the error would end this registry.
+  closeAccepted: key :: String -> Nil =>
+    suspended := self.entries at: key
+    [self closeSuspended: suspended]
+      on: EventStoreError
+      do: [:_e | self.entries := self.entries at: key put: suspended]
+    nil
+
   cancelAccepted: accepted :: Boolean
       of: workflowId :: String
       process: process :: ExecutionProcess -> Nil =>

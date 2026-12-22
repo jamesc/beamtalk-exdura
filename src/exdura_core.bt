@@ -134,7 +134,10 @@ typed Supervisor subclass: ExduraCore
   /// A suspended execution runs no more code. It is closed `#cancelled` when
   /// this answers, even if its history cannot be read (§6.3). One that is being
   /// replayed, as after `resume:`, handles the request once the replay is done.
-  /// If the replay suspends it instead, it is closed in the same way.
+  /// If the replay suspends it instead, it is closed in the same way. Only if
+  /// the engine itself stops or dies before that, the execution can be suspended
+  /// when the engine runs again. Its history has the request then, and another
+  /// `cancel:` closes it.
   ///
   ///   core cancel: "order-123"
   cancel: workflowId :: String -> Nil =>

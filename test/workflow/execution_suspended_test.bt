@@ -503,6 +503,26 @@ typed TestCase subclass: ExecutionSuspendedTest
     self assert: record suspended equals: nil
     self assert: record status equals: #cancelled
 
+  // The engine stops its executions, so there is nobody left who could close it.
+  testAnAcceptedCancelDoesNotDisturbAStop -> Nil =>
+    self givenReplayToMismatch: #({#signal, "go", #infinity}) after: #(self timerStarted)
+    self engine core cancel: "wf-1"
+    registry := self engine core registry
+    registry stopping
+    self engine release: "h"
+    ScratchCore
+      waitFor: "wf-1 to be suspended"
+      until: [(registry getExecution: "wf-1") suspended notNil]
+    self assert: registry isAlive
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #TimerStarted, #CancelRequested)
+    // The request can be repeated.
+    self engine restart
+    self engine await: "wf-1"
+    self engine core cancel: "wf-1"
+    self assert: (self record: "wf-1") status equals: #cancelled
+
   // The replay came to its end, so the workflow handles the request. A later
   // suspension keeps the history for the code that cleans up.
   testACancelInAReplayThatSucceedsRunsTheCleanup -> Nil =>
