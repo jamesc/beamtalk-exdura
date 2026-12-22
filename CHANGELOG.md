@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- An activity that sends heartbeats no longer fails if the activity pool dies while it runs. It
+  runs again under the same number, like any other activity.
+
 ## 0.3.0
 
 The engine is new. Workflow and activity classes keep their API (`ctx runActivity:…`,
