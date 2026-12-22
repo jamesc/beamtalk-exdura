@@ -1,0 +1,46 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The HTTP server goes on when its classes are reloaded. It holds no block, whose
+/// code the second reload would take.
+typed TestCase subclass: HttpReloadTest
+  field: client :: ExduraClient | Nil = nil
+
+  /// A reload affects every test that uses the class.
+  class serial -> Boolean => true
+
+  setUp -> Self =>
+    self.client := ExduraClient connect: #{
+      #dataDir => (ScratchStore freshDirectory: "http-reload"),
+      #http => #{#port => 0, #workflows => #(PassthroughWorkflow)}
+    }
+    self
+
+  tearDown -> Nil =>
+    self connected destroy
+    #(ExduraHttpApi, ExduraHttpServer, PassthroughWorkflow, ExduraClient, WorkflowHandle)
+      do: [:aClass | Reloader restore: aClass]
+    nil
+
+  connected -> ExduraClient =>
+    client :: ExduraClient := self.client
+    client
+
+  testTheServerGoesOnAfterReloads -> Nil =>
+    http :: ExduraHttpServer := self connected httpServer
+    port := http port
+    #(ExduraHttpApi, ExduraHttpServer, PassthroughWorkflow, ExduraClient, WorkflowHandle)
+      do: [:aClass | Reloader reload: aClass times: 3 every: 0]
+    resp := (HTTPClient
+      post: "http://localhost:{port}/api/v1/workflows"
+      body: (Json generate: #{
+        "workflowType" => "PassthroughWorkflow",
+        "id" => "wf-1",
+        "args" => #("hello")
+      }
+      )
+    ) unwrap
+    self assert: resp status equals: 202
+    self assert: (WorkflowHandle for: "wf-1" client: self connected) result equals: "hello"
+    still :: ExduraHttpServer := self connected httpServer
+    self assert: still pid equals: http pid

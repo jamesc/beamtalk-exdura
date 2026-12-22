@@ -91,7 +91,7 @@ If the process crashes after step 3, the engine replays events 1-3 (skipping the
 
 ## Activity heartbeats
 
-On the new engine, `ExduraCore`, a long activity can say that it is alive and store how far it
+A long activity can say that it is alive and store how far it
 got:
 
 ```beamtalk
@@ -122,10 +122,9 @@ ctx
 - **Timeout.** With `#heartbeatTimeout`, an attempt that is silent for that many milliseconds
   is killed, and the retry policy applies. If it was the last attempt, `ActivityTimedOut` has
   the reason `#heartbeatTimeout` (`#timeout` is for `#startToCloseTimeout`).
-- **Writing.** While an attempt runs, its details are written at most once in 5 seconds
-  (`#heartbeatWriteInterval` of `ExduraCore start:`), and the last ones when it ends. Every
-  heartbeat restarts the timeout, written or not. If the node dies, the details of up to the
-  last interval can be lost.
+- **Writing.** While an attempt runs, its details are written at most once in 5 seconds,
+  and the last ones when it ends. Every heartbeat restarts the timeout, written or not. If the
+  node dies, the details of up to the last 5 seconds can be lost.
 - **Reading.** `lastHeartbeatDetails` answers what was stored last before this attempt began,
   or `nil`.
 - **Replay.** `ActivityHeartbeat` events are not steps, and a replay reads only their details.
@@ -140,7 +139,7 @@ ctx
 
 ## Reloading code
 
-On the new engine, you can reload any class while workflows run, as often as you like. The
+You can reload any class while workflows run, as often as you like. The
 runtime keeps two versions of a class. The second reload kills the processes that still run the
 oldest one, and takes the code of its blocks. The engine notices that and goes on:
 
@@ -245,18 +244,14 @@ AGENTS.md         Agent development guide
 ## Spec
 
 [SPEC.md](SPEC.md) is the contract for v0.3.0, the engine rewrite tracked in
-[BT-6645](https://linear.app/beamtalk/issue/BT-6645). It describes the engine being built,
-which differs from this release in places:
+[BT-6645](https://linear.app/beamtalk/issue/BT-6645).
 
-- SPEC.md §12 lists every difference from v0.2.0 and the issue that makes the change. The
-  two that matter most today: an activity longer than 5 seconds fails, and activities of all
-  workflows run one at a time.
-- The new engine is being built beside the old one, as `ExduraCore`. So far it runs
-  workflows with activities, heartbeats, timers, signals, queries, cancellation, child
-  workflows and continue-as-new. When it starts, it resumes the workflows that had not closed.
-  A workflow that cannot be replayed is suspended, and can be resumed or cancelled.
-  One engine at a time can use a data directory; a second one does not start, and the error
-  names the first. This does not cover engines on different machines that share a network
-  file system, nor Windows.
-  `ExduraClient`, `ExduraSupervisor` and the HTTP server still use the v0.2.0 engine.
+- `ExduraClient`, `ExduraWorker`, `ExduraSupervisor` and the HTTP server use the new engine,
+  `ExduraCore`. The v0.2.0 engine is still in the source, unused, until it is deleted.
+- SPEC.md §12 lists every difference from v0.2.0. The new engine does not read v0.2.0 data:
+  `connect:` refuses the directory. Let your workflows finish on v0.2.0, then use a new
+  directory.
+- One engine at a time can use a data directory. A second one does not start, and the error
+  names the first. This does not cover engines on different machines that share a network file
+  system, nor Windows.
 - SPEC.md §13 lists what is not implemented, including task queues, sagas and metrics.

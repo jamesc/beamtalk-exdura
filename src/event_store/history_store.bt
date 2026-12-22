@@ -197,6 +197,12 @@ typed Value subclass: HistoryStore
   read: workflowId :: String -> List(ExduraEvent) =>
     (self scan: workflowId) events
 
+  /// Like `read:`, from the event with id `seq` on.
+  ///
+  ///   store readEvents: "wf-1" fromSeq: 2   // => #(ExduraEvent(2: ActivityScheduled), ...)
+  readEvents: workflowId :: String fromSeq: seq :: Integer -> List(ExduraEvent) =>
+    (self read: workflowId) select: [:event | event eventId >= seq]
+
   /// Whether an id has a history: a file with at least one complete frame
   /// (SPEC.md §4.7). A damaged frame counts, because an execution is there.
   /// This reads one header and changes no file, so any process may call it.

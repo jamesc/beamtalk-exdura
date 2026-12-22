@@ -1,0 +1,123 @@
+/// Test-only: the client of the v0.2.0 engine, for the tests of that engine. It
+/// goes with them.
+typed Actor subclass: OldClient
+  state: engine :: WorkflowEngine
+  state: eventStore :: EventStore
+
+  /// Create a client connected to an in-process workflow engine.
+  ///
+  /// In Phase 1, options are accepted but ignored — the client creates
+  /// a local EventStore and WorkflowEngine. Future phases will support
+  /// remote connections.
+  ///
+  /// ## Examples
+  /// ```beamtalk
+  /// client := OldClient connect: #{#host => "localhost"}
+  /// ```
+  class connect: options :: Dictionary -> OldClient =>
+    dataDir := options at: #dataDir ifAbsent: ["data"]
+    store := EventStore spawnWith: #{#dataDir => dataDir}
+    usePool := options at: #pool ifAbsent: [true]
+    pool := usePool ifTrue: [ActivityWorkerPool spawn] ifFalse: [nil]
+    eng := WorkflowEngine withStore: store pool: pool
+    self spawnWith: #{#engine => eng, #eventStore => store}
+
+  /// Start a workflow and return a OldHandle.
+  ///
+  /// The workflow begins executing asynchronously. Use the returned
+  /// handle to wait for the result.
+  ///
+  /// ## Examples
+  /// ```beamtalk
+  /// handle := client start: OrderWorkflow id: "order-1"
+  ///   args: #("data") taskQueue: "orders" options: #{}
+  /// result := handle result
+  /// ```
+  start: workflowClass :: Workflow class
+      id: workflowId :: String
+      args: args :: List
+      taskQueue: _queueName :: String
+      options: _options :: Dictionary -> OldHandle =>
+    self.engine startWorkflow: workflowClass id: workflowId args: args
+    OldHandle for: workflowId client: self
+
+  /// Send a signal to a running workflow.
+  ///
+  /// Records a SignalReceived event in the workflow's history and buffers
+  /// the signal in the engine. The signal will be delivered to the workflow
+  /// at the next safe point (after the current command completes).
+  ///
+  /// ## Examples
+  /// ```beamtalk
+  /// client signal: "wf-1" name: "approve" payload: #{#user => "alice"}
+  /// ```
+  signal: workflowId :: String name: signalName :: String payload: data :: Object -> Nil =>
+    self.engine bufferSignal: workflowId name: signalName payload: data
+
+  /// Query a running workflow's state via a registered query handler.
+  ///
+  /// Evaluates the named query handler against the workflow's cached
+  /// snapshot (captured at the last safe point). Returns the handler's
+  /// result. Raises an error if no handler or snapshot exists.
+  ///
+  /// ## Examples
+  /// ```beamtalk
+  /// status := client query: "wf-1" name: "getStatus"
+  /// ```
+  query: workflowId :: String name: queryName :: String -> Object =>
+    self.engine handleQuery: workflowId name: queryName
+
+  /// Cancel a running workflow.
+  ///
+  /// Records a WorkflowCancelled event in the workflow's history,
+  /// sets a cancellation flag that causes the WorkflowContext to raise
+  /// CancellationError at the next safe point, and cancels child workflows
+  /// per their parent-close policy.
+  ///
+  /// Workflows can catch CancellationError with `on:do:` for cleanup.
+  ///
+  /// ## Examples
+  /// ```beamtalk
+  /// client cancel: "wf-1"
+  /// ```
+  cancel: workflowId :: String -> Nil => self.engine cancelWorkflow: workflowId
+
+  /// List workflow executions matching a filter.
+  ///
+  /// Supported filter keys: #status (Symbol), #workflowType (String).
+  /// Pass an empty dictionary to list all executions.
+  ///
+  /// ## Examples
+  /// ```beamtalk
+  /// client list: #{#status => #running}
+  /// client list: #{}   // all executions
+  /// ```
+  list: filter :: Dictionary -> List => self.eventStore listExecutions: filter
+
+  /// Retrieve a workflow execution by ID (used by OldHandle).
+  ///
+  /// ## Examples
+  /// ```beamtalk
+  /// client getExecution: "wf-1"
+  /// ```
+  getExecution: workflowId :: String -> WorkflowExecution | Nil =>
+    self.eventStore getExecution: workflowId
+
+  /// Return the underlying WorkflowEngine (for testing/inspection).
+  engine -> WorkflowEngine => self.engine
+
+  /// Return the underlying EventStore (for testing/inspection).
+  eventStore -> EventStore => self.eventStore
+
+  /// Clean up resources (EventStore ETS tables, worker pool, supervisor).
+  ///
+  ///   client destroy
+  destroy -> Nil =>
+    // Non-supervised: clean up components individually
+    (Result tryDo: [self.engine activityPool]) match: [
+      Result ok: p -> Result tryDo: [p destroy];
+      Result error: _ -> nil
+    ]
+    [self.engine stop] on: Error do: [:e | nil]
+    [self.eventStore destroyWithFiles] on: Error do: [:e | nil]
+    [self.eventStore stop] on: Error do: [:e | nil]

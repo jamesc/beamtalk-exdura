@@ -1,157 +1,289 @@
-/// BT-1498: BUnit tests for ExduraClient and WorkflowHandle.
-///
-/// Tests the full client flow: connect, start workflow, wait for result,
-/// list executions, and handle timeout. Uses PassthroughWorkflow and
-/// TwoActivityWorkflow as test fixtures.
-TestCase subclass: ExduraClientTest
-  field: client = nil
-  field: testDir = "_build/bt-test-tmp/exdura-client"
+/// BUnit tests for ExduraClient and WorkflowHandle: connecting, every request,
+/// waiting for results, and the errors of SPEC.md §10.
+typed TestCase subclass: ExduraClientTest
+  // It holds the client, which a test may replace, and what the tests note.
+  field: table :: Symbol = #none
 
-  setUp =>
-    [File deleteAll: self.testDir] on: Error do: [:e | nil]
-    self.client := ExduraClient connect: #{#dataDir => self.testDir}
+  setUp -> Self =>
+    self.table := "client_{System uniqueId}" asAtom
+    Ets new: self.table type: #set
+    ScratchStore freshDirectory: "exdura-client"
+    self connect
     self
 
-  tearDown =>
-    self.client isNil ifFalse: [
-      [self.client destroy] on: Error do: [:e | nil]
-      [self.client stop] on: Error do: [:e | nil]
-    ]
-    self.client := nil
+  tearDown -> Nil =>
+    self connected destroy
+    (Ets named: self.table) delete
+    nil
 
   // ── Helpers ──
+  connect -> Nil =>
+    client := ExduraClient connect: #{#dataDir => self dataDir}
+    (Ets named: self.table) at: #client put: client
+    nil
 
-  /// Wait for a workflow to reach a terminal status (completed/failed/cancelled).
-  /// Polls every 50ms up to the given timeout in milliseconds.
-  awaitWorkflow: workflowId :: String timeout: timeoutMs :: Integer -> WorkflowExecution =>
-    deadline := Time nowMs + timeoutMs
-    [true] whileTrue: [
-      exec := self.client eventStore getExecution: workflowId
-      (exec isNil not and: [
-        exec status =:= #completed or: [exec status =:= #failed or: [exec status =:= #cancelled]]
-      ]
-      )
-        ifTrue: [^exec]
-      Time nowMs >= deadline ifTrue: [self error: "Timed out waiting for {workflowId}"]
-      Timer sleep: 50
-    ]
-    self error: "unreachable"
+  connected -> ExduraClient =>
+    client :: ExduraClient := (Ets named: self.table) at: #client
+    client
 
-  // === ExduraClient connect: ===
-  testConnectCreatesClient =>
-    self assert: self.client notNil
-    self assert: self.client engine notNil
-    self assert: self.client eventStore notNil
+  dataDir -> String => "_build/bt-test-tmp/exdura-client"
+
+  start: workflowClass :: Workflow class
+      id: workflowId :: String
+      args: args :: List -> WorkflowHandle =>
+    self connected start: workflowClass id: workflowId args: args taskQueue: "default" options: #{}
+
+  run: id :: String steps: steps :: List -> WorkflowHandle =>
+    self start: ScriptedWorkflow id: id args: #(#{#table => self.table, #steps => steps})
+
+  reasonOf: block :: Block(Object) -> Object | Nil =>
+    ScratchStore reasonFrom: block
+
+  // === connect: ===
+  testConnectCreatesClient -> Nil =>
+    self assert: (self connected engine isKindOf: ExduraCore)
+    self assert: self connected eventStore dataDir equals: self dataDir
+    self assert: self connected httpServer equals: nil
+
+  testConnectRefusesADirectoryInUse -> Nil =>
+    reason := self reasonOf: [ExduraClient connect: #{#dataDir => self dataDir}]
+    {kind, dataDir, holder :: String} := reason
+    self assert: kind equals: #directoryInUse
+    self assert: dataDir equals: self dataDir
+    self assert: (holder includesSubstring: "OS process {System pid}")
+    // The first engine is not disturbed.
+    self assert: (self start: PassthroughWorkflow id: "wf-1" args: #(1)) result equals: 1
+
+  testConnectRefusesDataOfTheOldVersion -> Nil =>
+    dir := ScratchStore freshDirectory: "exdura-client-old"
+    DurableFile makeDirectory: "{dir}/executions"
+    (File writeAll: "{dir}/executions/wf-1.etf" contents: "old") unwrap
+    self
+      assert: (self reasonOf: [ExduraClient connect: #{#dataDir => dir}])
+      equals: {#wrongFormat, dir, nil}
+    self
+      assert: (File listDirectory: dir) unwrap
+      equals: #("executions")
+    (File deleteAll: dir) unwrap
+
+  testConnectRefusesABadLimit -> Nil =>
+    dir := ScratchStore freshDirectory: "exdura-client-limit"
+    self
+      should: [ExduraClient connect: #{#dataDir => dir, #maxConcurrentActivities => 0}]
+      raise: #user_error
+    self deny: (File isDirectory: dir)
+
+  // Each engine has its own names, so one node can have several.
+  testTwoClientsInOneNode -> Nil =>
+    other := ExduraClient connect: #{#dataDir => (ScratchStore freshDirectory: "exdura-client-2")}
+    [
+      self start: PassthroughWorkflow id: "wf-1" args: #("one")
+      other start: PassthroughWorkflow id: "wf-1" args: #("two") taskQueue: "default" options: #{}
+      self assert: (WorkflowHandle for: "wf-1" client: self connected) result equals: "one"
+      self assert: (WorkflowHandle for: "wf-1" client: other) result equals: "two"
+    ] ensure: [other destroy]
 
   // === Start workflow and receive handle ===
-  testStartReturnsHandle =>
-    handle := self.client
-      start: PassthroughWorkflow
-      id: "client-wf-1"
-      args: #("hello")
-      taskQueue: "default"
-      options: #{}
-    self assert: handle notNil
+  testStartReturnsHandle -> Nil =>
+    handle := self start: PassthroughWorkflow id: "client-wf-1" args: #("hello")
+    self assert: (handle isKindOf: WorkflowHandle)
     self assert: handle workflowId equals: "client-wf-1"
 
+  testStartRefusesAnIdThatIsTaken -> Nil =>
+    (self start: PassthroughWorkflow id: "wf-1" args: #("first")) result
+    self
+      assert: (self reasonOf: [self start: PassthroughWorkflow id: "wf-1" args: #("second")])
+      equals: {#executionExists, "wf-1"}
+    self
+      assert: (self reasonOf: [self start: PassthroughWorkflow id: "WF-1" args: #("second")])
+      equals: {#executionExists, "wf-1"}
+    self
+      assert: (self connected getExecution: "wf-1") result
+      equals: "first"
+
+  testStartRefusesABadId -> Nil =>
+    #("", "a/b", "..", "a#1") do: [:id |
+      self
+        assert: (self reasonOf: [self start: PassthroughWorkflow id: id args: #(1)])
+        equals: {#invalidWorkflowId, id}
+    ]
+    self assert: (self connected list: #{}) equals: #()
+
   // === Handle result blocks until complete ===
-  testHandleResultBlocksAndReturns =>
-    handle := self.client
-      start: PassthroughWorkflow
-      id: "client-wf-2"
-      args: #("hello")
-      taskQueue: "default"
-      options: #{}
-    result := handle result: 5000
-    self assert: result equals: "hello"
+  testHandleResultBlocksAndReturns -> Nil =>
+    handle := self start: PassthroughWorkflow id: "client-wf-2" args: #("hello")
+    self assert: (handle result: 5000) equals: "hello"
+    self assert: handle result equals: "hello"
+
+  // The message of the close wakes the caller, who is waiting already.
+  testAWaitingHandleIsWokenByTheClose -> Nil =>
+    handle := self run: "wf-1" steps: #({#signal, "go", #infinity})
+    table := Ets named: self.table
+    (Erlang erlang) spawn: [table at: #answer put: handle result]
+    registry := self connected engine registry
+    ScratchCore
+      waitFor: "a waiting caller"
+      until: [
+        entries :: Dictionary := registry fieldAt: #entries
+        entry :: RegistryEntry := entries at: "wf-1"
+        entry waiters size =:= 1
+      ]
+    // The client is free although one of its callers waits.
+    self assert: (self connected query: "wf-1" name: "status") equals: "new"
+    self assert: (self connected signal: "wf-1" name: "go" payload: 7) equals: nil
+    ScratchCore waitFor: "the answer" until: [table includesKey: #answer]
+    self assert: (table at: #answer) equals: #(7)
 
   // === Handle result: timeout raises on timeout ===
-  testHandleResultTimesOut =>
-    handle := self.client
-      start: SlowWorkflow
-      id: "client-wf-timeout"
-      args: #(2000)
-      taskQueue: "default"
-      options: #{}
-    // SlowWorkflow sleeps for 10s; we give 500ms timeout
-    result := [handle result: 500] on: Error do: [:e | #timedOut]
+  testHandleResultTimesOut -> Nil =>
+    handle := self run: "client-wf-timeout" steps: #({#signal, "go", #infinity})
+    result := [handle result: 50] on: WaitTimeoutError do: [:e | #timedOut]
     self assert: result equals: #timedOut
+    // The workflow goes on.
+    self connected signal: "client-wf-timeout" name: "go" payload: 1
+    self assert: handle result equals: #(1)
+
+  testHandleResultRaisesTheFailure -> Nil =>
+    handle := self start: FailingWorkflow id: "wf-1" args: #("boom")
+    self assert: ([handle result] on: Error do: [:e | e message]) equals: "Workflow failed: boom"
+
+  testHandleResultOfACancelledWorkflow -> Nil =>
+    handle := self run: "wf-1" steps: #({#uncaught, {#signal, "go", #infinity}})
+    self assert: (self connected cancel: "wf-1") equals: nil
+    self assert: ([handle result] on: Error do: [:e | e message]) equals: "Workflow cancelled: wf-1"
+
+  testHandleFollowsAContinueAsNew -> Nil =>
+    handle := self run: "wf-1" steps: #({#again, #({#sleep, 1}, {#get, #none})})
+    self assert: handle result equals: #(nil, nil)
 
   // === Full client flow: start, wait, verify ===
-  testFullClientFlow =>
-    self.client
-      start: TwoActivityWorkflow
-      id: "client-wf-full"
-      args: #(5)
-      taskQueue: "default"
-      options: #{}
-    // Wait for workflow to complete
-    exec := self awaitWorkflow: "client-wf-full" timeout: 10000
-
-    // Verify execution completed with correct result
-    self assert: exec notNil
+  testFullClientFlow -> Nil =>
+    (self start: TwoActivityWorkflow id: "client-wf-full" args: #(5)) result
+    exec := self connected getExecution: "client-wf-full"
     self assert: exec status equals: #completed
     self assert: exec result equals: 20
 
+  testTheHistoryCanBeRead -> Nil =>
+    (self start: TwoActivityWorkflow id: "wf-1" args: #(5)) result
+    all := self connected eventStore readEvents: "wf-1" fromSeq: 1
+    self
+      assert: (all collect: [:e | e eventType])
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #ActivityScheduled,
+        #ActivityCompleted, #WorkflowCompleted
+      )
+    self
+      assert: (self connected eventStore readEvents: "wf-1" fromSeq: 5)
+      equals: (all drop: 4)
+
   // === list: returns filtered executions ===
-  testListReturnsAllExecutions =>
-    self.client
-      start: PassthroughWorkflow
-      id: "client-list-1"
-      args: #("a")
-      taskQueue: "default"
-      options: #{}
-    self.client
-      start: PassthroughWorkflow
-      id: "client-list-2"
-      args: #("b")
-      taskQueue: "default"
-      options: #{}
-    // Wait for workflows to complete
-    self awaitWorkflow: "client-list-1" timeout: 10000
-    self awaitWorkflow: "client-list-2" timeout: 10000
-    all := self.client list: #{}
-    self assert: all size >= 2
+  testListReturnsAllExecutions -> Nil =>
+    (self start: PassthroughWorkflow id: "client-list-1" args: #("a")) result
+    (self start: PassthroughWorkflow id: "client-list-2" args: #("b")) result
+    self
+      assert: ((self connected list: #{}) collect: [:e | e workflowId])
+      equals: #("client-list-1", "client-list-2")
 
-  testListFiltersByStatus =>
-    self.client
-      start: PassthroughWorkflow
-      id: "client-filter-1"
-      args: #("x")
-      taskQueue: "default"
-      options: #{}
-    // Wait for completion
-    self awaitWorkflow: "client-filter-1" timeout: 10000
-    completed := self.client list: #{#status => #completed}
-    self assert: completed size >= 1
-    completed do: [:e | self assert: e status equals: #completed]
+  testListFiltersByStatus -> Nil =>
+    (self start: PassthroughWorkflow id: "client-filter-1" args: #("x")) result
+    self run: "client-filter-2" steps: #({#signal, "go", #infinity})
+    completed := self connected list: #{#status => #completed}
+    self assert: (completed collect: [:e | e workflowId]) equals: #("client-filter-1")
+    self assert: completed first status equals: #completed
 
-  testListFiltersByWorkflowType =>
-    self.client
-      start: PassthroughWorkflow
-      id: "client-type-1"
-      args: #("x")
-      taskQueue: "default"
-      options: #{}
-    self awaitWorkflow: "client-type-1" timeout: 10000
-    filtered := self.client list: #{#workflowType => "PassthroughWorkflow"}
-    self assert: filtered size >= 1
-    filtered do: [:e | self assert: e workflowType equals: "PassthroughWorkflow"]
+  testListFiltersByWorkflowType -> Nil =>
+    (self start: PassthroughWorkflow id: "client-type-1" args: #("x")) result
+    (self start: TwoActivityWorkflow id: "client-type-2" args: #(1)) result
+    filtered := self connected list: #{#workflowType => "PassthroughWorkflow"}
+    self assert: (filtered collect: [:e | e workflowId]) equals: #("client-type-1")
+    self assert: filtered first workflowType equals: "PassthroughWorkflow"
 
-  // === Signal/query/cancel ===
-  testSignalReturnsNil =>
-    result := self.client signal: "wf-1" name: "test" payload: #{}
-    self assert: result equals: nil
+  // === Signal/query/cancel/resume ===
+  testSignalReturnsNil -> Nil =>
+    self run: "wf-1" steps: #({#signal, "test", #infinity})
+    self assert: (self connected signal: "wf-1" name: "test" payload: #{}) equals: nil
 
-  testQueryWithNoHandlersRaisesError =>
-    result := [self.client query: "wf-1" name: "getStatus"] on: Error do: [:e | #error]
-    self assert: result equals: #error
+  testQueryWithNoHandlersRaisesError -> Nil =>
+    self start: PassthroughWorkflow id: "wf-1" args: #(1)
+    self
+      assert: (self reasonOf: [self connected query: "wf-1" name: "getStatus"])
+      equals: {#unknownQuery, "wf-1", "getStatus"}
 
-  testCancelReturnsNil =>
-    // Start a workflow so cancel: has a valid target
-    self.client start: SlowWorkflow id: "cancel-wf-1" args: #(500) taskQueue: "default" options: #{}
-    // Wait for workflow to complete
-    self awaitWorkflow: "cancel-wf-1" timeout: 10000
-    // Cancel a completed workflow returns nil
-    result := self.client cancel: "cancel-wf-1"
-    self assert: result equals: nil
+  testCancelReturnsNil -> Nil =>
+    self run: "cancel-wf-1" steps: #({#signal, "go", #infinity})
+    self assert: (self connected cancel: "cancel-wf-1") equals: nil
+
+  testRequestsToAClosedExecutionRaise -> Nil =>
+    (self start: PassthroughWorkflow id: "wf-1" args: #(1)) result
+    self
+      assert: (self reasonOf: [self connected cancel: "wf-1"])
+      equals: {#notRunning, "wf-1"}
+    self
+      assert: (self reasonOf: [self connected signal: "wf-1" name: "go" payload: 1])
+      equals: {#notRunning, "wf-1"}
+    self
+      assert: (self reasonOf: [self connected resume: "wf-1"])
+      equals: {#notSuspended, "wf-1"}
+
+  testRequestsForAnUnknownExecutionRaise -> Nil =>
+    client := self connected
+    #(
+      [client getExecution: "none"],
+      [client signal: "none" name: "go" payload: 1],
+      [client query: "none" name: "status"],
+      [client cancel: "none"],
+      [client resume: "none"],
+      [(WorkflowHandle for: "none" client: client) result]
+    )
+      do: [:request | self assert: (self reasonOf: request) equals: {#unknownExecution, "none"}]
+
+  // The new code does not fit the history, and is then rolled back.
+  testASuspendedExecutionIsResumed -> Nil =>
+    timer := ScratchStore event: #TimerStarted payload: #{#duration => 1, #fireAt => 1}
+    started := ScratchStore
+      event: #WorkflowStarted
+      payload: #{
+        #workflowId => "wf-1",
+        #workflowType => "SwitchedWorkflow",
+        #args => #(self.table),
+        #runToken => WorkflowId newRunToken
+      }
+    // While no engine runs: one that starts deletes the staging file of a write.
+    store := self connected eventStore
+    self connected destroy
+    store append: "wf-1" after: 0 events: #(started, timer)
+    (Ets named: self.table) at: #changed put: true
+    self connect
+    record := ScratchCore await: "wf-1" in: self connected engine
+    self assert: record status equals: #running
+    self assert: record suspended notNil
+    self
+      assert: (self reasonOf: [self connected signal: "wf-1" name: "go" payload: 1])
+      equals: {#notRunning, "wf-1"}
+    (Ets named: self.table) at: #changed put: false
+    self assert: (self connected resume: "wf-1") equals: nil
+    self assert: (WorkflowHandle for: "wf-1" client: self connected) result equals: #done
+
+  // === The end of an engine ===
+
+  /// Stop the engine, and connect to the same directory.
+  reconnect -> Nil =>
+    self connected destroy
+    self connect
+
+  testAWorkflowGoesOnAfterDestroyAndConnect -> Nil =>
+    self run: "wf-1" steps: #({#signal, "a", #infinity}, {#signal, "b", #infinity})
+    self connected signal: "wf-1" name: "a" payload: 1
+    self reconnect
+    self connected signal: "wf-1" name: "b" payload: 2
+    self assert: ((WorkflowHandle for: "wf-1" client: self connected) result) equals: #(1, 2)
+
+  testAfterDestroyRequestsRaise -> Nil =>
+    handle := self run: "wf-1" steps: #({#signal, "go", #infinity})
+    client := self connected
+    client destroy
+    self assert: (self reasonOf: [client list: #{}]) equals: {#engineNotRunning}
+    self assert: (self reasonOf: [client eventStore]) equals: {#engineNotRunning}
+    self assert: (self reasonOf: [handle result]) equals: {#engineNotRunning}
+    self assert: client httpServer equals: nil
+    self assert: client destroy equals: nil

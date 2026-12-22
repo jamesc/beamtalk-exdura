@@ -1,227 +1,167 @@
-/// BT-1499: BUnit tests for ExduraSupervisor and ExduraWorker.
-///
-/// Tests the supervision tree structure, rest_for_one strategy, and the
-/// full ExduraWorker start: flow including running workflows through
-/// the client.
-TestCase subclass: ExduraSupervisorTest
-  field: client = nil
+/// BUnit tests for ExduraSupervisor and ExduraWorker: what they start, and what
+/// goes on when a part of it dies.
+typed TestCase subclass: ExduraSupervisorTest
+  // The clients a test makes, for tearDown to destroy.
+  field: clients :: Symbol = #none
 
-  /// EventStore/WorkflowEngine register under fixed names (ADR 0079) while
-  /// supervised — only one ExduraSupervisor may be alive at a time per
-  /// node, so this class can't run concurrently with another that also
-  /// spawns one.
-  class serial -> Boolean => true
+  setUp -> Self =>
+    self.clients := "supervisor_{System uniqueId}" asAtom
+    Ets new: self.clients type: #set
+    self
 
-  setUp => self
-
-  tearDown =>
-    self.client isNil ifFalse: [
-      [self.client destroy] on: Error do: [:e | nil]
-      [self.client stop] on: Error do: [:e | nil]
-    ]
-    self.client := nil
-    // This class relies on EventStore's default (shared, relative-to-cwd)
-    // "data" dir — ExduraSupervisor's own EventStore child spec has no
-    // #dataDir passthrough today, unlike the standalone ExduraClient
-    // connect: path. Delete only what THIS class can leave behind (the
-    // durable HTTP config a #http-configured ExduraWorker start: writes)
-    // so it never leaks into a later run of these same tests.
-    [File delete: "data/http_config.etf"] on: Error do: [:e | nil]
+  tearDown -> Nil =>
+    table := Ets named: self.clients
+    table keys do: [:client :: ExduraClient | client destroy]
+    table delete
+    nil
 
   // ── Helpers ──
+  worker: options :: Dictionary -> ExduraClient =>
+    self note: (ExduraWorker
+      start: (options at: #dataDir put: (ScratchStore freshDirectory: "exdura-supervisor"))
+    )
 
-  /// Wait for a workflow to reach a terminal status (completed/failed/cancelled).
-  /// Polls every 50ms up to the given timeout in milliseconds.
-  awaitWorkflow: workflowId :: String timeout: timeoutMs :: Integer -> WorkflowExecution =>
-    deadline := Time nowMs + timeoutMs
-    [true] whileTrue: [
-      exec := self.client eventStore getExecution: workflowId
-      (exec isNil not and: [
-        exec status =:= #completed or: [exec status =:= #failed or: [exec status =:= #cancelled]]
-      ]
+  note: client :: ExduraClient -> ExduraClient =>
+    (Ets named: self.clients) at: client put: true
+    client
+
+  run: workflowClass :: Workflow class
+      id: id :: String
+      args: args :: List
+      on: client :: ExduraClient -> Dynamic =>
+    (client start: workflowClass id: id args: args taskQueue: "default" options: #{}) result
+
+  post: id :: String to: port :: Integer -> HTTPResponse =>
+    (HTTPClient
+      post: "http://localhost:{port}/api/v1/workflows"
+      body: (Json generate: #{
+        "workflowType" => "PassthroughWorkflow",
+        "id" => id,
+        "args" => #("hello")
+      }
       )
-        ifTrue: [^exec]
-      Time nowMs >= deadline ifTrue: [self error: "Timed out waiting for {workflowId}"]
-      Timer sleep: 50
-    ]
-    self error: "unreachable"
+    ) unwrap
+
+  /// Kill the engine, and wait until another one runs.
+  killEngineOf: client :: ExduraClient -> Nil =>
+    old := self registryOf: client
+    (self coreOf: client) kill
+    ScratchCore
+      waitFor: "another engine"
+      until: [
+        now := Result tryDo: [client engine registry pid]
+        now isOk and: [now value =/= old]
+      ]
+    nil
+
+  registryOf: client :: ExduraClient -> Pid => client engine registry pid
+
+  coreOf: client :: ExduraClient -> Pid =>
+    pid :: Pid := (Erlang erlang) whereis: client engineName
+    pid
 
   // === ExduraSupervisor config (instance-side, ADR 0135) ===
-  testSupervisorStrategyIsRestForOne =>
-    self.client := ExduraWorker start: #{}
-    self assert: self.client supervisor strategy equals: #restForOne
+  // The engine and the HTTP server do not depend on each other's state.
+  testSupervisorStrategyIsOneForOne -> Nil =>
+    self assert: (self worker: #{}) supervisor strategy equals: #oneForOne
 
   // === ExduraWorker boots supervision tree and runs workflows ===
-  testWorkerBootsAndRunsWorkflows =>
-    // Start worker with custom config
-    self.client := ExduraWorker start: #{#maxConcurrentActivities => 25}
-    self assert: self.client notNil
-    self assert: self.client engine notNil
-    self assert: self.client eventStore notNil
+  testWorkerBootsAndRunsWorkflows -> Nil =>
+    client := self worker: #{#maxConcurrentActivities => 25}
+    supervisor := client supervisor
+    self assert: supervisor count equals: 1
+    self assert: ((supervisor which: ExduraCore) unwrap isKindOf: ExduraCore)
+    self
+      assert: (self run: PassthroughWorkflow id: "sup-wf-1" args: #("supervised") on: client)
+      equals: "supervised"
+    self
+      assert: (self run: TwoActivityWorkflow id: "sup-wf-2" args: #(5) on: client)
+      equals: 20
 
-    // Verify the supervisor started all 5 children (the 4 core components
-    // plus the always-present ExduraHttpServer, bound to nothing until
-    // `#http` config is given)
-    sup := self.client supervisor
-    self assert: sup notNil
-    self assert: sup count equals: 5
-    self assert: (sup which: EventStore) isOk
-    self assert: (sup which: ActivityWorkerPool) isOk
-    self assert: (sup which: WorkflowEngine) isOk
-    self assert: (sup which: TimerManager) isOk
-    self assert: (sup which: ExduraHttpServer) isOk
+  testTheLimitOfActivitiesReachesThePool -> Nil =>
+    client := self worker: #{#maxConcurrentActivities => 25}
+    pool := (ActivityPool named: (client engine nameOf: "Pool")) unwrap
+    self assert: (pool fieldAt: #limit) equals: 25
 
-    // Verify config was applied to the pool
-    pool := self.client engine activityPool
-    self assert: pool maxConcurrent equals: 25
+  // `beamtalk run .` starts the supervisor in this way, on the directory "data".
+  testASupervisorInAnotherTree -> Nil =>
+    dir := ScratchStore freshDirectory: "exdura-supervisor-nested"
+    supervisor := ExduraSupervisor spawnWith: #{#dataDir => dir}
+    client := self note: (ExduraClient for: supervisor)
+    self assert: client eventStore dataDir equals: dir
+    self assert: (self run: PassthroughWorkflow id: "wf-1" args: #(1) on: client) equals: 1
 
-    // Run a simple passthrough workflow through the supervised engine
-    wfId1 := "sup-wf-1-" ++ Time nowMs asString
-    handle := self.client
-      start: PassthroughWorkflow
-      id: wfId1
-      args: #("supervised")
+  // === The engine is started again, and the client finds it ===
+  testClientSurvivesAnEngineCrash -> Nil =>
+    client := self worker: #{}
+    handle := client
+      start: ApprovalWorkflow
+      id: "wf-1"
+      args: #("r")
       taskQueue: "default"
       options: #{}
-    result := handle result: 5000
-    self assert: result equals: "supervised"
-
-    // Run a two-activity workflow through the supervised engine
-    wfId2 := "sup-wf-2-" ++ Time nowMs asString
-    self.client start: TwoActivityWorkflow id: wfId2 args: #(5) taskQueue: "default" options: #{}
-    exec := self awaitWorkflow: wfId2 timeout: 10000
-    self assert: exec notNil
-    self assert: exec result equals: 20
-
-  // === A rest_for_one cascade restart leaves WorkflowEngine/TimerManager/
-  // ActivityWorkerPool functional, not wired to nil/dead refs ===
-  //
-  // Regression test: WorkflowEngine/TimerManager used to be wired up once
-  // via a post-start hook (then `ExduraSupervisor class initialize:`, now
-  // instance-side `initialize`), which only runs at the initial `supervise`
-  // call — not on OTP-driven restarts. A restarted
-  // WorkflowEngine came back with a nil eventStore and crashed on the next
-  // workflow call. Fixed by having WorkflowEngine/TimerManager resolve
-  // EventStore/WorkflowEngine/ActivityWorkerPool by name (ADR 0079) at
-  // use-time instead of caching a pid.
-  testEngineSurvivesEventStoreCrashCascade =>
-    self.client := ExduraWorker start: #{}
-    sup := self.client supervisor
-
-    storeBefore := (sup which: EventStore) unwrap
-    engineBefore := (sup which: WorkflowEngine) unwrap
-    poolBefore := (sup which: ActivityWorkerPool) unwrap
-    timerBefore := (sup which: TimerManager) unwrap
-
-    // Force-crash EventStore; rest_for_one restarts everything after it.
-    (Erlang erlang) exit: storeBefore pid reason: #kill
-    Timer sleep: 300
-
-    // Confirm the cascade actually restarted the downstream children —
-    // otherwise this test would trivially pass without exercising anything.
-    self assert: (storeBefore pid =:= (sup which: EventStore) unwrap pid) equals: false
-    self assert: (engineBefore pid =:= (sup which: WorkflowEngine) unwrap pid) equals: false
-    self assert: (poolBefore pid =:= (sup which: ActivityWorkerPool) unwrap pid) equals: false
-    self assert: (timerBefore pid =:= (sup which: TimerManager) unwrap pid) equals: false
-
-    // A workflow using an activity (exercises WorkflowEngine's EventStore
-    // and ActivityWorkerPool) must still complete after the restart.
-    wfId := "cascade-restart-" ++ Time nowMs asString
-    self.client start: TwoActivityWorkflow id: wfId args: #(5) taskQueue: "default" options: #{}
-    exec := self awaitWorkflow: wfId timeout: 10000
-    self assert: exec notNil
-    self assert: exec result equals: 20
-
-    // TimerManager (resolves engine/eventStore by name) must still work.
-    (sup which: TimerManager) unwrap reconstructPendingTimers: #()
+    self killEngineOf: client
+    // It goes on from its history.
+    client signal: "wf-1" name: "approve" payload: #{#approver => "alice"}
+    self assert: (client getExecution: "wf-1") suspended equals: nil
+    result :: Dictionary := handle result
+    self assert: (result at: #status) equals: "approved"
+    self assert: (self run: TwoActivityWorkflow id: "wf-2" args: #(5) on: client) equals: 20
 
   // === ExduraWorker starts a real, supervised ExduraHttpServer when #http is configured ===
-  testWorkerStartsSupervisedHttpServer =>
-    self.client := ExduraWorker start: #{
-      #workflows => #(PassthroughWorkflow),
-      #http => #{#port => 0}
-    }
-    http := self.client httpServer
-    self assert: http notNil
+  testWorkerStartsSupervisedHttpServer -> Nil =>
+    client := self worker: #{#workflows => #(PassthroughWorkflow), #http => #{#port => 0}}
+    http :: ExduraHttpServer := client httpServer
     self assert: http port > 0
+    self assert: client supervisor count equals: 2
+    self assert: (client supervisor which: ExduraHttpServer) unwrap == http
+    self assert: (self post: "sup-http-1" to: http port) status equals: 202
+    self assert: (WorkflowHandle for: "sup-http-1" client: client) result equals: "hello"
 
-    // It's the genuine, static ExduraSupervisor child, not a bare sibling actor.
-    sup := self.client supervisor
-    self assert: (sup which: ExduraHttpServer) unwrap == http
+  // === An engine crash leaves the HTTP server up, on the same port ===
+  testHttpServerSurvivesAnEngineCrash -> Nil =>
+    client := self worker: #{#workflows => #(PassthroughWorkflow), #http => #{#port => 0}}
+    before :: ExduraHttpServer := client httpServer
+    port := before port
+    self killEngineOf: client
+    after :: ExduraHttpServer := client httpServer
+    self assert: after port equals: port
+    self assert: (self post: "after-crash" to: port) status equals: 202
 
-    // Round-trip a real HTTP request through it.
-    baseUrl := "http://localhost:" ++ http port asString
-    resp := (HTTPClient
-      post: baseUrl ++ "/api/v1/workflows"
-      body: (Json generate: #{
-        "workflowType" => "PassthroughWorkflow",
-        "id" => "sup-http-1",
-        "args" => #("hello")
-      }
-      )
-    ) unwrap
-    self assert: resp status equals: 202
+  // Its listener is another process, which must give up the port.
+  testAnHttpServerThatIsKilledTakesItsPortAgain -> Nil =>
+    free := HTTPServer start: 0 handler: (HTTPRouter routes: #())
+    port := free port
+    free stop
+    client := self worker: #{#workflows => #(PassthroughWorkflow), #http => #{#port => port}}
+    old :: ExduraHttpServer := client httpServer
+    engine := self registryOf: client
+    old kill
+    ScratchCore
+      waitFor: "another HTTP server"
+      until: [
+        client httpServer match: [
+          new :: ExduraHttpServer -> new pid =/= old pid;
+          _ -> false
+        ]
+      ]
+    self assert: (self post: "after-kill" to: port) status equals: 202
+    // The engine did not notice.
+    self assert: (self registryOf: client) equals: engine
 
-  // === A rest_for_one cascade restart brings ExduraHttpServer back up,
-  // still listening and still wired to the (restarted) engine/store ===
-  //
-  // Regression test for the "known, still-open limitation" ExduraSupervisor's
-  // own doc used to describe: ExduraHttpServer previously lived under a
-  // nested DynamicSupervisor (ExduraHttpServerSupervisor), whose own
-  // one-shot `startChild:` args were lost — with nothing re-adding the
-  // child — whenever a rest_for_one cascade tore that nested supervisor
-  // down. Fixed by making ExduraHttpServer a plain static ExduraSupervisor
-  // child that durably records its own port/workflowClasses config on
-  // EventStore (setHttpConfig:) and re-reads it in `initialize` on every
-  // restart — cascade or direct crash — the same way WorkflowEngine/
-  // TimerManager already resolve their own collaborators by name instead
-  // of caching a pid. `#port => 0` rebinds to a fresh OS-assigned port on
-  // every restart rather than a fixed one — see
-  // ExduraHttpServer>>startListening's doc for why self-correcting the
-  // durable config to the actual bound port turned out to be unsafe.
-  testHttpServerSurvivesEventStoreCrashCascade =>
-    self.client := ExduraWorker start: #{
-      #workflows => #(PassthroughWorkflow),
-      #http => #{#port => 0}
-    }
-    sup := self.client supervisor
-    httpBefore := (sup which: ExduraHttpServer) unwrap
+  testAPortThatIsTakenFailsTheStart -> Nil =>
+    other := HTTPServer start: 0 handler: (HTTPRouter routes: #())
+    outcome := Result tryDo: [self worker: #{#http => #{#port => other port}}]
+    other stop
+    self assert: outcome isError
+    // The engine has not been left behind.
+    self
+      assert: (self run: PassthroughWorkflow id: "wf-1" args: #(1) on: (self worker: #{}))
+      equals: 1
 
-    storeBefore := (sup which: EventStore) unwrap
-
-    // Force-crash EventStore; rest_for_one restarts everything after it,
-    // including ExduraHttpServer.
-    (Erlang erlang) exit: storeBefore pid reason: #kill
-    Timer sleep: 300
-
-    // Confirm the cascade actually restarted ExduraHttpServer too —
-    // otherwise this test would trivially pass without exercising anything.
-    httpAfter := (sup which: ExduraHttpServer) unwrap
-    self assert: (httpBefore pid =:= httpAfter pid) equals: false
-
-    // It must have come back up listening (a fresh OS-assigned port),
-    // not silently missing.
-    self assert: httpAfter port > 0
-
-    // A real HTTP request must still round-trip through the restarted
-    // listener, wired to the (also-restarted) engine/store.
-    baseUrl := "http://localhost:" ++ httpAfter port asString
-    resp := (HTTPClient
-      post: baseUrl ++ "/api/v1/workflows"
-      body: (Json generate: #{
-        "workflowType" => "PassthroughWorkflow",
-        "id" => "cascade-http-" ++ Time nowMs asString,
-        "args" => #("hello")
-      }
-      )
-    ) unwrap
-    self assert: resp status equals: 202
-
-    // The OLD, pre-cascade instance is not part of the tree anymore and
-    // `ExduraSupervisor terminate:`'s Actor>>terminate: hook is only
-    // reliably invoked for a supervisor's own graceful `stop` — not for a
-    // rest_for_one cascade tearing a sibling away mid-tree (a real,
-    // separate beamtalk-runtime gap outside this repo's scope). Stop its
-    // listener explicitly so this test doesn't leak a bound socket into
-    // whichever test runs next.
-    [httpBefore destroy] on: Error do: [:e | nil]
+  testDestroyStopsTheHttpServer -> Nil =>
+    client := self worker: #{#workflows => #(PassthroughWorkflow), #http => #{#port => 0}}
+    http :: ExduraHttpServer := client httpServer
+    port := http port
+    client destroy
+    self assert: (HTTPClient get: "http://localhost:{port}/api/v1/workflows") isError
