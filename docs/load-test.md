@@ -158,9 +158,30 @@ process of a random workflow is killed each second, and a part of the engine eac
 - Processes and open files stay level.
 - Disk use is about 4 KiB for each execution.
 - Memory grows by about 1.3 KiB for each finished execution, after garbage collection.
-- CPU time grows from 19 to 50 seconds a minute at the same load. Most of that is the engine
-  reading all histories again after a part was killed. What the rest is
-  wasn't measured.
+- CPU time grows from 19 to 50 seconds a minute at the same load. All of that growth comes from the
+  kills, and a part of it is fixed since. The next section has the numbers.
+
+### Why the CPU time grew
+
+The same load for 2.5 to 3 minutes, on data directories that already hold finished histories. CPU
+seconds a minute, without the first row, in which the engine reads all of them:
+
+| histories at the start | no kills | a part of the engine a minute | workflow processes, before | after |
+|---|---|---|---|---|
+| 0 | 16 | 16 | 16, 17 | 16 |
+| 24000 | 17 | 26 | 21, 24 | 16 |
+| 48000 | 15 | 35 | 27, 37 | 17 |
+
+One run for each number, on main at 58a14cd; "after" is the change to the staging files below.
+
+- **Without kills nothing grows.** That also holds over time: in 30 minutes without kills, with 47,997
+  executions at the end, each minute took 13 to 17 seconds. The first 15 minutes averaged 14.5 and
+  the last 15.3, which is within the spread. So finished workflows do not slow a node down.
+- **When a part of the engine is killed**, the engine starts again and reads all histories: about 20
+  seconds of CPU time for 48,000.
+- **When the process of a workflow was killed**, the next one looked for the staging files that it had
+  left, and listed all histories for that: 423 ms for 48,000. Staging files now have a directory of
+  their own, and only that is listed.
 
 ## Limits
 
