@@ -6,8 +6,9 @@
 /// It is linked to the execution process that dispatched it, so it dies with
 /// that process, and it reports to it by message. It reports its start from
 /// `initialize`, before it links: any later death then reaches the execution
-/// process as an exit, after the start. It does so at the very end, so that a
-/// task that could not start has reported nothing.
+/// process as an exit, after the start. Whatever else may raise comes before the
+/// report. The pool starts a task again that found no room on the node, and the
+/// timeouts of the attempt must not run from a start that failed.
 ///
 /// ## Examples
 /// ```beamtalk

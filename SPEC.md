@@ -144,10 +144,11 @@ under the same number. An activity that brings the node down can therefore be re
 limit. Each recorded failure adds one fsynced event, so unlimited retry grows the history for
 as long as it lasts.
 
-An attempt that cannot start because the node has as many processes as it may have (`erl +P`)
-is not an attempt. Nothing is recorded or counted against the retry policy, and the activity
-keeps its place among the running ones (§7). The engine tries again after 100 ms, and then after
-delays that double up to 2 seconds, until the attempt can start, under the same number. The
+An attempt that cannot start because the node has as many processes as it may have (`erl +P`) is
+not an attempt. Nothing is recorded or counted against the retry policy, and the activity keeps
+its place among the running ones (§7). The engine tries again until the attempt can start, under
+the same number: whenever another activity has ended, and after 100 ms, and then after delays
+that double up to 2 seconds. Once an attempt has started, the delays begin with 100 ms again. The
 timeouts of an attempt begin when it does. Until then the record's `delayed` says why the
 activity waits (§5.3). It is `nil` once the attempt has started. Like the record it is in memory
 only: after a restart it is `nil`, until the attempt finds no room again. An attempt that cannot

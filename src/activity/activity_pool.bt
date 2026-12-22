@@ -9,9 +9,9 @@
 ///
 /// If the node has no room for another process, no task can start. Those that
 /// have a place then keep it, and the pool tries to start them again, in their
-/// order, after a delay that grows from `firstDelay` to `longestDelay`. Such an
-/// attempt has not begun, so its execution process counts nothing. It is only
-/// told the reason.
+/// order: when a task has ended, which leaves room for one, and after a delay
+/// that grows from `firstDelay` to `longestDelay`. Such an attempt has not begun,
+/// so its execution process counts nothing. It is only told the reason.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -92,6 +92,7 @@ typed Server subclass: ActivityPool
     message match: [
       {#DOWN, monitor, #process, _, _} -> [
         self forget: monitor
+        self startFirst
         self admit
       ] value;
       {#startDelayed} -> self startDelayed;
@@ -118,7 +119,7 @@ typed Server subclass: ActivityPool
     [self hasPlace and: [self.waiting isEmpty not]] whileTrue: [
       {job, rest} := self.waiting dequeue
       self.waiting := rest
-      // Whatever kept the others from starting is tried again by the timer only.
+      // If there is no room for the others, there is none for this one.
       (self.delayed isEmpty and: [self start: job]) ifFalse: [self delay: job]
     ]
     nil
@@ -131,22 +132,30 @@ typed Server subclass: ActivityPool
     job owner
       activityDelayed: job token
       reason: "{job activityClass}>>{job selector} waits to start: {ProcessLimit reached}"!
-    self.timer isNil ifTrue: [self tryLater]
+    self.timer isNil ifTrue: [
+      self.delay := self class firstDelay
+      self tryLater
+    ]
     nil
 
   tryLater -> Nil =>
     self.timer := Timer send: {#startDelayed} to: self after: self.delay
     nil
 
-  /// Start those that found no room, until one finds none again.
+  /// Start those that found no room, until one finds none again. Each start is
+  /// progress, so the delays begin anew.
+  startFirst -> Nil =>
+    [self.delayed isEmpty not and: [self start: self.delayed first]] whileTrue: [
+      self.delayed := self.delayed rest
+      self.delay := self class firstDelay
+    ]
+    nil
+
+  /// The timer has come, and is set again if some still find no room.
   startDelayed -> Nil =>
     self.timer := nil
-    before := self.delayed size
-    [self.delayed isEmpty not and: [self start: self.delayed first]]
-      whileTrue: [self.delayed := self.delayed rest]
-    self.delay := (self.delayed isEmpty or: [self.delayed size < before])
-      ifTrue: [self class firstDelay]
-      ifFalse: [self.delay * 2 min: self class longestDelay]
+    self.delay := self.delay * 2 min: self class longestDelay
+    self startFirst
     self.delayed isEmpty ifFalse: [self tryLater]
     self admit
 

@@ -75,6 +75,12 @@ typed TestCase subclass: ProcessLimitTest
       assert: started
       equals: 1
 
+  // The next try by the timer comes almost 2 seconds later.
+  testAnActivityStartsWhenAnotherEnds -> Nil =>
+    {took, result} := self call: #class_takeTurnsIn:
+    self assert: result equals: #(0, 1)
+    self assert: took < 1000
+
   testAWorkflowIsCancelledWhileItsActivityWaitsForRoom -> Nil =>
     {record, started} := self call: #class_cancelIn:
     self assert: record status equals: #cancelled
