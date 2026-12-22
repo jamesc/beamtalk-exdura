@@ -39,6 +39,9 @@ lists every difference in behaviour.
 - `getExecution:` raises for an unknown id, where it answered nil. It and `list:` answer
   `ExecutionRecord`s. The reason of a failure is in `error`, no longer in `result`.
   `suspended` has the reason of a suspension.
+- An activity that cannot start because the node has as many processes as it may have (`erl +P`)
+  waits until there is room, and has not failed. The record's `delayed`, also over HTTP, says why it
+  waits.
 - `signal:` and `cancel:` raise if the workflow is closed or suspended.
 - `start:` raises an `EventStoreError` with reason `{#processLimit, limit}` when the node has as many
   processes as it may have (`erl +P`). Nothing is recorded, and the id is free. HTTP answers 503.
@@ -48,7 +51,7 @@ lists every difference in behaviour.
   Requests of that client then raise `{#engineNotRunning}`.
 - Event timestamps are milliseconds.
 - HTTP: an execution has the fields `workflowId`, `workflowType`, `status`, `result`, `error`,
-  `suspended`, `parentWorkflowId`, `startedAt` and `closedAt`, with times in milliseconds.
+  `suspended`, `delayed`, `parentWorkflowId`, `startedAt` and `closedAt`, with times in milliseconds.
   `runId` and `taskQueue` are gone, and the reason of a failure is in `error`, not in `result`.
 - HTTP: the cancel route answers `{"status": "cancelRequested"}`, where it said `"cancelled"`. The
   workflow is cancelled when its cleanup has ended.

@@ -48,7 +48,63 @@ typed TestCase subclass: ProcessLimitTest
       assert: result
       equals: #(7)
 
-  testAnActivityWithoutRoomSaysSo -> Nil =>
+  delay -> String => "GateActivity>>pass: waits to start: {self limit}"
+
+  // The second workflow waits for a place, as it would with room on the node.
+  testAnActivityWaitsForRoom -> Nil =>
+    {delays, first, second, types, started} := self call: #class_delayIn:
     self
-      assert: (self call: #class_runActivityIn:)
-      equals: "Activity failed: Could not start the activity: {self limit}"
+      assert: delays
+      equals: {self delay, nil}
+    self
+      assert: first result
+      equals: #(0, 1)
+    self
+      assert: first delayed
+      equals: nil
+    self
+      assert: second result
+      equals: #(0, 1)
+    self
+      assert: types
+      equals: #(
+        #WorkflowStarted, #SignalReceived, #ActivityScheduled, #ActivityCompleted,
+        #WorkflowCompleted
+      )
+    self
+      assert: started
+      equals: 1
+
+  testAWorkflowIsCancelledWhileItsActivityWaitsForRoom -> Nil =>
+    {record, started} := self call: #class_cancelIn:
+    self assert: record status equals: #cancelled
+    self assert: record delayed equals: nil
+    self assert: started equals: 0
+
+  testAnActivityThatWaitsForRoomOutlivesTheNode -> Nil =>
+    peer :: Pid := self.peer
+    osPid := PeerNode osPidOf: peer
+    dir := self.dir
+    (Erlang erlang) spawn: [
+      Result tryDo: [PeerNode on: peer run: {#'bt@crowded_node', #class_waitIn:, #(nil, dir)}]
+    ]
+    ScratchCore waitFor: "the activity to wait" until: [File isDirectory: "{dir}/delayed"]
+    OS run: "kill -9 {osPid}"
+    table := Ets new: #crowdedGate type: #set
+    table at: #open put: true
+    core := ScratchCore open: #{#dataDir => dir, #name => #processLimitTest}
+    [
+      self
+        assert: (ScratchCore await: "wf-1" in: core) result
+        equals: #(0, 1)
+      self
+        assert: ((core store read: "wf-1") collect: [:event | event eventType])
+        equals: #(
+          #WorkflowStarted, #SignalReceived, #ActivityScheduled, #ActivityCompleted,
+          #WorkflowCompleted
+        )
+    ]
+      ensure: [
+        core stop
+        table delete
+      ]

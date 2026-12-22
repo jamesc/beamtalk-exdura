@@ -50,6 +50,11 @@ typed Object subclass: ProcessLimit
   ///
   ///   ProcessLimit causeOf: e
   class causeOf: problem :: Exception -> String =>
-    (self isCauseOf: problem)
-      ifTrue: ["the node has reached its limit of {self size} processes (erl +P)"]
-      ifFalse: [problem message]
+    (self isCauseOf: problem) ifTrue: [self reached] ifFalse: [problem message]
+
+  /// What an error or a record says when the limit is the cause.
+  ///
+  ///   ProcessLimit reached
+  ///   // => "the node has reached its limit of 1048576 processes (erl +P)"
+  class reached -> String =>
+    "the node has reached its limit of {self size} processes (erl +P)"

@@ -531,12 +531,25 @@ typed Server subclass: ExecutionProcess
   // the current one is discarded. What a kept attempt says of itself is noted at
   // once, and what became of it is postponed.
 
+  /// An attempt has its place in the pool, but could not start. The pool tries
+  /// again, and nothing is recorded or counted (SPEC.md §4.2). The execution's
+  /// record has `reason` for as long as that lasts. Sent with `!`.
+  ///
+  ///   execution activityDelayed: token reason: "OrderActivities>>pay: waits to start: ..."!
+  activityDelayed: token :: Reference reason: reason :: String -> Nil =>
+    (self attempt: token) isNil ifTrue: [^nil]
+    Logger
+      warning: "exdura: an activity of workflow {self.workflowId} is delayed: {reason}"
+      metadata: #{#workflowId => self.workflowId}
+    self noteDelay: reason
+
   /// An attempt began, so its timeouts start now. Sent with `!`.
   ///
   ///   execution activityStarted: token task: self pid!
   activityStarted: token :: Reference task: task :: Pid -> Nil =>
     (self attempt: token) match: [
       step :: ActivityStep -> [
+        self noteDelay: nil
         self putAttempt: (step withTask: task |> withLastBeat: (Time monotonic: #millisecond))
         timeout := step options startToCloseTimeout
         timeout isNil ifFalse: [self send: {#attemptTimedOut, token} after: timeout]
@@ -567,12 +580,15 @@ typed Server subclass: ExecutionProcess
     (self postpone: #activityFailed:error:errorClass: with: #(token, error, errorClass))
       ifTrue: [^nil]
     (self currentStep: token) match: [
-      step :: ActivityStep ->
+      step :: ActivityStep -> [
+        // It may be an attempt that never began.
+        self noteDelay: nil
         (self retries: step errorClass: errorClass)
           ifTrue: [self retry: step error: error]
           ifFalse: [
             self settle: #ActivityFailed payload: #{#commandId => step commandId, #error => error}
-          ];
+          ]
+      ] value;
       _ -> nil
     ]
 
@@ -1638,6 +1654,15 @@ typed Server subclass: ExecutionProcess
     nil
 
   // --- Private: activities ---
+
+  /// Show in the record why the current activity cannot start, or no longer. A
+  /// closed execution is reported by whatever closed it.
+  noteDelay: reason :: String | Nil -> Nil =>
+    self.record delayed =:= reason ifTrue: [^nil]
+    self.record := self.record withDelayed: reason
+    self.record isClosed ifFalse: [self report]
+    nil
+
   dispatch: step :: ActivityStep -> Nil =>
     self.step := step
     self.activityLosses := self.activityLosses startedIn: step activityClass
@@ -1935,7 +1960,7 @@ typed Server subclass: ExecutionProcess
       ^nil
     ]
     (ActivityPool named: self.pool) unwrap withdraw: step token!
-    nil
+    self noteDelay: nil
 
   /// Deliver `message` to `handleInfo:` after `delay` milliseconds, as
   /// `{#later, 0, message}`. One timer holds at most 2^32 - 1 ms, so a longer

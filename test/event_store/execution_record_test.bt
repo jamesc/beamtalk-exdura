@@ -117,6 +117,7 @@ typed TestCase subclass: ExecutionRecordTest
     self assert: record result equals: nil
     self assert: record error equals: nil
     self assert: record suspended equals: nil
+    self assert: record delayed equals: nil
     self assert: record parentWorkflowId equals: nil
     self assert: record startedAt equals: nil
     self assert: record closedAt equals: nil
@@ -149,6 +150,7 @@ typed TestCase subclass: ExecutionRecordTest
         "workflowType" => nil,
         "status" => "running",
         "suspended" => nil,
+        "delayed" => nil,
         "result" => nil,
         "error" => nil,
         "parentWorkflowId" => nil,
@@ -165,4 +167,4 @@ typed TestCase subclass: ExecutionRecordTest
     }
     self
       assert: (Json generate: full)
-      equals: "\{""closedAt"":9,""error"":null,""parentWorkflowId"":null,""result"":5,""startedAt"":7,""status"":""completed"",""suspended"":null,""workflowId"":""wf-1"",""workflowType"":""T""}"
+      equals: "\{""closedAt"":9,""delayed"":null,""error"":null,""parentWorkflowId"":null,""result"":5,""startedAt"":7,""status"":""completed"",""suspended"":null,""workflowId"":""wf-1"",""workflowType"":""T""}"

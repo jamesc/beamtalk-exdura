@@ -142,9 +142,17 @@ will be retried is recorded as `ActivityAttemptFailed` with its attempt number a
 one. An attempt that is still running when the node dies is not recorded, and it runs again
 under the same number. An activity that brings the node down can therefore be retried without
 limit. Each recorded failure adds one fsynced event, so unlimited retry grows the history for
-as long as it lasts. The
-final outcome is recorded as `ActivityCompleted`, `ActivityFailed`, or `ActivityTimedOut` when
-the last attempt ended by a timeout. A final failure raises an `Error` in the body whose
+as long as it lasts.
+
+An attempt that cannot start because the node has as many processes as it may have (`erl +P`)
+is not an attempt. Nothing is recorded or counted against the retry policy, and the activity
+keeps its place among the running ones (§7). The engine tries again after 100 ms, and then after
+delays that double up to 2 seconds, until the attempt can start, under the same number. The
+timeouts of an attempt begin when it does. Until then the record's `delayed` says why the
+activity waits (§5.3). An attempt that cannot start for any other reason has failed.
+
+The final outcome is recorded as `ActivityCompleted`, `ActivityFailed`, or `ActivityTimedOut`
+when the last attempt ended by a timeout. A final failure raises an `Error` in the body whose
 message carries the reason. Replay uses `ActivityAttemptFailed` only to count attempts. It is
 never a step's result.
 
@@ -513,7 +521,8 @@ recorded is delivered, that input is never acted on, live or on replay. The one 
 
 Each execution has a record: `workflowId`, `workflowType`, `args`, `runToken`, `status`
 (`#running`, `#completed`, `#failed`, `#cancelled`), `suspended` (the reason, or `nil`; §6.3),
-`result`, `error`, `parentWorkflowId`, `parentClosePolicy`, `startedAt`, `closedAt`. Records
+`delayed` (why the activity that the body waits for cannot start, or `nil`; §4.2), `result`,
+`error`, `parentWorkflowId`, `parentClosePolicy`, `startedAt`, `closedAt`. Records
 are held in memory only. They are a view of the histories, never a second store. There is one
 exception to "memory only": the `.cancelled` marker (§6.3). It closes an execution whose
 history cannot be appended to, and a record built for that execution is `#cancelled`. At node
@@ -814,8 +823,9 @@ goes on after the last id of the one before, so only new executions with later i
 longer.
 
 An execution has the fields `workflowId`, `workflowType`, `status`, `result`, `error`,
-`suspended`, `parentWorkflowId`, `startedAt` and `closedAt`, with times in milliseconds. A
-value that JSON cannot represent, such as a tuple, is written as its `printString`.
+`suspended`, `delayed`, `parentWorkflowId`, `startedAt` and `closedAt`, with times in
+milliseconds. A value that JSON cannot represent, such as a tuple, is written as its
+`printString`.
 
 An error is `{"error": "..."}` with one of these codes. The reasons are those of §10.
 

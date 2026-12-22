@@ -7,6 +7,12 @@
 /// It only starts tasks and hears that they ended. It never waits for one,
 /// and an outcome goes from the task straight to its execution process.
 ///
+/// If the node has no room for another process, no task can start. Those that
+/// have a place then keep it, and the pool tries to start them again, in their
+/// order, after a delay that grows from `firstDelay` to `longestDelay`. Such an
+/// attempt has not begun, so its execution process counts nothing. It is only
+/// told the reason.
+///
 /// ## Examples
 /// ```beamtalk
 /// pool dispatch: aDispatch!
@@ -18,6 +24,22 @@ typed Server subclass: ActivityPool
   // The running tasks, each `{token, task}`, by monitor.
   state: running :: Dictionary(Reference, Tuple) = #{}
   state: waiting :: Queue(ActivityDispatch) = Queue new
+  // Those that have a place, and could not start for lack of room on the node.
+  state: delayed :: List(ActivityDispatch) = #()
+  // The delay before the next try, and its timer if one runs.
+  state: delay :: Integer = 100
+  state: timer :: Timer | Nil = nil
+
+  /// Milliseconds until the pool tries again to start a task that found no room
+  /// on the node. The delay doubles with each try that starts none.
+  ///
+  ///   ActivityPool firstDelay   // => 100
+  class firstDelay -> Integer => 100
+
+  /// The longest delay between two such tries.
+  ///
+  ///   ActivityPool longestDelay   // => 2000
+  class longestDelay -> Integer => 2000
 
   /// Make the table that holds the tokens of the running attempts that are
   /// asked to stop. Each attempt reads it at its heartbeats, so that they
@@ -50,25 +72,29 @@ typed Server subclass: ActivityPool
   ///   pool hasTasks   // => true
   hasTasks -> Boolean => (ActivityTaskSupervisor named: self.tasks) isOk
 
-  /// Give up an attempt: take it out of the queue, or kill its task. An
-  /// attempt that has ended is ignored. Send it with `!`.
+  /// Give up an attempt: take it out of the queue, or out of those that could
+  /// not start, or kill its task. An attempt that has ended is ignored. Send it
+  /// with `!`.
   ///
   ///   pool withdraw: aDispatch token!
   withdraw: token :: Reference -> Nil =>
     self.waiting := Queue withAll: (self.waiting asList reject: [:job | job token =:= token])
+    self.delayed := self.delayed reject: [:job | job token =:= token]
     self.running values do: [:entry |
       {started, task} := entry
       started =:= token ifTrue: [self kill: task]
     ]
-    nil
+    self admit
 
-  /// A task ended, so there is room for another.
+  /// A task ended, so there is a place for another. Or it is time to try again
+  /// to start those that found no room on the node.
   handleInfo: message :: Object -> Nil =>
     message match: [
       {#DOWN, monitor, #process, _, _} -> [
         self forget: monitor
         self admit
       ] value;
+      {#startDelayed} -> self startDelayed;
       _ -> nil
     ]
 
@@ -89,30 +115,64 @@ typed Server subclass: ActivityPool
     nil
 
   admit -> Nil =>
-    [self.running size < self.limit and: [self.waiting isEmpty not]] whileTrue: [
+    [self hasPlace and: [self.waiting isEmpty not]] whileTrue: [
       {job, rest} := self.waiting dequeue
       self.waiting := rest
-      self start: job
+      // Whatever kept the others from starting is tried again by the timer only.
+      (self.delayed isEmpty and: [self start: job]) ifFalse: [self delay: job]
     ]
     nil
 
-  /// Start a task. An owner that died while it was queued needs none.
+  hasPlace -> Boolean => self.running size + self.delayed size < self.limit
+
+  /// Keep an attempt for the next try, and tell its owner what it waits for.
+  delay: job :: ActivityDispatch -> Nil =>
+    self.delayed := self.delayed add: job
+    job owner
+      activityDelayed: job token
+      reason: "{job activityClass}>>{job selector} waits to start: {ProcessLimit reached}"!
+    self.timer isNil ifTrue: [self tryLater]
+    nil
+
+  tryLater -> Nil =>
+    self.timer := Timer send: {#startDelayed} to: self after: self.delay
+    nil
+
+  /// Start those that found no room, until one finds none again.
+  startDelayed -> Nil =>
+    self.timer := nil
+    before := self.delayed size
+    [self.delayed isEmpty not and: [self start: self.delayed first]]
+      whileTrue: [self.delayed := self.delayed rest]
+    self.delay := (self.delayed isEmpty or: [self.delayed size < before])
+      ifTrue: [self class firstDelay]
+      ifFalse: [self.delay * 2 min: self class longestDelay]
+    self.delayed isEmpty ifFalse: [self tryLater]
+    self admit
+
+  /// Start a task, and answer false if the node has no room for its process.
+  /// Any other error is a failure of the activity. An owner that died while it
+  /// was queued needs no task.
   ///
   /// If the supervisor of the tasks has died, this raises, and the pool dies
   /// too. That is not a failure of the activity, so its owner is not told.
-  start: job :: ActivityDispatch -> Nil =>
-    job owner isAlive ifFalse: [^nil]
+  start: job :: ActivityDispatch -> Boolean =>
+    job owner isAlive ifFalse: [^true]
     tasks := (ActivityTaskSupervisor named: self.tasks) unwrap
     child := tasks startChild: #{#dispatch => job, #cancellations => self tableName}
     child match: [
       Result ok: task -> self.running := self.running at: task monitor put: {job token, task};
-      Result error: e -> self hasTasks ifTrue: [self reject: job because: e] ifFalse: [e signal]
+      Result error: e -> [
+        self hasTasks ifFalse: [e signal]
+        (ProcessLimit isCauseOf: e) ifTrue: [^false]
+        self reject: job because: e
+      ] value
     ]
-    nil
+    true
 
   reject: job :: ActivityDispatch because: e :: Error -> Nil =>
     job owner
       activityFailed: job token
-      error: "Could not start the activity: {ProcessLimit causeOf: e}"
+      error: "Could not start the activity: {e message}"
       errorClass: e class name asString!
     nil

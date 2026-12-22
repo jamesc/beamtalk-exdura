@@ -567,7 +567,7 @@ typed Server subclass: ExecutionRegistry
     ]
     self.entries := self.entries
       at: key
-      put: (entry withRecord: (entry record withSuspended: reason)
+      put: (entry withRecord: (entry record withSuspended: reason |> withDelayed: nil)
         |> withStarter: nil
         |> withCanceller: nil
         |> withEnded: entry process

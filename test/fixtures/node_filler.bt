@@ -49,8 +49,48 @@ typed Object subclass: NodeFiller
   /// the runtime does not try again until a class is loaded. So have it raise
   /// here. `count` stands for any method that nothing has looked up before.
   class stopPromotions: core :: ExduraCore -> Nil =>
-    1 to: 3 do: [:_ | Result tryDo: [core count]]
+    Result tryDo: [1 to: 20 do: [:_ | Result tryDo: [core count]]]
     nil
+
+  /// Run some workflows of one activity each while there is room, and cancel
+  /// some, so that the runtime has cached what the engine calls for them (see
+  /// `stopPromotions:`). Answers the table `#crowdedGate`, which is open, for more
+  /// such workflows.
+  ///
+  ///   NodeFiller warmUp: core
+  class warmUp: core :: ExduraCore -> Ets =>
+    table := Ets new: #crowdedGate type: #set
+    script := #{
+      #table => #crowdedGate,
+      #steps => #({#signal, "go", #infinity}, {#uncaught, {#activity, "warm"}})
+    }
+    1
+      to: 6
+      do: [:n |
+        id := "warm-{n}"
+        table at: #open put: n <= 3
+        core start: ScriptedWorkflow id: id args: #(script)
+        core signal: id name: "go" payload: 0
+        n > 3 ifTrue: [core cancel: id]
+        ScratchCore await: id in: core
+      ]
+    table at: #open put: true
+    table
+
+  /// Wait until an execution's activity is delayed.
+  ///
+  ///   NodeFiller awaitDelayOf: "wf-1" in: core
+  class awaitDelayOf: id :: String in: core :: ExduraCore -> Nil =>
+    ScratchCore
+      waitFor: "{id} to be delayed"
+      until: [
+        record := core getExecution: id
+        (record isClosed or: [record suspended notNil]) ifTrue: [
+          Error
+            signal: "{id} is {record status}, suspended: {record suspended}, error: {record error}"
+        ]
+        record delayed notNil
+      ]
 
   /// End the processes that `fillBut:` answered.
   ///
