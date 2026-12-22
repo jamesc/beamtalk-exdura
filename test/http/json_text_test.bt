@@ -1,0 +1,31 @@
+/// BUnit tests for JsonText.
+typed TestCase subclass: JsonTextTest
+
+  json: value :: Object gives: expected :: String -> Nil =>
+    self assert: (JsonText from: value) equals: expected
+
+  // What JSON can represent is written as `Json generate:` writes it.
+  testOrdinaryValuesAreUnchanged -> Nil =>
+    #(nil, 42, 1.5, "text", #symbol, true, #(1, #{"a" => #(nil)}), #{1 => "x"}, #[1, 2])
+      do: [:value | self json: value gives: (Json generate: value)]
+
+  testOtherValuesAreWrittenAsTheyPrint -> Nil =>
+    self json: {#ok, 2} gives: """\{#ok, 2}"""
+    self json: <<255:8, 254:8>> gives: """<<FF FE>>"""
+    self json: [42] gives: """Block"""
+
+  testOnlyThePartThatHasNoFormIsReplaced -> Nil =>
+    self json: #(1, #{"a" => {1, 2}}, "b") gives: "[1,\{""a"":""\{1, 2}""},""b""]"
+
+  testKeysAreReplacedToo -> Nil =>
+    self json: #{{1, 2} => "x"} gives: "\{""\{1, 2}"":""x""}"
+    self json: #{<<255:8>> => 1} gives: "\{""<<FF>>"":1}"
+
+  testAsJsonIsUsed -> Nil =>
+    self json: #((OddJson kind: #tuple)) gives: "[\{""odd"":""\{#a, 1}""}]"
+
+  testAnAsJsonThatDoesNotEndOrRaises -> Nil =>
+    endless := OddJson kind: #itself
+    self json: endless gives: (Json generate: #{"odd" => endless printString})
+    broken := OddJson kind: #raises
+    self json: broken gives: (Json generate: broken printString)

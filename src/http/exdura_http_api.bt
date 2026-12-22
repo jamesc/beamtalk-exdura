@@ -11,7 +11,8 @@
 /// POST   /api/v1/workflows/:id/resume         resume a suspended execution
 /// ```
 ///
-/// Bodies are JSON. An error is `{"error": "..."}`.
+/// Bodies are JSON. An error is `{"error": "..."}`. A value that JSON has no form
+/// for, such as a tuple, is written as its `printString` (see `JsonText`).
 ///
 /// `:id` and `:name` are percent-encoded. The `#` in the id of a child is
 /// sent as `%23`, because a URL would end there.
@@ -58,9 +59,7 @@ typed Value subclass: ExduraHttpApi
       {#ok, handler :: Block, params :: Dictionary} -> (Result tryDo: [self decode: params]
       ) match: [
         Result ok: decoded ->
-          [handler value: (request withParams: decoded)]
-            on: Error
-            do: [:e | self errorResponse: (self statusOf: e) message: e message];
+          [handler value: (request withParams: decoded)] on: Error do: [:e | self responseFor: e];
         Result error: _ ->
           self errorResponse: 400 message: "the path is not percent-encoded UTF-8 text"
       ];
@@ -88,6 +87,29 @@ typed Value subclass: ExduraHttpApi
       HTTPRoute post: "{one}/cancel" handler: [:req | self cancel: req],
       HTTPRoute post: "{one}/resume" handler: [:req | self resume: req]
     )
+
+  /// The answer for an error of a request. A caller is told what an
+  /// `EventStoreError` says if its reason is one that a caller can act on. Any
+  /// other error is logged, and the caller only learns that there was one.
+  ///
+  ///   api responseFor: anEventStoreError   // => an HTTPResponse, 404
+  responseFor: error :: Error -> HTTPResponse =>
+    (self isForCaller: error)
+      ifTrue: [^self errorResponse: (self statusOf: error) message: error message]
+    Logger
+      error: "exdura: an HTTP request failed: {error message}"
+      metadata: #{#error => error class name}
+    self errorResponse: 500 message: "internal error"
+
+  isForCaller: error :: Error -> Boolean =>
+    error match: [
+      problem :: EventStoreError -> problem reason match: [
+        {#outcomeUnknown, _} -> true;
+        {#queryFailed, _, _} -> true;
+        reason -> (self statusForReason: reason) < 500 or: [reason =:= {#engineNotRunning}]
+      ];
+      _ -> false
+    ]
 
   /// The HTTP status for an error of a request (SPEC.md §10).
   ///
@@ -223,7 +245,7 @@ typed Value subclass: ExduraHttpApi
     HTTPResponse new: #{
       #status => status,
       #headers => #(#("content-type", "application/json")),
-      #body => Json generate: value
+      #body => JsonText from: value
     }
 
   errorResponse: status :: Integer message: message :: String -> HTTPResponse =>

@@ -1,0 +1,16 @@
+/// A value whose `asJson` holds what JSON has no form for: a tuple, itself, or
+/// nothing at all, because it raises.
+///
+/// ## Examples
+/// ```beamtalk
+/// (OddJson kind: #tuple) asJson   // => #{"odd" => {#a, 1}}
+/// ```
+typed Value subclass: OddJson
+  field: kind :: Symbol = #tuple
+
+  asJson -> Object =>
+    self.kind match: [
+      #tuple -> #{"odd" => {#a, 1}};
+      #itself -> #{"odd" => self};
+      _ -> self error: "no JSON"
+    ]

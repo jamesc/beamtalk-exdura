@@ -248,7 +248,68 @@ TestCase subclass: ExduraHttpServerTest
     self awaitStatus: "http-resume-2" timeout: 5000
     self assert: (self post: "/http-resume-2/resume" body: "") equals: 409
 
+  // === Values without a form in JSON ===
+  testValuesWithoutAFormInJsonDoNotBreakTheAnswer =>
+    odd := #(
+      {"http-odd-1", {#ok, 2}, "\{#ok, 2}"},
+      {"http-odd-2", #{#pair => {1, 2}, #n => 3}, #{"pair" => "\{1, 2}", "n" => 3}},
+      {"http-odd-3", <<255:8, 254:8>>, "<<FF FE>>"},
+      {"http-odd-4", #{{1, 2} => "x"}, #{"\{1, 2}" => "x"}}
+    )
+    self startWorkflow: PassthroughWorkflow id: "http-even" args: #("plain")
+    self awaitStatus: "http-even" timeout: 5000
+    odd do: [:each |
+      {id, value, expected} := each
+      self startWorkflow: PassthroughWorkflow id: id args: #(value)
+      self awaitStatus: id timeout: 5000
+      status :: Dictionary(Dynamic, Dynamic) := (self get: "/{id}") bodyAsJson unwrap
+      self assert: (status at: "result") equals: expected
+      history :: Dictionary(Dynamic, Dynamic) := (self get: "/{id}/history") bodyAsJson unwrap
+      started :: Dictionary(Dynamic, Dynamic) := ((history at: "events") first) at: "payload"
+      self assert: (started at: "args") equals: #(expected)
+    ]
+    list :: Dictionary(Dynamic, Dynamic) := (self get: "") bodyAsJson unwrap
+    results := (list at: "workflows")
+      inject: #{}
+      into: [:all :each | all at: (each at: "workflowId") put: (each at: "result")]
+    self assert: (results at: "http-even") equals: "plain"
+    odd do: [:each |
+      {id, _, expected} := each
+      self assert: (results at: id) equals: expected
+    ]
+
   // === Errors ===
+  // Only errors that a caller can act on are told. Others are logged.
+  testAnUnexpectedErrorIsNotToldToTheCaller =>
+    api := ExduraHttpApi engine: #noSuchEngine workflows: #()
+    told := [:block |
+      problem :: Error := [
+        block value
+        nil
+      ] on: Error do: [:e | e]
+      body :: Dictionary(Dynamic, Dynamic) := (api responseFor: problem) bodyAsJson unwrap
+      body at: "error"
+    ]
+    self
+      assert: (told value: [self error: "a detail"])
+      equals: "internal error"
+    self
+      assert: (told value: [EventStoreError signal: "/data/x" reason: {#io, "/data/x", #enospc}])
+      equals: "internal error"
+    // A reason that nobody has decided about.
+    self
+      assert: (told
+        value: [EventStoreError signal: "/data/x" reason: {#wrongFormat, "/data/x", nil}]
+      )
+      equals: "internal error"
+    #({#engineNotRunning}, {#outcomeUnknown, "a"}, {#notRunning, "a"}, {#unknownQuery, "a", "q"})
+      do: [:reason |
+        self assert: (told value: [EventStoreError signal: "told" reason: reason]) equals: "told"
+      ]
+    self
+      assert: (told value: [EventStoreError signal: "it failed" reason: {#queryFailed, "a", "q"}])
+      equals: "it failed"
+
   testRequestsForAnUnknownExecutionReturn404 =>
     #("cancel", "resume", "signal/go")
       do: [:request | self assert: (self post: "/does-not-exist/{request}" body: "") equals: 404]
