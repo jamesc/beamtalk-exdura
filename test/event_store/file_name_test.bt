@@ -1,0 +1,58 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A data directory whose name is not ASCII. Erlang takes the names of files for
+/// UTF-8 or for Latin-1, as the locale says, and converts a name that is no
+/// binary. The files must be the same either way.
+typed TestCase subclass: FileNameTest
+  field: dir :: String = ""
+
+  setUp -> Self =>
+    self.dir := ScratchStore freshDirectory: "fileNameTest"
+    self
+
+  /// Run `block` with a node that is started with `flag`.
+  withNode: flag :: String do: block :: Block(Pid, Object) -> Nil =>
+    options := #{#connection => #standard_io, #args => #(flag asCharlist)}
+    {_, peer :: Pid, _} := (Erlang peer) start: options
+    [
+      self on: peer run: {#code, #add_paths, #((Erlang code) get_path)}
+      self on: peer run: {#application, #ensure_all_started, #(#beamtalk_stdlib)}
+      self on: peer run: {#application, #load, #(#exdura)}
+      found :: Result := (Erlang application) get_key: #exdura with: #modules
+      modules :: List(Symbol) := found unwrap
+      self on: peer run: {#code, #ensure_modules_loaded, #(modules)}
+      block value: peer
+    ] ensure: [(Erlang peer) stop: peer]
+    nil
+
+  on: peer :: Pid run: call :: Tuple -> Dynamic =>
+    {module, function, arguments} := call
+    (Erlang peer) call: peer with: module with: function with: arguments with: 30000
+
+  append: type :: Symbol in: dir :: String on: peer :: Pid -> Object =>
+    self on: peer run: {#'bt@peer_store', #class_append:to:in:, #(nil, type, "wf-1", dir)}
+
+  testADirectoryIsTheSameInEveryLocale -> Nil =>
+    dir := self.dir ++ "/données-日本"
+    self
+      withNode: "+fnl"
+      do: [:peer |
+        encoding := self on: peer run: {#file, #native_name_encoding, #()}
+        self assert: encoding equals: #latin1
+        self assert: (self append: #WorkflowStarted in: dir on: peer) equals: #(#WorkflowStarted)
+      ]
+    self
+      withNode: "+fnu"
+      do: [:peer |
+        self
+          assert: (self append: #TimerStarted in: dir on: peer)
+          equals: #(#WorkflowStarted, #TimerStarted)
+      ]
+    self
+      withNode: "+fnl"
+      do: [:peer |
+        self
+          assert: (self append: #TimerFired in: dir on: peer)
+          equals: #(#WorkflowStarted, #TimerStarted, #TimerFired)
+      ]
