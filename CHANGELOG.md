@@ -48,6 +48,8 @@ lists every difference in behaviour.
 - HTTP: an execution has the fields `workflowId`, `workflowType`, `status`, `result`, `error`,
   `suspended`, `parentWorkflowId`, `startedAt` and `closedAt`, with times in milliseconds.
   `runId` and `taskQueue` are gone, and the reason of a failure is in `error`, not in `result`.
+- HTTP: the cancel route answers `{"status": "cancelRequested"}`, where it said `"cancelled"`. The
+  workflow is cancelled when its cleanup has ended.
 - HTTP: `:id` and `:name` are percent-encoded.
 - HTTP: errors answered 400 or 404. They can be 409, 500 and 503 too; the README has the list.
 - HTTP: an unknown `?status=` is a 400, where it listed everything.

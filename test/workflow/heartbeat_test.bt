@@ -15,6 +15,11 @@ typed TestCase subclass: HeartbeatTest
 
   tearDown -> Nil =>
     self engine stop
+    // One that a failed test left would be in the way of the next run.
+    (AppendGate named: #heartbeatTestGate) match: [
+      Result ok: gate -> gate stop;
+      _ -> nil
+    ]
     nil
 
   engine -> EngineBench =>
@@ -134,8 +139,6 @@ typed TestCase subclass: HeartbeatTest
     ] ensure: [gate open]
     self tell: "a" attempt: 1 to: {#finish, 1}
     self assert: self answers equals: #(1)
-    gate stop
-    nil
 
   testTheTimeLimitKeepsItsOwnReason -> Nil =>
     options := #{#startToCloseTimeout => 150, #heartbeatTimeout => 60000}

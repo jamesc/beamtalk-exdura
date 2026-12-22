@@ -202,6 +202,7 @@ TestCase subclass: ExduraHttpServerTest
     resp := (HTTPClient post: self.baseUrl ++ "/api/v1/workflows/http-cancel-1/cancel" body: ""
     ) unwrap
     self assert: resp status equals: 202
+    self assert: resp bodyAsJson unwrap equals: #{"status" => "cancelRequested"}
 
     exec := self awaitStatus: "http-cancel-1" timeout: 5000
     self assert: exec status equals: #cancelled
