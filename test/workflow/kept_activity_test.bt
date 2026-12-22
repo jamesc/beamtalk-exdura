@@ -30,3 +30,12 @@ typed TestCase subclass: KeptActivityTest
     self
       assert: kept reports
       equals: #({#activityHeartbeat:details:, #(token, 2)}, {#heartbeatDue:, #(token)})
+
+  testItHasEndedOnceItsOutcomeIsReported -> Nil =>
+    token := Reference new
+    running := (self kept: token) report: #activityHeartbeat: with: #(token)
+    self deny: running hasEnded
+    failed := running
+      report: #activityFailed:error:errorClass:
+      with: #(token, "refused", "RuntimeError")
+    self assert: failed hasEnded

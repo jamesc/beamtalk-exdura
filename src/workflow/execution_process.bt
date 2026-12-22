@@ -627,6 +627,7 @@ typed Server subclass: ExecutionProcess
         ifFalse: [self stopWith: {#bodyDied, reason}]
       ^nil
     ]
+    (self.kept ifNil: [false] ifNotNil: [:running | running hasEnded]) ifTrue: [^nil]
     (self.kept ifNil: [self.step] ifNotNil: [:running | running step]) match: [
       step :: ActivityStep -> (step task notNil and: [step task =:= source]) ifTrue: [
         // It died with its supervisor, and the engine starts again.

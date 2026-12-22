@@ -21,6 +21,19 @@ typed Value subclass: KeptActivity
   ///   kept isAbout: token
   isAbout: token :: Object -> Boolean => self.step token =:= token
 
+  /// Whether the attempt has reported its outcome. Its process then ends, which
+  /// says nothing more.
+  ///
+  ///   kept hasEnded   // => false
+  hasEnded -> Boolean =>
+    self.reports anySatisfy: [:report :: Tuple |
+      {selector, _args} := report
+      #(
+        #activityCompleted:result:, #activityFailed:error:errorClass:,
+        #activityLostCode:error:errorClass:
+      ) includes: selector
+    ]
+
   /// This activity with one more report.
   ///
   /// It replaces an earlier one of its kind, in the same place, so that a

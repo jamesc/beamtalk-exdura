@@ -170,6 +170,20 @@ typed TestCase subclass: ExecutionReplacedTest
     self assert: (self count: {#holding, "wf-1"}) equals: 1
     self assertClean: "wf-1"
 
+  // Its process ends after the report, which is no second failure.
+  testAFailureThatComesWhileTheBodyIsReplacedKeepsItsError -> Nil =>
+    self start: "wf-1" mode: {#activity, #refuse:, #{}}
+    step :: ActivityStep := self process fieldAt: #step
+    task := step task ifNil: [self fail: "The activity has no process"]
+    self loseBodyAndHoldTheNext
+    self engine release: "wf-1"
+    self awaitReport
+    ScratchCore waitFor: "the activity to end" until: [task isAlive not]
+    self letTheNextGo
+    record := self engine await: "wf-1"
+    self assert: record status equals: #failed
+    self assert: (record error includesSubstring: "refused")
+
   testATimeoutThatComesWhileTheBodyIsReplacedIsNotLost -> Nil =>
     self start: "wf-1" mode: {#activity, #work:, #{#startToCloseTimeout => 1500}}
     self loseBodyAndHoldTheNext

@@ -28,6 +28,12 @@ typed Activity subclass: ReloadedActivity
     ReloadedParts hold: key in: tableName
     #worked
 
+  /// Hold until the test releases `key`, and then fail.
+  class refuse: args :: List -> Nil =>
+    #[tableName, key] := args
+    GateActivity hold: key in: tableName
+    self error: "refused"
+
   /// Fail the first attempt.
   class failOnce: args :: List -> Symbol =>
     #[tableName, key] := args
