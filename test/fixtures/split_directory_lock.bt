@@ -1,0 +1,22 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A `DirectoryLock` on a file system where a second link to a socket is not the
+/// same socket. With the fault `#anotherFile`, somebody listens there, but its
+/// inode differs. With `#nobodyListens`, it is the other way round.
+///
+/// ## Examples
+/// ```beamtalk
+/// SplitDirectoryLock spawnWith: #{#dataDir => dir, #holder => "a", #fault => #anotherFile}   // raises
+/// ```
+typed DirectoryLock subclass: SplitDirectoryLock
+  state: fault :: Symbol = #anotherFile
+
+  link: name :: String to: other :: String -> Result =>
+    self.fault =:= #anotherFile ifTrue: [
+      DirectoryLock listenAt: other in: self.dataDir
+      ^Result ok: nil
+    ]
+    linked := super link: name to: other
+    (Erlang socket) close: self.socket
+    linked
