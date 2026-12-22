@@ -302,9 +302,7 @@ typed TestCase subclass: ExecutionChildTest
       policy: #terminate
       after: #(ScratchStore event: #TimerStarted payload: #{#duration => 5, #fireAt => 5})
     self engine restart
-    self resume: self childId
     self assert: (self engine await: self childId) suspended notNil
-    self resume: "wf-1"
     #[_, raised] := (self resultOf: "wf-1") asArray
     {_, class, _} := raised
     self assert: class equals: #WaitTimeoutError
@@ -580,7 +578,6 @@ typed TestCase subclass: ExecutionChildTest
       after: #(ScratchStore event: #WorkflowCompleted payload: #{#result => "collected"})
     self engine restart
     before := self engine history: self childId
-    self resume: "wf-1"
     self
       results: #(self childId, "collected")
       events: #(#ChildWorkflowStarted, #ChildWorkflowCompleted)
@@ -599,7 +596,6 @@ typed TestCase subclass: ExecutionChildTest
       policy: #terminate
       after: #(ScratchStore event: #WorkflowFailed payload: #{#error => "boom"})
     self engine restart
-    self resume: "wf-1"
     self engine await: "wf-1" event: #ChildWorkflowFailed
     self engine core signal: "wf-1" name: "go" payload: 1
     self
@@ -611,7 +607,6 @@ typed TestCase subclass: ExecutionChildTest
     self givenParent: self childAndResult after: #(self childStarted: #() policy: #terminate)
     self store markCancelled: (ExecutionRecord new: #{#workflowId => self childId})
     self engine restart
-    self resume: "wf-1"
     self
       results: #(self childId, {#raised, #Error, "Child workflow failed: Child workflow cancelled"})
       events: #(#ChildWorkflowStarted, #ChildWorkflowFailed)
@@ -741,7 +736,6 @@ typed TestCase subclass: ExecutionChildTest
               policy: policy
           )
         self engine restart
-        self resume: childId
         self assert: (self engine await: childId) status equals: expected
       ]
 
@@ -753,7 +747,6 @@ typed TestCase subclass: ExecutionChildTest
       )
     self givenChild: #({#sleep, 1}) policy: #terminate after: #()
     self engine restart
-    self resume: self childId
     record := self engine await: self childId
     self assert: record status equals: #failed
     self assert: record error equals: "Parent workflow closed"
@@ -762,9 +755,7 @@ typed TestCase subclass: ExecutionChildTest
     self givenParent: self childAndResult after: #(self childStarted: #() policy: #terminate)
     self givenChild: #({#sleep, 1}) policy: #terminate after: #()
     self engine restart
-    self resume: self childId
     self assert: (self engine await: self childId) status equals: #completed
-    self resume: "wf-1"
     self results: #(self childId, #(nil)) events: #(#ChildWorkflowStarted, #ChildWorkflowCompleted)
 
   // The parent closed before the child's process was there to be told.
@@ -794,7 +785,6 @@ typed TestCase subclass: ExecutionChildTest
       policy: #terminate
       after: #(ScratchStore event: #TimerStarted payload: #{#duration => 5, #fireAt => 5})
     self engine restart
-    self resume: self childId
     record := self engine await: self childId
     self assert: record suspended isNil
     self

@@ -10,8 +10,9 @@
 /// It runs no code of a workflow. The records are a view of the histories,
 /// read from disk when the registry starts.
 ///
-/// Reading them does not resume anything. An execution that was running
-/// when the node stopped has a `#running` record and no process.
+/// Having read them all, it resumes every execution that has not closed, each
+/// in its own process. An execution that is neither closed nor suspended
+/// always has a process here.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -38,21 +39,32 @@ typed Server subclass: ExecutionRegistry
   class crashWindow -> Integer => 60000
 
   initialize -> Nil =>
-    self continueWith: #loadRecords
+    self continueWith: #recover
     nil
 
-  /// Read the record of every execution on disk. It runs before the first
-  /// message is handled, and changes no file.
+  /// Bring back every execution on disk (SPEC.md §6.2). It runs before the
+  /// first message is handled.
   ///
-  ///   self continueWith: #loadRecords
-  loadRecords -> Nil =>
+  /// All records are there before the first process starts, because a
+  /// child's process reads its parent's record, and a parent's those of its
+  /// children. A child is resumed here like any other, so its parent finds
+  /// it.
+  ///
+  ///   self continueWith: #recover
+  recover -> Nil =>
+    self.store deleteLeftovers
     self.store workflowIds do: [:id |
-      record := self readRecord: id
-      record match: [
-        found :: ExecutionRecord ->
-          self.entries := self.entries at: (WorkflowId caseKey: id) put: (self entryFor: found);
-        _ -> nil
+      (self recoverRecord: id) match: [
+        nil -> nil;
+        record ->
+          self.entries := self.entries at: (WorkflowId caseKey: id) put: (self entryFor: record)
       ]
+    ]
+    open := self.entries values collect: [:entry | entry record]
+      |> select: [:record | record isClosed not and: [record suspended isNil]]
+    open do: [:record | self launchOrSuspend: record]
+    open isEmpty ifFalse: [
+      Logger info: "exdura: resumed {open size} workflows" metadata: #{#count => open size}
     ]
     nil
 
@@ -104,10 +116,7 @@ typed Server subclass: ExecutionRegistry
     key := WorkflowId caseKey: record workflowId
     (self.entries includesKey: key) ifFalse: [
       self.entries := self.entries at: key put: (self entryFor: record)
-      (self launch: record) match: [
-        Result ok: _ -> nil;
-        Result error: e -> self suspended: record workflowId reason: e message
-      ]
+      self launchOrSuspend: record
     ]
     (self.entries at: key) record
 
@@ -133,8 +142,8 @@ typed Server subclass: ExecutionRegistry
   getExecution: workflowId :: String -> ExecutionRecord =>
     (self entryOf: workflowId) record
 
-  /// The process of an execution, or nil if it is closed, suspended or not
-  /// resumed. Raises an `EventStoreError` if there is no such execution.
+  /// The process of an execution, or nil if it is closed or suspended. Raises
+  /// an `EventStoreError` if there is no such execution.
   ///
   ///   registry processOf: "order-123"
   processOf: workflowId :: String -> ExecutionProcess | Nil =>
@@ -213,7 +222,9 @@ typed Server subclass: ExecutionRegistry
       ifAbsent: [self entryFor: (ExecutionRecord new: #{#workflowId => workflowId})]
     now := Time monotonic: #millisecond
     recent := entry crashes select: [:at | now - at < self class crashWindow]
-    crashes := entry process isNil ifTrue: [recent] ifFalse: [recent addFirst: now]
+    // `launch:` entered the first process itself.
+    crashed := entry process notNil and: [entry process =/= process]
+    crashes := crashed ifTrue: [recent addFirst: now] ifFalse: [recent]
     admitted := crashes size < self class crashLimit
     self.entries := self.entries at: key put: (entry withCrashes: crashes |> withProcess: process)
     admitted ifFalse: [
@@ -276,11 +287,11 @@ typed Server subclass: ExecutionRegistry
   ///
   ///   registry suspended: "order-123" reason: "..."!
   suspended: workflowId :: String reason: reason :: String -> Nil =>
-    Logger error: "exdura: suspended {workflowId}: {reason}" metadata: #{#workflowId => workflowId}
     key := WorkflowId caseKey: workflowId
     entry := self.entries
       at: key
       ifAbsent: [self entryFor: (ExecutionRecord new: #{#workflowId => workflowId})]
+    self logSuspended: entry record reason: reason
     starter := entry starter
     starter isNil ifFalse: [
       failure := Result tryDo: [
@@ -302,18 +313,44 @@ typed Server subclass: ExecutionRegistry
     nil
 
   // --- Private ---
+
+  /// Start the process of an execution that is entered here. It is known at
+  /// once, so that a request that comes before the process has begun waits
+  /// for it.
   launch: record :: ExecutionRecord -> Result(ExecutionProcess, Error) =>
     supervisor := (ExecutionSupervisor named: self.executions) unwrap
-    supervisor startChild: #{
+    launched := supervisor startChild: #{
       #workflowId => record workflowId,
-      #workflowType => record workflowType,
-      #args => record args,
+      // Without a class to start, a history that has gone missing suspends its
+      // execution, and is not begun again.
+      #workflowType => (record startedAt isNil ifTrue: [record workflowType] ifFalse: [nil]),
+      #args => (record args ifNil: [#()]),
       #parentWorkflowId => record parentWorkflowId,
       #parentClosePolicy => record parentClosePolicy,
       #store => self.store,
       #registry => self.registry,
       #pool => self.pool
     }
+    launched match: [
+      Result ok: process -> [
+        key := WorkflowId caseKey: record workflowId
+        self.entries := self.entries at: key put: ((self.entries at: key) withProcess: process)
+      ] value;
+      Result error: _ -> nil
+    ]
+    launched
+
+  launchOrSuspend: record :: ExecutionRecord -> Nil =>
+    (self launch: record) match: [
+      Result ok: _ -> nil;
+      Result error: e -> self suspended: record workflowId reason: e message
+    ]
+
+  logSuspended: record :: ExecutionRecord reason: reason :: String -> Nil =>
+    Logger
+      error: "exdura: suspended {record workflowId}: {reason}"
+      metadata: #{#workflowId => record workflowId, #workflowType => record workflowType}
+    nil
 
   /// Tell the parent of a closed execution, if it runs. One that does not
   /// reads the record when it resumes. The parent ignores a child it does not
@@ -366,16 +403,16 @@ typed Server subclass: ExecutionRegistry
     ]
     entry
 
-  /// A history that cannot be read suspends its execution (SPEC.md §6.2).
-  readRecord: workflowId :: String -> ExecutionRecord | Nil =>
-    (Result tryDo: [self.store recordFor: workflowId]) match: [
+  /// The record of an execution on disk, or nil if there is none. A history
+  /// that cannot be read suspends its execution, and never keeps the others
+  /// from being read.
+  recoverRecord: workflowId :: String -> ExecutionRecord | Nil =>
+    (Result tryDo: [self.store recover: workflowId]) match: [
       Result ok: record -> record;
       Result error: e -> [
-        Logger
-          error: "exdura: suspended {workflowId}: {e message}"
-          metadata: #{#workflowId => workflowId}
         partial := Result tryDo: [self.store partialRecordFor: workflowId]
-        (partial valueOr: (ExecutionRecord new: #{#workflowId => workflowId}))
-          withSuspended: e message
+        record := partial valueOr: (ExecutionRecord new: #{#workflowId => workflowId})
+        self logSuspended: record reason: e message
+        record withSuspended: e message
       ] value
     ]
