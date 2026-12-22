@@ -1,0 +1,23 @@
+name: macOS check (temporary)
+on:
+  push:
+    branches: [claude/bt-6756-macos-check]
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Erlang/OTP
+        run: brew install erlang
+      - name: Socket probe
+        run: cd tmpcheck && erlc macprobe.erl && erl -noshell -s macprobe main
+      - name: Install beamtalk
+        run: |
+          curl -fsSL https://beamtalk.dev/install.sh | sudo sh -s -- --edge --prefix /usr/local
+          beamtalk --version
+      - name: Lock tests
+        run: beamtalk test test/event_store/directory_lock_test.bt
+      - name: Engine lock tests
+        if: always()
+        run: beamtalk test test/workflow/engine_lock_test.bt
