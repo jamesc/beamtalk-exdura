@@ -97,11 +97,11 @@ typed Server subclass: ExecutionProcess
   state: unread :: List(ExduraEvent) = #()
   state: body :: Pid | Nil = nil
   state: step :: WorkflowStep | Nil = nil
-  // When the body and the running attempt were started, and how often one was
-  // lost to a reload.
+  // When the body was started, and how often it was lost to a reload.
   state: bodyLosses :: ReloadLosses = ReloadLosses new
-  // The `LoadedCode versionOf:` the workflow's class then.
+  // The `LoadedCode versionOf:` the workflow's class when the body was started.
   state: bodyVersion :: Object | Nil = nil
+  // The same three things about the current attempt of an activity.
   state: activityLosses :: AttemptLosses = AttemptLosses new
   // Whether the body is being killed, to be started again.
   state: renewing :: Boolean = false

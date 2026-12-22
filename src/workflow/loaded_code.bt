@@ -53,6 +53,10 @@ typed Object subclass: LoadedCode
   /// it has registered its class. What starts again in between runs the version
   /// that the next load purges. After this it lives through the next load.
   ///
+  /// It blocks the caller, so an execution handles nothing else meanwhile. That
+  /// is as long as a class takes to register, mostly a few milliseconds. The
+  /// whole half second passes only if someone else purged the old version.
+  ///
   /// The standard library has nothing for this. The code server purges while it
   /// handles a call, so once it answers, a purge has ended. From then until the
   /// new version is current, there is no old version.
