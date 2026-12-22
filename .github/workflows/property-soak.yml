@@ -52,4 +52,4 @@ jobs:
         env:
           BEAMTALK_PROPERTY_SEED: ${{ inputs.seed || 'random' }}
           BEAMTALK_PROPERTY_CASES: ${{ inputs.cases || '5000' }}
-        run: beamtalk test test/property --property-timeout-cap 900
+        run: beamtalk test test/property --property-timeout-cap 2700

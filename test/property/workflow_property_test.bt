@@ -1,0 +1,39 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Laws of whole workflows (SPEC.md §3, §5 and §10), for random scripts to which
+/// random things happen: requests, kills, late writes, full disks, restarts and
+/// reloads. `ProgramRun` lists the laws.
+///
+/// What happens when depends on the machine, so a seed gives the same program but
+/// not always the same history. A failure that does not come back may still be a
+/// bug: its message has the history.
+typed TestCase subclass: WorkflowPropertyTest
+  field: run :: ProgramRun | Nil = nil
+
+  class propertyCases -> Dictionary =>
+    #{#testAWorkflowKeepsItsPromisesWhateverHappens => 40}
+
+  // A run that hangs reports it itself, after `ProgramRun patience`.
+  class propertyCaseLimits -> Dictionary =>
+    #{#testAWorkflowKeepsItsPromisesWhateverHappens => 25000}
+
+  // The cases take 5 seconds, or 25 on a machine that is busy with other tests.
+  class testTimeouts -> Dictionary =>
+    #{#testAWorkflowKeepsItsPromisesWhateverHappens => 120000}
+
+  setUp -> Self =>
+    self.run := ProgramRun open: "workflowPropertyTest"
+    self
+
+  tearDown -> Nil =>
+    run :: ProgramRun := self.run
+    run close
+    nil
+
+  testAWorkflowKeepsItsPromisesWhateverHappens -> Nil =>
+    run :: ProgramRun := self.run
+    self
+      forAll: RandomProgram program
+      check: [:program :: Tuple | self assert: (run problemWith: program) equals: nil]
+      ensure: [:_program | run endCase]

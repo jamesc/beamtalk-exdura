@@ -1,0 +1,115 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A workflow whose steps are its input, for the property tests. `RandomProgram`
+/// generates the steps, and `HistoryAudit` knows what each must do.
+///
+/// The input is `#{#table => symbol, #name => string, #steps => list}`. The body
+/// answers the list of what each step answered. An error that a step raises is
+/// caught, and is answered as `{#raised, className, message}`.
+///
+/// The steps:
+///
+/// - `{#work, kind, ms}`: run `RandomActivity work:`.
+/// - `{#sleep, ms}`, `{#now}`, `{#random}`, `{#version, name}`: the `ctx` call.
+/// - `{#compute, ms}`: take that long without a step.
+/// - `{#take, signal, timeout}`: wait for a signal, and answer its payload.
+/// - `{#handle, signal, var}`: from now on add the payloads of a signal to the
+///   list `var`.
+/// - `{#read, var}`: answer that list.
+/// - `{#until, var, count, timeout}`: wait until the list has `count` payloads.
+/// - `{#child, var, steps, policy}`: start a child with these steps, keep its
+///   handle in `var`, and answer its id.
+/// - `{#join, var, timeout}`: wait for the result of that child, or answer
+///   `#noChild` if it was not started.
+/// - `{#fail}`: raise, uncaught. It ends the body.
+/// - `{#again, steps}`: continue as new with these steps. It ends the body.
+///
+/// The query "at" answers the number of the step that the body is in, from 1,
+/// or 0 before the first.
+///
+/// ## Examples
+/// ```beamtalk
+/// core start: RandomWorkflow id: "wf-1" args: #(
+///   #{#table => #my_table, #name => "r", #steps => #({#sleep, 5}, {#take, "a", #infinity})}
+/// )
+/// ```
+typed Workflow subclass: RandomWorkflow
+
+  class registerQueries: ctx :: WorkflowContext -> Nil =>
+    ctx setState: #at to: 0; onQuery: "at" do: [:snap | snap at]
+
+  class run: input :: Object ctx: ctx :: WorkflowContext -> Object =>
+    script :: Dictionary := input
+    steps :: List(Tuple) := script at: #steps
+    name :: String := script at: #name
+    number := 0
+    answers := #()
+    steps do: [:step :: Tuple |
+      number := number + 1
+      ctx setState: #at to: number
+      step match: [
+        {#fail} -> self error: "failed on purpose";
+        {#again, next} ->
+          ^ctx continueAsNew: #((script merge: #{#steps => next, #name => name ++ "+"}));
+        _ -> nil
+      ]
+      place := script merge: #{#name => "{name}/{number}"}
+      answer := [self take: step in: place ctx: ctx]
+        on: Error
+        do: [:e | {#raised, e class name, e message}]
+      answers := answers addFirst: answer
+    ]
+    answers reversed
+
+  class take: step :: Tuple in: script :: Dictionary ctx: ctx :: WorkflowContext -> Object =>
+    step match: [
+      {#work, kind, ms} ->
+        ctx
+          runActivity: RandomActivity
+          method: #work:
+          with: #(script at: #table, script at: #name, kind, ms)
+          options: (self optionsOf: kind);
+      {#sleep, ms} -> ctx sleep: ms;
+      {#now} -> ctx now;
+      {#random} -> ctx random;
+      {#version, name} -> ctx version: name defaultVersion: 2 maxVersion: 2;
+      {#compute, ms} -> Timer sleep: ms;
+      {#take, signal, timeout} -> ctx waitForSignal: signal timeout: timeout;
+      {#handle, signal, var} ->
+        ctx
+          onSignal: signal
+          do: [:payload :: Object :vars |
+            vars at: var put: ((vars at: var ifAbsent: [#()]) add: payload)
+          ];
+      {#read, var} -> ctx getVar: var;
+      {#until, var, count, timeout} ->
+        ctx
+          waitForCondition: [:vars | (vars at: var ifAbsent: [#()]) size >= count]
+          timeout: timeout;
+      {#child, var, steps, policy} -> [
+        handle := ctx
+          startChildWorkflow: RandomWorkflow
+          method: #run:
+          with: #((script merge: #{#steps => steps}))
+          options: #{#parentClosePolicy => policy}
+        ctx setVar: var to: handle
+        handle childWorkflowId
+      ] value;
+      {#join, var, timeout} -> (ctx getVar: var) match: [
+        handle :: ChildWorkflowHandle -> handle result: timeout;
+        _ -> #noChild
+      ]
+    ]
+
+  /// The options of `{#work, kind, _}`. Work that fails is tried again at once.
+  ///
+  ///   RandomWorkflow optionsOf: #plain   // => #{}
+  class optionsOf: kind :: Symbol -> Dictionary =>
+    retry := #{#initialInterval => 1, #backoffCoefficient => 1.0}
+    kind match: [
+      #flaky -> #{#retryPolicy => (retry merge: #{#maximumAttempts => 6})};
+      #doomed -> #{#retryPolicy => (retry merge: #{#maximumAttempts => 3})};
+      #beating -> #{#heartbeatTimeout => 5000};
+      _ -> #{}
+    ]

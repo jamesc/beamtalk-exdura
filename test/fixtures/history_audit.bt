@@ -1,0 +1,451 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Reads the history of a closed `RandomWorkflow` beside its script, by the rules
+/// of SPEC.md §5 and §6, and raises an error at the first event that does not
+/// belong. It shares no code with the engine.
+///
+/// The history alone must explain the result: each step has its command, with
+/// the arguments of the script, and one outcome. Signals reach handlers and
+/// waits in the order of their events. The closing event has the answers that
+/// follow from all that. With the notes of `RandomActivity` it checks that no
+/// attempt began after its step had an outcome, and that every recorded attempt
+/// was made.
+///
+/// Its answer is `#whole` if the body ran to its end and closed the execution, or
+/// `#cut` if something else closed it: its parent, or a cancel while it was
+/// suspended.
+///
+/// ## Examples
+/// ```beamtalk
+/// audit := HistoryAudit spawn
+/// audit read: (store read: "wf-1")   // => #whole
+/// ```
+typed Actor subclass: HistoryAudit
+  state: unread :: List(ExduraEvent) = #()
+  state: startPayload :: Dictionary(Symbol, Object) = #{}
+  state: table :: Symbol = #none
+  // The variables that hold lists of payloads, and the one each handler adds to.
+  state: vars :: Dictionary(Symbol, List) = #{}
+  state: handlers :: Dictionary(String, Symbol) = #{}
+  // The delivered signals that no wait has taken, each `{name, payload}`.
+  state: signals :: List(Tuple) = #()
+  state: children :: Dictionary(Symbol, String) = #{}
+  state: closedChildren :: Dictionary(String, ExduraEvent) = #{}
+  // Whether the history ends inside the current step.
+  state: isCut :: Boolean = false
+
+  /// Check a history that ends with a closing event.
+  ///
+  ///   audit read: events   // => #whole
+  read: events :: List(ExduraEvent) -> Symbol =>
+    self
+      require: events first eventType =:= #WorkflowStarted
+      or: "the first event is {events first}"
+    self
+      require: events last isClosing
+      or: "the last event is {events last}"
+    self
+      require: (events collect: [:event | event eventId]) =:= (1 to: events size) asList
+      or: "the ids are not 1, 2, 3 and so on"
+    self.startPayload := events first payload
+    args :: List := self.startPayload at: #args
+    script :: Dictionary := args first
+    self.table := script at: #table
+    self.unread := (events drop: 1) take: events size - 2
+      |> reject: [:event | event eventType =:= #ActivityHeartbeat]
+    wasCancelled := self.unread anySatisfy: [:event | event eventType =:= #CancelRequested]
+    ending := self endOf: script
+    self checkClosing: events last ending: ending wasCancelled: wasCancelled
+
+  // --- The body ---
+
+  /// What the body ends with: `{#answers, list}`, `{#failed}`, `{#again, args}`, or
+  /// nil if the history ends before.
+  endOf: script :: Dictionary -> Tuple | Nil =>
+    steps :: List(Tuple) := script at: #steps
+    name :: String := script at: #name
+    answers := #()
+    number := 0
+    steps do: [:step |
+      number := number + 1
+      step match: [
+        {#fail} -> ^{#failed};
+        {#again, next} -> ^{#again, #((script merge: #{#steps => next, #name => name ++ "+"}))};
+        _ -> nil
+      ]
+      answer := self take: step in: (script merge: #{#name => "{name}/{number}"})
+      self.isCut ifTrue: [^nil]
+      answers := answers add: answer
+    ]
+    {#answers, answers}
+
+  take: step :: Tuple in: script :: Dictionary -> Object =>
+    step match: [
+      {#work, kind :: Symbol, ms} -> self work: kind for: ms in: script;
+      {#sleep, ms} -> self sleep: ms;
+      {#now} -> self recorded: #ValueRecorded with: #{#kind => #now} answer: #value;
+      {#random} -> self recorded: #ValueRecorded with: #{#kind => #random} answer: #value;
+      {#version, name} -> self version: name;
+      {#compute, _} -> nil;
+      {#take, signal :: String, timeout} ->
+        self wait: #signal name: signal timeout: timeout until: [self takeSignal: signal];
+      {#handle, signal :: String, var :: Symbol} -> [
+        self.handlers := self.handlers at: signal put: var
+        nil
+      ] value;
+      {#read, var :: Symbol} -> self.vars at: var ifAbsent: [nil];
+      {#until, var :: Symbol, count :: Integer, timeout} ->
+        self
+          wait: #condition
+          name: nil
+          timeout: timeout
+          until: [(self.vars at: var ifAbsent: [#()]) size >= count ifTrue: [{nil}] ifFalse: [nil]];
+      {#child, var :: Symbol, steps, policy} ->
+        self child: var steps: steps policy: policy in: script;
+      {#join, var :: Symbol, timeout} -> self join: var timeout: timeout
+    ]
+
+  work: kind :: Symbol for: ms :: Object in: script :: Dictionary -> Object =>
+    key := script at: #name
+    options := RandomWorkflow optionsOf: kind
+    started := self
+      command: #ActivityScheduled
+      with: #{
+        #activityClass => "RandomActivity",
+        #selector => #work:,
+        #args => #(self.table, key, kind, ms),
+        #options => options
+      }
+    id := started match: [
+      command :: ExduraEvent -> command eventId;
+      problem -> ^problem
+    ]
+    failures := 0
+    [self.unread isEmpty] whileFalse: [
+      event := self next
+      (self isInput: event)
+        ifTrue: [
+          problem := self deliver: event
+          problem isNil ifFalse: [
+            kind =:= #beating ifTrue: [self passOver: id]
+            ^problem
+          ]
+        ]
+        ifFalse: [
+          self
+            require: (event payload at: #commandId ifAbsent: [nil]) =:= id
+            or: "{event} is not of step {id}"
+          event eventType match: [
+            #ActivityAttemptFailed -> [
+              failures := failures + 1
+              self
+                require: (event payload at: #attempt) =:= failures
+                or: "{event} has attempt {event payload at: #attempt}, not {failures}"
+            ] value;
+            _ -> ^self outcome: event of: kind key: key failures: failures
+          ]
+        ]
+    ]
+    self cut
+
+  /// What a step answers whose activity has this outcome.
+  outcome: event :: ExduraEvent
+      of: kind :: Symbol
+      key: key :: Object
+      failures: failures :: Integer -> Object =>
+    runs := self runsOf: key
+    self
+      require: runs size > failures
+      or: "{key} has {runs size} runs, and {failures} failures before {event}"
+    self
+      require: (runs allSatisfy: [:at :: Integer | at <= event timestamp])
+      or: "{key} ran again after {event}: its runs began at {runs}, and that is of {event timestamp}"
+    event eventType match: [
+      #ActivityCompleted -> [
+        self require: kind =/= #doomed or: "{key} is doomed, but {event}"
+        self require: failures <= RandomActivity flakiness or: "{key} failed {failures} times"
+        self require: (kind =:= #flaky or: [failures =:= 0]) or: "{key} never fails"
+        result := event payload at: #result
+        self
+          require: ((1 to: runs size) asList anySatisfy: [:run | result =:= {key, run}])
+          or: "{key} answered {result}"
+        result
+      ] value;
+      #ActivityFailed -> [
+        // An attempt is lost with its process, and fails only by itself.
+        self
+          require: kind =:= #doomed
+          or: "{key} failed: {event payload}"
+        self
+          require: failures =:= 2
+          or: "{key} failed for good after {failures + 1} attempts, not 3"
+        {#raised, #Error, "Activity failed: doomed"}
+      ] value;
+      _ -> self wrong: "{event} ends {key}"
+    ]
+
+  runsOf: key :: Object -> List =>
+    notes := Ets named: self.table
+    count :: Integer := notes at: {#runs, key} ifAbsent: [0]
+    // An attempt may have been killed between its two notes.
+    (1 to: count) asList collect: [:run | notes at: {#start, key, run} ifAbsent: [0]]
+
+  /// An activity that was asked to stop has an outcome after the request, which
+  /// belongs to no step any more.
+  passOver: commandId :: Integer -> Nil =>
+    late := self.unread
+      detect: [:event |
+        (self isInput: event) not
+          and: [(event payload at: #commandId ifAbsent: [nil]) =:= commandId]
+      ]
+      ifNone: [nil]
+    late isNil ifFalse: [self.unread := self.unread reject: [:event | event =:= late]]
+    nil
+
+  sleep: ms :: Object -> Object =>
+    (self command: #TimerStarted with: #{#duration => ms}) match: [
+      started :: ExduraEvent ->
+        [
+          self
+            awaitOutcome: #TimerFired
+            of: started
+            due: (self time: #fireAt of: started)
+            until: [nil]
+        ] value;
+      problem -> problem
+    ]
+
+  recorded: type :: Symbol with: payload :: Dictionary answer: key :: Symbol -> Object =>
+    (self command: type with: payload) match: [
+      event :: ExduraEvent -> event payload at: key;
+      problem -> problem
+    ]
+
+  /// It delivers nothing, so its marker comes after inputs that still wait.
+  version: name :: Object -> Object =>
+    inputs := self.unread takeWhile: [:event | self isInput: event]
+    later := self.unread drop: inputs size
+    later isEmpty ifTrue: [^self cut]
+    marker := later first
+    self check: marker is: #VersionMarker with: #{#name => name, #version => 2}
+    self.unread := inputs ++ (later drop: 1)
+    2
+
+  child: var :: Symbol
+      steps: steps :: Object
+      policy: policy :: Object
+      in: script :: Dictionary -> Object =>
+    started := self
+      command: #ChildWorkflowStarted
+      with: #{
+        #workflowType => "RandomWorkflow",
+        #args => #((script merge: #{#steps => steps})),
+        #parentClosePolicy => policy
+      }
+    started match: [
+      event :: ExduraEvent -> [
+        childId :: String := event payload at: #childWorkflowId
+        self
+          require: childId =:= "{self.startPayload at: #runToken}#{event eventId}"
+          or: "the id of the child in {event} is {childId}"
+        self.children := self.children at: var put: childId
+        childId
+      ] value;
+      problem -> problem
+    ]
+
+  join: var :: Symbol timeout: timeout :: Object -> Object =>
+    childId := self.children at: var ifAbsent: [^#noChild]
+    answer := self
+      wait: #child
+      name: childId
+      timeout: timeout
+      until: [
+        closing := self.closedChildren at: childId ifAbsent: [nil]
+        closing isNil ifTrue: [nil] ifFalse: [{closing}]
+      ]
+    answer match: [
+      closing :: ExduraEvent ->
+        closing eventType =:= #ChildWorkflowCompleted
+          ifTrue: [closing payload at: #result]
+          ifFalse: [{#raised, #Error, "Child workflow failed: {closing payload at: #error}"}];
+      other -> other
+    ]
+
+  // --- Steps ---
+
+  /// The event of a step that records one, or what the step raises instead. The
+  /// inputs before it are delivered first.
+  command: type :: Symbol with: payload :: Dictionary -> Object =>
+    [self.unread isEmpty not and: [self isInput: self.unread first]] whileTrue: [
+      problem := self deliver: self next
+      problem isNil ifFalse: [^problem]
+    ]
+    self.unread isEmpty ifTrue: [^self cut]
+    event := self next
+    self check: event is: type with: payload
+    event
+
+  /// Wait until `ready` answers a tuple with the answer. Without a deadline, a wait
+  /// takes the inputs one at a time and records nothing.
+  wait: kind :: Symbol
+      name: name :: Object
+      timeout: timeout :: Object
+      until: ready :: Block(Object) -> Object =>
+    timeout =:= #infinity ifFalse: [
+      started := self command: #WaitStarted with: #{#kind => kind, #name => name}
+      ^started match: [
+        event :: ExduraEvent ->
+          self
+            awaitOutcome: #WaitTimedOut
+            of: event
+            due: (self time: #deadline of: event)
+            until: ready;
+        problem -> problem
+      ]
+    ]
+    [true] whileTrue: [
+      found := ready value
+      found isNil ifFalse: [^self only: found]
+      self.unread isEmpty ifTrue: [^self cut]
+      event := self next
+      self require: (self isInput: event) or: "{event} comes in a wait without a deadline"
+      problem := self deliver: event
+      problem isNil ifFalse: [^problem]
+    ]
+    nil
+
+  /// Take events until `ready` answers a tuple, or the step `started` is due.
+  awaitOutcome: type :: Symbol
+      of: started :: ExduraEvent
+      due: due :: Integer
+      until: ready :: Block(Object) -> Object =>
+    [true] whileTrue: [
+      found := ready value
+      found isNil ifFalse: [^self only: found]
+      self.unread isEmpty ifTrue: [^self cut]
+      event := self next
+      (self isInput: event)
+        ifTrue: [
+          problem := self deliver: event
+          problem isNil ifFalse: [^problem]
+        ]
+        ifFalse: [
+          self check: event is: type with: #{#commandId => started eventId}
+          self require: event timestamp >= due or: "{event} comes before its time"
+          ^type =:= #WaitTimedOut ifTrue: [{#raised, #WaitTimeoutError, nil}] ifFalse: [nil]
+        ]
+    ]
+    nil
+
+  time: key :: Symbol of: event :: ExduraEvent -> Integer =>
+    time :: Integer := event payload at: key
+    time
+
+  /// The part of a tuple of one.
+  only: found :: Object -> Object =>
+    {part} := found
+    part
+
+  takeSignal: name :: String -> Tuple | Nil =>
+    before := self.signals takeWhile: [:signal | signal match: [{first, _} -> first =/= name]]
+    before size =:= self.signals size ifTrue: [^nil]
+    {_, payload} := self.signals at: before size + 1
+    self.signals := before ++ (self.signals drop: before size + 1)
+    {payload}
+
+  isInput: event :: ExduraEvent -> Boolean =>
+    #(#SignalReceived, #CancelRequested, #ChildWorkflowCompleted, #ChildWorkflowFailed)
+      includes: event eventType
+
+  /// Act on an input, and answer what it raises in the body, or nil.
+  deliver: event :: ExduraEvent -> Tuple | Nil =>
+    event eventType match: [
+      #CancelRequested -> {#raised, #CancellationError, "Workflow cancelled"};
+      #SignalReceived -> [
+        name :: String := event payload at: #signalName
+        payload := event payload at: #payload
+        self.signals := self.signals add: {name, payload}
+        var := self.handlers at: name ifAbsent: [nil]
+        var isNil ifFalse: [
+          self.vars := self.vars at: var put: ((self.vars at: var ifAbsent: [#()]) add: payload)
+        ]
+        nil
+      ] value;
+      _ -> [
+        childId :: String := event payload at: #childWorkflowId
+        self require: (self.closedChildren includesKey: childId) not or: "{childId} closes twice"
+        self.closedChildren := self.closedChildren at: childId put: event
+        nil
+      ] value
+    ]
+
+  next -> ExduraEvent =>
+    event := self.unread first
+    self.unread := self.unread drop: 1
+    event
+
+  /// The history ends in the current step.
+  cut -> Nil =>
+    self.isCut := true
+    nil
+
+  // --- The end ---
+  checkClosing: closing :: ExduraEvent
+      ending: ending :: Tuple | Nil
+      wasCancelled: wasCancelled :: Boolean -> Symbol =>
+    type := closing eventType
+    byParent := (self.startPayload at: #parentClosePolicy) =:= #terminate
+    // Its parent stops a child wherever it is.
+    (byParent and: [type =:= #WorkflowCancelled]) ifTrue: [^#cut]
+    (byParent and: [closing payload =:= #{#error => "Parent workflow closed"}]) ifTrue: [^#cut]
+    self
+      require: wasCancelled =:= (type =:= #WorkflowCancelled)
+      or: "it closes with {closing}, and a cancel request is there: {wasCancelled}"
+    self
+      require: (ending =/= nil or: [wasCancelled])
+      or: "it closes with {closing} before its body has ended"
+    ending =:= nil ifTrue: [^#cut]
+    self
+      require: (self.unread allSatisfy: [:event | self isInput: event])
+      or: "the body ends before {self.unread}"
+    wasCancelled ifTrue: [^#whole]
+    ending match: [
+      {#answers, answers :: List} -> [
+        self check: closing is: #WorkflowCompleted with: #{}
+        given :: List := closing payload at: #result
+        self
+          require: (self plain: given) =:= (self plain: answers)
+          or: "it answered {given}, not {answers}"
+      ] value;
+      {#failed} -> self check: closing is: #WorkflowFailed with: #{#error => "failed on purpose"};
+      {#again, args} -> self check: closing is: #WorkflowContinuedAsNew with: #{#args => args}
+    ]
+    #whole
+
+  /// Answers without the messages of timeouts, which SPEC.md does not state.
+  plain: answers :: List -> List =>
+    answers collect: [:answer :: Object |
+      answer match: [
+        {#raised, #WaitTimeoutError, _} -> {#raised, #WaitTimeoutError};
+        other -> other
+      ]
+    ]
+
+  // --- Errors ---
+
+  /// Check the type of an event, and those fields that are in `payload`.
+  check: event :: ExduraEvent is: type :: Symbol with: payload :: Dictionary -> Nil =>
+    self require: event eventType =:= type or: "{event} is where {type} belongs"
+    payload keysAndValuesDo: [:key :: Symbol :value :: Object |
+      found := event payload at: key ifAbsent: [#absent]
+      self require: found =:= value or: "{event} has {key} {found}, not {value}"
+    ]
+    nil
+
+  require: condition :: Boolean or: problem :: String -> Nil =>
+    condition ifFalse: [self wrong: problem]
+    nil
+
+  wrong: problem :: String -> Never => self error: "Bad history: {problem}"

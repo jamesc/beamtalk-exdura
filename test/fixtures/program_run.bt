@@ -1,0 +1,564 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Runs the programs of `RandomProgram` on an engine of its own, and checks
+/// what SPEC.md §3, §5 and §10 promise of each:
+///
+/// - Every execution closes, and only a cause that this run made suspends one.
+/// - Each history explains its result (`HistoryAudit`).
+/// - A signal that was acknowledged is in the history once, and in order. One
+///   whose outcome is unknown is there at most once, and any other never.
+/// - An execution whose cancel request was acknowledged ends cancelled.
+/// - A replay of each history ends in the same way, adds nothing else and runs no
+///   activity.
+/// - Another start of the engine changes no history and no record.
+///
+/// Its table must belong to a process that outlives the case, so that `close`
+/// finds the engine of a case that was killed.
+///
+/// ## Examples
+/// ```beamtalk
+/// run := ProgramRun open: "my-test"
+/// run problemWith: {#({#take, "a", #infinity}), #({1, 0, {#kill, 0}})}   // => nil
+/// run close
+/// ```
+typed Value subclass: ProgramRun
+  field: name :: String
+  field: table :: Symbol
+  field: versions :: Dictionary(Symbol, List)
+
+  /// Make a table, and compile the versions that `{#reload, _, _}` loads.
+  /// `name` must differ between test classes.
+  ///
+  ///   ProgramRun open: "my-test"
+  class open: name :: String -> ProgramRun =>
+    table := "program_{System uniqueId}" asAtom
+    Ets new: table type: #set
+    self
+      name: name
+      table: table
+      versions: #{
+        #workflow => (Reloader versions: 3 of: RandomWorkflow),
+        #activity => (Reloader versions: 3 of: RandomActivity)
+      }
+
+  /// The root workflow's id.
+  class rootId -> String => "wf"
+
+  /// How long the executions of one program may take to close once nothing more
+  /// happens to them, in milliseconds.
+  class patience -> Integer => 8000
+
+  /// Run a program on a new data directory, and answer what went wrong, or nil.
+  /// `endCase` must follow.
+  ///
+  ///   run problemWith: {steps, happenings}   // => nil
+  problemWith: program :: Tuple -> String | Nil =>
+    {steps, happenings :: List} := program
+    [
+      self begin
+      script := #{#table => self.table, #name => "r", #steps => steps}
+      self core start: RandomWorkflow id: ProgramRun rootId args: #(script)
+      happenings do: [:happening :: Tuple |
+        {events :: Integer, ms :: Integer, what :: Tuple} := happening
+        self awaitEvents: events
+        ms > 0 ifTrue: [Timer sleep: ms]
+        self happen: what after: ms
+      ]
+      self settle
+      self checkEnd
+      nil
+    ] on: Error do: [:e | e message]
+
+  // --- The engine ---
+  notes -> Ets => Ets named: self.table
+
+  dataDir -> String => "_build/bt-test-tmp/{self.name}"
+
+  store -> HistoryStore => ScratchCore storeOf: self.name
+
+  core -> ExduraCore =>
+    core :: ExduraCore := self notes at: #core
+    core
+
+  begin -> Boolean =>
+    self notes keys do: [:key | self notes removeKey: key]
+    ScratchStore freshDirectory: self.name
+    self startEngine
+    true
+
+  startEngine -> Boolean =>
+    self notes at: #core put: (ScratchCore restart: self.name limit: 3 dataDir: self dataDir)
+    true
+
+  pidOf: part :: String -> Pid | Nil =>
+    found :: Object := (Erlang erlang) whereis: "{self.name}{part}" asAtom
+    found match: [
+      pid :: Pid -> pid;
+      _ -> nil
+    ]
+
+  /// Kill the engine's own process. Its parts then end by themselves.
+  killEngine -> Boolean =>
+    ScratchCore waitFor: "the registry" until: [(self pidOf: "Registry") notNil]
+    core := (self pidOf: "Registry") ifNotNil: [:registry | self parentOf: registry]
+    core match: [
+      pid :: Pid -> [
+        pid kill
+        ScratchCore waitFor: "the engine to die" until: [pid isAlive not]
+      ] value;
+      // The registry has died since, so the engine is about to start it again.
+      _ -> self killEngine
+    ]
+    true
+
+  parentOf: pid :: Pid -> Pid | Nil =>
+    info :: Object := (Erlang erlang) process_info: pid with: #parent
+    info match: [
+      {_, parent :: Pid} -> parent;
+      _ -> nil
+    ]
+
+  /// Stop the engine of a case, if it runs, and forget the case.
+  ///
+  ///   run endCase
+  endCase -> Boolean =>
+    core := self notes at: #core ifAbsent: [nil]
+    core match: [
+      running :: ExduraCore -> Result tryDo: [running stop];
+      _ -> nil
+    ]
+    ScratchCore
+      waitFor: "the engine to stop"
+      until: [
+        #("Stopper", "Registry", "Executions", "Pool", "Tasks", "Lock")
+          allSatisfy: [:part | (self pidOf: part) isNil]
+      ]
+    true
+
+  /// Undo `open:`.
+  ///
+  ///   run close
+  close -> Boolean =>
+    Reloader restore: RandomWorkflow
+    Reloader restore: RandomActivity
+    self notes delete
+    true
+
+  // --- Things that happen ---
+
+  /// Wait until the root's history has `count` events, or for 30 ms.
+  awaitEvents: count :: Integer -> Boolean =>
+    deadline := (Time monotonic: #millisecond) + 30
+    [(self sizeOf: ProgramRun rootId) < count and: [(Time monotonic: #millisecond) < deadline]]
+      whileTrue: [Timer sleep: 1]
+    true
+
+  sizeOf: id :: String -> Integer =>
+    (Result tryDo: [self store read: id]) match: [
+      Result ok: events :: List -> events size;
+      _ -> 0
+    ]
+
+  happen: what :: Tuple after: ms :: Integer -> Boolean =>
+    what match: [
+      {#signal, n :: Integer, name :: String} -> self signal: (self idAt: n) name: name;
+      {#cancel, n :: Integer} -> self cancel: (self idAt: n);
+      {#query, n :: Integer} -> self query: (self idAt: n);
+      {#kill, n :: Integer} -> self killProcessOf: (self idAt: n);
+      {#stale, n :: Integer} -> self staleWriteTo: (self idAt: n) after: ms;
+      {#full, n :: Integer} -> self fillDiskOf: (self idAt: n) for: ms;
+      {#killPart, part :: String} -> [
+        self notes at: #engineFault put: true
+        (self pidOf: part) ifNotNil: [:pid | pid kill]
+      ] value;
+      {#killEngine} -> [
+        self notes at: #engineFault put: true
+        self killEngine
+        self startEngine
+      ] value;
+      {#restart} -> [
+        self notes at: #engineFault put: true
+        self core stop
+        self startEngine
+      ] value;
+      {#reload, which :: Symbol, times :: Integer} -> [
+        self notes at: #reloaded put: true
+        Reloader load: ((self.versions at: which) take: times) every: 0
+      ] value
+    ]
+    true
+
+  /// The id of one of the executions there are.
+  idAt: n :: Integer -> String =>
+    n =:= 0 ifTrue: [^ProgramRun rootId]
+    ids := (self store workflowIds) reject: [:id | id =:= ProgramRun rootId]
+    ids isEmpty ifTrue: [ProgramRun rootId] ifFalse: [ids at: (n - 1) % ids size + 1]
+
+  /// Note a request, and what it raised, in the order of the requests.
+  log: kind :: Symbol
+      to: id :: String
+      payload: payload :: Object
+      request: request :: Block(Object) -> Boolean =>
+    outcome := (Result tryDo: request) match: [
+      Result ok: answer -> {#ok, answer};
+      Result error: e -> [
+        problem :: Object := e
+        problem match: [
+          known :: EventStoreError -> {#refused, known reason};
+          other :: Error -> self wrong: "{kind} to {id} raised {other message}";
+          other -> self wrong: "{kind} to {id} raised {other}"
+        ]
+      ] value
+    ]
+    self checkRefusal: outcome of: kind to: id
+    requests := self requests
+    self notes at: #requests put: (requests add: {kind, id, payload, outcome})
+    true
+
+  /// Each `{kind, id, payload, outcome}`.
+  requests -> List(Tuple) =>
+    requests :: List(Tuple) := self notes at: #requests ifAbsent: [#()]
+    requests
+
+  has: fault :: Symbol -> Boolean => self notes includesKey: fault
+
+  /// What §10 allows, given what has happened so far.
+  checkRefusal: outcome :: Tuple of: kind :: Symbol to: id :: String -> Boolean =>
+    allowed := outcome match: [
+      {#ok, _} -> true;
+      {_, {#engineNotRunning}} -> self has: #engineFault;
+      {_, {#outcomeUnknown, wanted}} ->
+        wanted =:= id and: [(self has: #engineFault) or: [self has: #processFault]];
+      {_, {#notRunning, wanted}} -> wanted =:= id and: [self isStill: id kind: kind];
+      // A child has a history before the registry knows of it.
+      {_, {#unknownExecution, wanted}} -> wanted =:= id and: [id =/= ProgramRun rootId];
+      {_, {#queryStateNotAvailable, wanted}} -> wanted =:= id and: [kind =:= #query];
+      // Its parent may stop a child before its body has registered any.
+      {_, {#unknownQuery, wanted, _}} ->
+        wanted =:= id and: [kind =:= #query and: [self wasStopped: id]];
+      _ -> false
+    ]
+    allowed ifFalse: [self wrong: "{kind} to {id} answered {outcome}"]
+    true
+
+  /// Whether an execution is closed, or suspended for a request that this stops.
+  isStill: id :: String kind: kind :: Symbol -> Boolean =>
+    (Result tryDo: [self core getExecution: id]) match: [
+      Result ok: record -> record isClosed or: [kind =/= #cancel and: [record suspended notNil]];
+      // The engine died since.
+      Result error: _ -> self has: #engineFault
+    ]
+
+  /// Whether an execution was closed by its parent.
+  wasStopped: id :: String -> Boolean =>
+    (Result tryDo: [self store recordFor: id]) match: [
+      Result ok: record :: ExecutionRecord ->
+        record parentClosePolicy =:= #terminate
+          and: [record status =:= #cancelled or: [record error =:= "Parent workflow closed"]];
+      _ -> false
+    ]
+
+  signal: id :: String name: name :: String -> Boolean =>
+    payload := self nextPayload
+    self
+      log: #signal
+      to: id
+      payload: payload
+      request: [self core signal: id name: name payload: payload]
+    true
+
+  nextPayload -> Integer =>
+    number :: Integer := self notes at: #payloads ifAbsent: [0]
+    self notes at: #payloads put: number + 1
+    number + 1
+
+  cancel: id :: String -> Boolean =>
+    self log: #cancel to: id payload: nil request: [self core cancel: id]
+    true
+
+  query: id :: String -> Boolean =>
+    self
+      log: #query
+      to: id
+      payload: nil
+      request: [
+        answer :: Object := self core query: id name: "at"
+        answer match: [
+          at :: Integer ->
+            (at between: 0 and: 10) ifTrue: [at] ifFalse: [self error: "The query answered {at}"];
+          _ -> self error: "The query answered {answer}"
+        ]
+      ]
+    true
+
+  processOf: id :: String -> ExecutionProcess | Nil =>
+    (Result tryDo: [self core registry processOf: id]) match: [
+      Result ok: process -> process;
+      _ -> nil
+    ]
+
+  killProcessOf: id :: String -> Boolean =>
+    (self processOf: id) ifNotNil: [:process |
+      self noteKillOf: id
+      process kill
+    ]
+    true
+
+  noteKillOf: id :: String -> Boolean =>
+    self notes at: #processFault put: true
+    self notes at: {#kills, id} put: (self killsOf: id) + 1
+    true
+
+  killsOf: id :: String -> Integer =>
+    kills :: Integer := self notes at: {#kills, id} ifAbsent: [0]
+    kills
+
+  /// Kill a process inside a write, which goes on and lands `ms` milliseconds
+  /// later. As in `ExecutionLateWriteTest`, the write is one to a descriptor that
+  /// was opened before.
+  ///
+  /// The process must have written all that it began, or the id of this event
+  /// could be wrong. So it is stopped first, and only killed if it was busy.
+  staleWriteTo: id :: String after: ms :: Integer -> Boolean =>
+    process := self processOf: id
+    process isNil ifTrue: [^true]
+    pid := process pid
+    opened := (Erlang file) open: (self store historyPath: id) with: #(#append, #raw, #binary)
+    suspended := Result tryDo: [(Erlang erlang) suspend_process: pid]
+    events := (Result tryDo: [self store read: id]) valueOr: #()
+    isIdle := suspended isOk and: [self isIdle: pid]
+    self noteKillOf: id
+    pid kill
+    opened match: [
+      Result ok: file -> [
+        (isIdle and: [events isEmpty not and: [events last isClosing not]]) ifTrue: [
+          payload := self nextPayload
+          self log: #stale to: id payload: payload request: [EventStoreError outcomeUnknown: id]
+          event := ScratchStore
+            event: #SignalReceived
+            payload: #{#signalName => "a", #payload => payload}
+          Timer sleep: ms
+          stamped := event withEventId: events last eventId + 1 |> withTimestamp: Time nowMs
+          (Erlang file) write: file with: (EventFrame encode: #(stamped))
+        ]
+        (Erlang file) close: file
+      ] value;
+      _ -> nil
+    ]
+    true
+
+  isIdle: pid :: Pid -> Boolean =>
+    info :: Object := (Erlang erlang) process_info: pid with: #current_function
+    info match: [
+      {_, {#gen_server, _, _}} -> true;
+      _ -> false
+    ]
+
+  /// Have the disk refuse what an execution appends, for `ms` milliseconds and
+  /// at least one signal.
+  fillDiskOf: id :: String for: ms :: Integer -> Boolean =>
+    path := self store historyPath: id
+    self notes at: #processFault put: true
+    self notes at: {#full, id} put: true
+    BlockableStore fill: path
+    self signal: id name: "a"
+    Timer sleep: ms
+    BlockableStore empty: path
+    true
+
+  // --- The end ---
+
+  /// The executions, once the engine answers.
+  records -> List(ExecutionRecord) =>
+    deadline := (Time monotonic: #millisecond) + 10000
+    [(Time monotonic: #millisecond) < deadline] whileTrue: [
+      (Result tryDo: [self core list: #{}]) match: [
+        Result ok: records -> ^records;
+        _ -> Timer sleep: 5
+      ]
+    ]
+    self wrong: "The engine does not answer"
+
+  /// Wait until every execution is closed. Resume the suspended ones, and send
+  /// both signals whenever nothing moves.
+  settle -> Boolean =>
+    deadline := (Time monotonic: #millisecond) + ProgramRun patience
+    sizes := #()
+    movedAt := Time monotonic: #millisecond
+    [true] whileTrue: [
+      records := self records
+      running := records reject: [:record | record isClosed]
+      running isEmpty ifTrue: [^true]
+      now := Time monotonic: #millisecond
+      now > deadline ifTrue: [self wrong: "It hangs: {self stateOf: running}"]
+      running do: [:record | record suspended isNil ifFalse: [self resume: record]]
+      sizesNow := running collect: [:record | {record workflowId, self sizeOf: record workflowId}]
+      sizesNow =:= sizes ifFalse: [
+        sizes := sizesNow
+        movedAt := now
+      ]
+      now - movedAt > 15 ifTrue: [
+        running do: [:record |
+          self signal: record workflowId name: "a"
+          self signal: record workflowId name: "b"
+        ]
+        movedAt := now
+      ]
+      Timer sleep: 2
+    ]
+    true
+
+  resume: record :: ExecutionRecord -> Boolean =>
+    id := record workflowId
+    reason := record suspended ifNil: [""]
+    explained := (self has: #processFault) and: [
+      ((self killsOf: id) >= 3 and: [reason includesSubstring: "crashed"])
+        or: [(self notes includesKey: {#full, id}) and: [reason includesSubstring: "enospc"]]
+    ]
+    explained ifFalse: [self wrong: "{id} is suspended: {reason}"]
+    self log: #resume to: id payload: nil request: [self core resume: id]
+    true
+
+  stateOf: records :: List(ExecutionRecord) -> String =>
+    (records collect: [:record |
+      types := (Result tryDo: [self store read: record workflowId]) match: [
+        Result ok: events :: List -> events collect: [:event :: ExduraEvent | event eventType];
+        Result error: e -> e
+      ]
+      {record workflowId, record suspended, types}
+    ]
+    ) printString
+
+  checkEnd -> Boolean =>
+    records := self records
+    histories := #{}
+    records do: [:record |
+      histories := histories at: record workflowId put: (self store read: record workflowId)
+    ]
+    starts := self starts
+    whole := records select: [:record |
+      events :: List(ExduraEvent) := histories at: record workflowId
+      self checkRequestsOf: record in: events
+      (self audit: record of: events) =:= #whole
+    ]
+    self core stop
+    self startEngine
+    self records =:= records
+      ifFalse: [self wrong: "The records were {records}, and after a restart {self records}"]
+    self checkReplaysOf: whole in: histories
+    histories keysAndValuesDo: [:id :: String :events :: List(ExduraEvent) |
+      (self store read: id) =:= events
+        ifFalse: [self wrong: "The history of {id} has changed: {self store read: id}"]
+    ]
+    self starts =:= starts ifFalse: [self wrong: "An activity ran again after the end"]
+    true
+
+  /// The runs of all activities so far.
+  starts -> List =>
+    (self notes keys select: [:key :: Object |
+      key match: [
+        {#start, _, _} -> true;
+        _ -> false
+      ]
+    ]
+    ) sort: [:a :b | a printString <= b printString]
+
+  checkRequestsOf: record :: ExecutionRecord in: events :: List(ExduraEvent) -> Boolean =>
+    id := record workflowId
+    // An earlier run took its signals with it.
+    script :: Dictionary := record args first
+    name :: String := script at: #name
+    isFirstRun := (name endsWith: "+") not
+    found := (events select: [:event | event eventType =:= #SignalReceived])
+      collect: [:event | event payload at: #payload]
+    mine := self requests select: [:request |
+      {_, to, _, _} := request
+      to =:= id
+    ]
+    acknowledged := #()
+    mine do: [:request |
+      request match: [
+        {#signal, _, payload, {#ok, _}} -> acknowledged := acknowledged add: payload;
+        {#signal, _, _, {_, {#outcomeUnknown, _}}} -> nil;
+        {#signal, _, payload, reason} ->
+          (found includes: payload)
+            ifTrue: [self wrong: "Signal {payload} to {id} is recorded, but it raised {reason}"];
+        {#cancel, _, _, {#ok, _}} ->
+          record status =:= #cancelled
+            ifFalse: [self wrong: "{id} was cancelled, but it is {record status}"];
+        _ -> nil
+      ]
+    ]
+    found asSet size =:= found size ifFalse: [self wrong: "{id} has a signal twice: {found}"]
+    kept := found select: [:payload | acknowledged includes: payload]
+    expected := isFirstRun
+      ifTrue: [acknowledged]
+      ifFalse: [acknowledged select: [:payload | found includes: payload]]
+    kept =:= expected
+      ifFalse: [self wrong: "{id} acknowledged the signals {expected}, and has {kept}"]
+    true
+
+  audit: record :: ExecutionRecord of: events :: List(ExduraEvent) -> Symbol =>
+    id := record workflowId
+    (self store isMarkedCancelled: id) ifTrue: [self wrong: "{id} has a marker"]
+    closing := events last
+    status := closing eventType match: [
+      #WorkflowCompleted -> #completed;
+      #WorkflowFailed -> #failed;
+      #WorkflowCancelled -> #cancelled;
+      _ -> #none
+    ]
+    (record status =:= status and: [record result =:= (closing payload at: #result ifAbsent: [nil])]
+    )
+      ifFalse: [self wrong: "{id} ends with {closing}, but its record is {record}"]
+    audit := HistoryAudit spawn
+    [
+      (Result tryDo: [audit read: events]) match: [
+        Result ok: found -> found;
+        Result error: e -> self wrong: "{id}: {e message}; the history is {self shown: events}"
+      ]
+    ] ensure: [audit stop]
+
+  shown: events :: List(ExduraEvent) -> String =>
+    (events collect: [:event | {event eventId, event eventType, event payload}]) printString
+
+  /// Replay each history without its closing event, under another id and without
+  /// a parent.
+  checkReplaysOf: records :: List(ExecutionRecord) in: histories :: Dictionary -> Boolean =>
+    copies := records collect: [:record |
+      events :: List(ExduraEvent) := histories at: record workflowId
+      copy := "copy{System uniqueId}"
+      started := events first
+      orphan := started
+        withPayload: (started payload merge: #{#parentWorkflowId => nil, #parentClosePolicy => nil})
+      kept := (events rest take: events size - 2) addFirst: orphan
+      self store append: copy after: 0 events: kept
+      ScratchCore resume: copy in: self core named: self.name
+      {copy, record workflowId, kept, events last}
+    ]
+    copies do: [:each :: Tuple |
+      {copy :: String, id, kept :: List, closing :: ExduraEvent} := each
+      record := ScratchCore await: copy in: self core
+      record suspended isNil
+        ifFalse: [self wrong: "The replay of {id} is suspended: {record suspended}"]
+      events := self store read: copy
+      // A resumed parent collects the children that have closed since.
+      added := (events drop: kept size) reject: [:event |
+        #(#ChildWorkflowCompleted, #ChildWorkflowFailed) includes: event eventType
+      ]
+      ((self plain: (events take: kept size)) =:= (self plain: kept)
+        and: [(self plain: added) =:= (self plain: #(closing))]
+      )
+        ifFalse: [
+          self wrong: "The replay of {id} added {self shown: added} to {self shown: kept}, not {closing}"
+        ]
+    ]
+    true
+
+  /// What two runs of one script have in common. A closing event names its
+  /// execution.
+  plain: events :: List(ExduraEvent) -> List =>
+    events collect: [:event | {event eventType, event payload removeKey: #workflowId}]
+
+  wrong: problem :: String -> Never => self error: problem

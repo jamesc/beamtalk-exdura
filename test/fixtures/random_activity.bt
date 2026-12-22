@@ -1,0 +1,44 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The activity of `RandomWorkflow`. It notes the time of every attempt in a
+/// named ETS table, under `{#start, key, run}`.
+///
+/// ## Examples
+/// ```beamtalk
+/// RandomActivity work: #(#my_table, "r/1", #flaky, 2)   // raises, twice at most
+/// ```
+typed Activity subclass: RandomActivity
+
+  /// How often `#flaky` work fails, at most.
+  ///
+  ///   RandomActivity flakiness   // => 2
+  class flakiness -> Integer => 2
+
+  /// Work for `ms` milliseconds, and answer the key and the number of this
+  /// attempt. `#flaky` fails at first, `#doomed` always, and `#beating` sends a
+  /// heartbeat every 2 ms.
+  ///
+  ///   RandomActivity work: #(#my_table, "r/1", #plain, 0)   // => {"r/1", 1}
+  class work: args :: List -> Tuple =>
+    #[tableName, key, kind, ms :: Integer] := args asArray
+    run := self count: {#runs, key} in: tableName
+    (Ets named: tableName) at: {#start, key, run} put: Time nowMs
+    kind =:= #beating ifTrue: [self beatFor: ms] ifFalse: [ms > 0 ifTrue: [Timer sleep: ms]]
+    kind =:= #doomed ifTrue: [self error: "doomed"]
+    kind =:= #flaky ifTrue: [
+      (self count: {#failures, key} in: tableName) <= self flakiness ifTrue: [self error: "flaky"]
+    ]
+    {key, run}
+
+  class beatFor: ms :: Integer -> Nil =>
+    deadline := (Time monotonic: #millisecond) + ms
+    [(Time monotonic: #millisecond) < deadline] whileTrue: [
+      Activity heartbeat: deadline
+      Timer sleep: 2
+    ]
+    nil
+
+  class count: key :: Tuple in: tableName :: Symbol -> Integer =>
+    count :: Integer := (Erlang ets) update_counter: tableName with: key with: 1 with: {key, 0}
+    count
