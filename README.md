@@ -6,6 +6,14 @@ A Temporal-inspired durable workflow engine built in [Beamtalk](https://beamtalk
 
 Workflows are ordinary sequential code. The engine handles persistence, retries, and failure recovery transparently through event-sourced replay.
 
+## Requirements
+
+- **Beamtalk 0.10.0.** Until it is released, use the edge build:
+  `curl -fsSL https://beamtalk.dev/install.sh | sh -s -- --edge`. Beamtalk 0.9.0 compiles exdura
+  with warnings, but the engine stops when a workflow gives up an activity: `Queue` has no
+  `withAll:` and `asList` there.
+- **Erlang/OTP 28 or 29.** CI runs the tests on both.
+
 ## Example
 
 Define a workflow and its activities:

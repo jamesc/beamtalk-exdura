@@ -1,0 +1,41 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Holds the writers of a history in `BlockableStore`, as a slow disk would,
+/// until a test opens it. After that it lets every writer pass.
+///
+/// A writer waits for the answer to a call. So its process takes no other
+/// messages meanwhile, and they gather in its mailbox.
+///
+/// ## Examples
+/// ```beamtalk
+/// gate := (AppendGate spawnAs: #myGate) unwrap
+/// BlockableStore hold: "{dir}/events/wf-1.etf" at: #myGate
+/// // ... a writer calls `pass` ...
+/// gate open
+/// ```
+typed Actor subclass: AppendGate
+  state: isOpen :: Boolean = false
+  state: writers :: List(ReplyTo) = #()
+
+  /// Answers once the gate is open.
+  ///
+  ///   gate pass   // => true
+  pass -> Boolean =>
+    self.isOpen ifTrue: [^true]
+    self.writers := self.writers add: self deferReply
+    true
+
+  /// Whether a writer waits.
+  ///
+  ///   gate isHolding   // => false
+  isHolding -> Boolean => self.writers isEmpty not
+
+  /// Let the writers go on, and all that come later.
+  ///
+  ///   gate open
+  open -> Nil =>
+    self.isOpen := true
+    self.writers do: [:writer | writer reply: true]
+    self.writers := #()
+    nil
