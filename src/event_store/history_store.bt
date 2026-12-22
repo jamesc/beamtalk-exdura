@@ -231,13 +231,45 @@ typed Value subclass: HistoryStore
 
   /// Delete the files a crash left behind before their rename: next runs
   /// that were never swapped in, and unfinished markers. Answers their names.
+  /// One that cannot be deleted is logged and stays, and does not keep the
+  /// others.
   ///
   ///   store deleteLeftovers   // => #("wf-1.etf.new")
   deleteLeftovers -> List(String) =>
     leftovers := (DurableFile namesIn: self eventsDir)
       select: [:name | (name endsWith: ".etf.new") or: [name endsWith: ".cancelled.tmp"]]
-    leftovers do: [:name | DurableFile delete: "{self eventsDir}/{name}"]
-    leftovers
+    leftovers select: [:name |
+      (Result tryDo: [DurableFile delete: "{self eventsDir}/{name}"]) match: [
+        Result ok: _ -> true;
+        Result error: e -> [
+          Logger warning: "exdura: kept the leftover {name}: {e message}" metadata: #{#file => name}
+          false
+        ] value
+      ]
+    ]
+
+  /// Make an execution ready to go on after the node stopped, and answer its
+  /// record, or nil if the id has none (SPEC.md §6.2).
+  ///
+  /// One with a `.cancelled` marker is closed, and its history is left as it
+  /// is. Otherwise the history is repaired, and deleted if nothing is left of
+  /// it. If it ends in `WorkflowContinuedAsNew`, it is replaced by that of the
+  /// next run. Raises an `EventStoreError` if the history is damaged, or if a
+  /// file operation fails.
+  ///
+  ///   (store recover: "wf-1") status   // => #running
+  recover: workflowId :: String -> ExecutionRecord | Nil =>
+    (self isMarkedCancelled: workflowId) ifTrue: [^self readMarker: workflowId]
+    events := self repair: workflowId
+    events isEmpty ifTrue: [
+      self deleteEmpty: workflowId
+      ^nil
+    ]
+    record := ExecutionRecord fromHistory: workflowId events: events
+    last := events last
+    last eventType =:= #WorkflowContinuedAsNew ifFalse: [^record]
+    next := record startOfNextRun: last
+    ExecutionRecord fromHistory: workflowId events: (self startNextRun: workflowId events: #(next))
 
   // === Continue-as-new ===
 
@@ -346,7 +378,8 @@ typed Value subclass: HistoryStore
   /// a record that knows only the id.
   readMarker: workflowId :: String -> ExecutionRecord =>
     path := self markerPath: workflowId
-    decoded := EventFrame frameIn: ((DurableFile contentsOf: path) ifNil: [Binary empty]) at: 0
+    bytes := (Result tryDo: [DurableFile contentsOf: path]) valueOr: nil
+    decoded := EventFrame frameIn: (bytes ifNil: [Binary empty]) at: 0
     fields := decoded match: [
       {#frame, stored :: Dictionary, _} -> stored;
       _ -> nil

@@ -97,6 +97,14 @@ typed Value subclass: ExecutionRecord
       }
     }
 
+  /// The first event of the run that follows this one. `closing` is the
+  /// `WorkflowContinuedAsNew` that ends this run.
+  ///
+  ///   (record startOfNextRun: continued) eventType   // => #WorkflowStarted
+  startOfNextRun: closing :: ExduraEvent -> ExduraEvent =>
+    args :: List := closing payload at: #args
+    self withArgs: args |> startOfRun
+
   /// The fields as a plain dictionary, the form a `.cancelled` marker holds.
   /// It lists every field but `suspended`, which a closed execution does not
   /// have.
