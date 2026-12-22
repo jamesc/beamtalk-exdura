@@ -15,8 +15,8 @@
 /// ```
 typed Object subclass: MixedLoad
 
-  /// `{rows, gap, rate}`: start `rate` workflows per second, and print `rows` rows,
-  /// one every `gap` seconds.
+  /// `{rows, seconds, rate}`: start `rate` workflows per second, and print `rows` rows,
+  /// one every `seconds`.
   class runIn: dir :: String with: numbers :: List(Integer) -> Nil =>
     #[rows, seconds, rate] := numbers asArray
     client := LoadTest connect: dir
@@ -137,8 +137,7 @@ typed Object subclass: MixedLoad
     {executions, engines}
 
   class killNamed: name :: Symbol -> Nil =>
-    found :: Object := (Erlang erlang) whereis: name
-    found match: [
+    (NodeFigures processNamed: name) match: [
       pid :: Pid -> pid kill;
       _ -> LoadTest print: "# no process {name}"
     ]

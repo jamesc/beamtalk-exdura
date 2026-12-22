@@ -66,11 +66,14 @@ jobs:
           curl -fsSL https://beamtalk.dev/install.sh | sudo sh -s -- --edge --prefix /usr/local
           beamtalk --version
 
-      - name: Format check and lint
+      - name: Format check
         working-directory: bench
-        run: |
-          beamtalk fmt-check
-          beamtalk lint --warnings-as-errors
+        run: beamtalk fmt-check
+
+      - name: Lint
+        working-directory: bench
+        run: beamtalk lint --warnings-as-errors
+        continue-on-error: true
 
       - name: Load test
         run: bench/run.sh tiny

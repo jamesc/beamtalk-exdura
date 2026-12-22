@@ -7,7 +7,7 @@
 #   bench/run.sh                 every part, with 30 minutes of mixed load
 #   bench/run.sh tiny ...        in small, to see that it works
 #   bench/run.sh throughput ...  only these parts: machine throughput growth waiting
-#                                recovery history mixed limits
+#                                recovery restart history mixed limits
 #
 # BENCH_DIR is where the data goes (bench/_data). Its disk is what is measured.
 # MINUTES is the length of the mixed load (30). WAITING is the list of counts for
@@ -25,13 +25,18 @@ windows=6
 waiting="${WAITING:-1000 10000 100000}"
 unfinished="1000 10000"
 events="1000 10000"
+finished="1000 10000 50000"
 starts=3000
 
 if [ "${1:-}" = tiny ]; then
   shift
-  clients="1 10"; seconds=1; windows=2; waiting=100; unfinished=50; events=300; starts=300; rows=3; row_seconds=10
+  clients="1 10"; seconds=1; windows=2; waiting=100; unfinished=50; events=300; finished="50 100"; starts=300; rows=3; row_seconds=10
 fi
-parts="${*:-machine throughput growth waiting recovery history mixed limits}"
+all="machine throughput growth waiting recovery restart history mixed limits"
+parts="${*:-$all}"
+for part in $parts; do
+  case " $all " in *" $part "*) ;; *) echo "unknown part $part, not one of: $all" >&2; exit 1 ;; esac
+done
 
 mkdir -p "$dir"
 dir="$(cd "$dir" && pwd)"
@@ -128,6 +133,13 @@ recovery() {
   done
 }
 
+restart() {
+  header "One part of the engine crashes" "finished workflows" "engine away ms" "CPU ms"
+  clean
+  # shellcheck disable=SC2086
+  load restart "$work" $finished
+}
+
 history() {
   header "One long history" "events" "size KiB" "first 100 steps, ms each" \
     "last 100 steps, ms each" "all steps ms" "replay ms"
@@ -142,29 +154,26 @@ mixed() {
   load mixed "$work" "$rows" "$row_seconds" 20
 }
 
-# The limit is gone. A node that ended early has not said what it acknowledged.
-after_limit() {
-  if [ -e "$work/acknowledged" ]; then load after "$work"; else echo "# nothing to compare"; fi
-}
-
+# Without processes the node itself may end, and then it has not said what it
+# acknowledged. It must live through the other two.
 limits() {
   header "Limits" "acknowledged" "there after" "lost"
   echo "# at most 2,048 processes"
   clean
   ERL_FLAGS="${ERL_FLAGS:-} +P 2048" load limit "$work" "$starts" || echo "# the node ended"
-  after_limit
+  if [ -e "$work/acknowledged" ]; then load after "$work"; else echo "# nothing to compare"; fi
   echo "# at most 60 open files"
   clean
-  (ulimit -n 60; load limit "$work" "$starts") || echo "# the node ended"
-  after_limit
+  (ulimit -n 60; load limit "$work" "$starts")
+  load after "$work"
   clean
   mkdir -p "$work/data"
   if mount -t tmpfs -o size=1m tmpfs "$work/data" 2>/dev/null; then
     mounted=yes
     echo "# a disk of 1 MiB"
-    load limit "$work" "$starts" || echo "# the node ended"
+    load limit "$work" "$starts"
     mount -o remount,size=1g "$work/data"
-    after_limit
+    load after "$work"
   else
     echo "# a full disk: not measured, because this user cannot mount a small one"
   fi

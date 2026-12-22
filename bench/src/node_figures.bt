@@ -28,6 +28,9 @@ typed Object subclass: NodeFigures
   class openFiles -> Integer =>
     (File listDirectory: "/proc/self/fd") unwrap size
 
+  /// The process with this registered name, or `undefined`.
+  class processNamed: name :: Symbol -> Object => (Erlang erlang) whereis: name
+
   class processes -> Integer =>
     pids :: List := (Erlang erlang) processes
     pids size
