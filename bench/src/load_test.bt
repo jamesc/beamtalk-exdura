@@ -8,7 +8,7 @@
 ///
 /// ## Examples
 /// ```
-/// beamtalk run --optimize LoadTest main: throughput /tmp/bench 100 5 10
+/// beamtalk run --optimize LoadTest main: throughput <dir> 100 5 10
 /// ```
 typed Object subclass: LoadTest
 

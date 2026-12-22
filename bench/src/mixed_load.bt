@@ -11,7 +11,7 @@
 ///
 /// ## Examples
 /// ```
-/// beamtalk run --optimize LoadTest main: mixed /tmp/bench 30 60 20
+/// beamtalk run --optimize LoadTest main: mixed <dir> 30 60 20
 /// ```
 typed Object subclass: MixedLoad
 

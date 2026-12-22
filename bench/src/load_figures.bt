@@ -23,7 +23,3 @@ typed Object subclass: LoadFigures
     float :: Float := number * 1.0
     digits :: Binary := (Erlang erlang) float_to_binary: float with: #({#decimals, 2})
     digits asString unwrap
-
-  class average: values :: List(Integer) -> Number =>
-    values isEmpty ifTrue: [^0]
-    (values inject: 0 into: [:sum :each | sum + each]) / values size
