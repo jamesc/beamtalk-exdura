@@ -1,0 +1,50 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A process is killed while the rename of its `.cancelled` marker waits in
+/// OTP's file server.
+///
+/// It stops the file server of the whole node, so this class runs alone.
+typed TestCase subclass: LateMarkerTest
+  field: bench :: EngineBench | Nil = nil
+
+  class serial -> Boolean => true
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "lateMarkerTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  waitingForFileServer -> Integer =>
+    server := (Erlang erlang) whereis: #file_server_2
+    {_, length} := (Erlang erlang) process_info: server with: #message_queue_len
+    length
+
+  // The next process could append again, but must see that the execution is
+  // closed.
+  testAMarkerThatIsWrittenLateCounts -> Nil =>
+    path := "_build/bt-test-tmp/lateMarkerTest/events/wf-1.etf"
+    marker := "_build/bt-test-tmp/lateMarkerTest/events/wf-1.cancelled"
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    BlockableStore block: path
+    (self engine processOf: "wf-1") kill
+    self assert: (self engine await: "wf-1") suspended notNil
+    BlockableStore holdMarker: marker
+    core := self engine core
+    (Erlang erlang) spawn: [core cancel: "wf-1"]
+    [
+      ScratchCore waitFor: "the rename to be asked for" until: [self waitingForFileServer >= 1]
+      (self engine processOf: "wf-1") kill
+      ScratchCore waitFor: "the next process to wait" until: [self waitingForFileServer >= 2]
+      // Without the file server, which is stopped.
+      OS run: "rm -r {path}.new {marker}.hold"
+    ] ensure: [(Erlang sys) resume: #file_server_2]
+    self assert: (self engine await: "wf-1") status equals: #cancelled
+    self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted)

@@ -1,0 +1,23 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Which file a path or a descriptor leads to, and how long that file is.
+///
+/// The owner of a history remembers this of the file it wrote last. If it finds
+/// another, somebody else owns the history now. A rename gives the path a new
+/// inode. The size tells two files apart if an inode number is used again, and
+/// on Windows, where every inode is 0.
+///
+/// ## Examples
+/// ```beamtalk
+/// held := FileIdentity inode: 712777 size: 120
+/// held grownBy: 30   // => FileIdentity(712777, 150)
+/// ```
+typed Value subclass: FileIdentity
+  field: inode :: Integer
+  field: size :: Integer
+
+  /// The same file with `count` bytes added at its end.
+  ///
+  ///   held grownBy: 30
+  grownBy: count :: Integer -> FileIdentity => self withSize: self.size + count

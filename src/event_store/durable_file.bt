@@ -14,6 +14,9 @@
 /// file, and an open, can still happen after the death of the caller. A
 /// rename or a delete cannot once `settle` has answered.
 ///
+/// A new file can be read and written by its owner only. One that replaces
+/// another keeps the permissions of the old one.
+///
 /// ## Examples
 /// ```beamtalk
 /// DurableFile append: "data/events/wf-1.etf" contents: frames
@@ -27,7 +30,33 @@ typed Object subclass: DurableFile
   ///
   ///   DurableFile append: "data/events/wf-1.etf" contents: frames
   class append: path :: String contents: contents :: Binary -> Nil =>
-    self write: contents to: path modes: #(#append, #raw, #binary)
+    self
+      withOpen: path
+      modes: #(#append, #raw, #binary)
+      do: [:fd :: Object | self write: contents on: fd of: path]
+
+  /// Add `contents` to the end of the file `held`, if `path` still leads to it,
+  /// and answer what it is then.
+  ///
+  /// Raises with reason `{#io, path, #estale}` if `path` leads to another file.
+  /// It looks before the write, which then has not happened, and again after the
+  /// sync. The write has then gone to the old file. Whoever replaced that one
+  /// with `rewrite:staging:by:` has kept the contents or not, as after a crash.
+  ///
+  ///   held := DurableFile append: path contents: frames to: held
+  class append: path :: String
+      contents: contents :: Binary
+      to: held :: FileIdentity -> FileIdentity =>
+    grown := held grownBy: contents size
+    self
+      withOpen: path
+      modes: #(#append, #raw, #binary)
+      do: [:fd :: Object |
+        self require: held at: fd of: path
+        self write: contents on: fd of: path
+        self require: grown at: path of: path
+      ]
+    grown
 
   /// Replace `path` with `contents` atomically, through the temporary file
   /// `staging` in the same directory. A crash leaves the old file or the
@@ -37,10 +66,34 @@ typed Object subclass: DurableFile
   /// dead or alive, can no longer change what `path` holds.
   ///
   ///   DurableFile replace: "data/FORMAT" contents: bytes staging: "data/FORMAT.tmp"
-  class replace: path :: String contents: contents :: Binary staging: staging :: String -> Nil =>
-    [
-      self write: contents to: staging modes: #(#write, #raw, #binary)
+  class replace: path :: String
+      contents: contents :: Binary
+      staging: staging :: String -> FileIdentity =>
+    self replace: path contents: contents staging: staging held: nil
+
+  /// Like `replace:contents:staging:`, if `path` still leads to the file `held`.
+  /// Otherwise it raises with reason `{#io, path, #estale}`. It looks right
+  /// before the rename, but a file that comes between the two is replaced. With
+  /// `held` nil it does not look. Answers the new file.
+  ///
+  ///   held := DurableFile replace: path contents: bytes staging: "{path}.1.new" held: held
+  class replace: path :: String
+      contents: contents :: Binary
+      staging: staging :: String
+      held: held :: FileIdentity | Nil -> FileIdentity =>
+    mode := self modeOf: path
+    written := [
+      made := self
+        withOpen: staging
+        modes: #(#write, #raw, #binary)
+        do: [:fd :: Object |
+          self setMode: mode of: staging
+          self write: contents on: fd of: staging
+          self identityOf: fd of: staging
+        ]
+      held isNil ifFalse: [self require: held at: path of: path]
       self check: (File rename: staging to: path) doing: "rename" to: path
+      made
     ]
       on: Error
       do: [:e |
@@ -48,6 +101,38 @@ typed Object subclass: DurableFile
         e pass
       ]
     self syncDirectory: (self directoryOf: path)
+    written
+
+  /// Give `path` a new file with what `block` makes of the old one, and answer
+  /// `{answer, file}`. `block` takes the contents and answers `{contents,
+  /// answer}`. Answers nil if there is no file.
+  ///
+  /// Another process may still append to the old file with
+  /// `append:contents:to:`. If that succeeds, what it wrote is in the new file:
+  /// this looks at the old one again after the rename, and starts again if it has
+  /// grown.
+  ///
+  ///   DurableFile rewrite: path staging: "{path}.1.new" by: [:bytes | {bytes, bytes size}]
+  class rewrite: path :: String
+      staging: staging :: String
+      by: block :: Block(Binary, Tuple) -> Tuple | Nil =>
+    (self sizeOf: path) isNil ifTrue: [^nil]
+    self
+      withOpen: path
+      modes: #(#read, #raw, #binary)
+      do: [:fd :: Object | self rewrite: path from: fd staging: staging by: block]
+
+  class rewrite: path :: String
+      from: fd :: Object
+      staging: staging :: String
+      by: block :: Block(Binary, Tuple) -> Tuple =>
+    size := (self identityOf: fd of: path) size
+    bytes := self read: size from: fd of: path
+    {contents :: Binary, answer} := block value: bytes
+    file := self replace: path contents: contents staging: staging
+    (self identityOf: fd of: path) size > size
+      ifTrue: [self rewrite: path from: fd staging: staging by: block]
+      ifFalse: [{answer, file}]
 
   /// Flush a file's data to stable storage, whoever wrote it.
   ///
@@ -127,12 +212,7 @@ typed Object subclass: DurableFile
             check: ((Erlang file) position: fd location: {#eof, 0})
             doing: "seek"
             to: path
-          ((Erlang file) pread: fd location: 0 number: count) match: [
-            Result ok: bytes -> {bytes, size};
-            // At the end of the file, `file:pread/3` answers `eof` alone.
-            #eof -> {Binary empty, size};
-            Result error: e -> self fail: "read" path: path posix: e reason
-          ]
+          {self read: count from: fd of: path, size}
         ]
     ]
       on: EventStoreError
@@ -157,14 +237,56 @@ typed Object subclass: DurableFile
     self check: (File listDirectory: path) doing: "list" to: path
 
   // --- Private ---
-  class write: contents :: Binary to: path :: String modes: modes :: List -> Nil =>
+  class write: contents :: Binary on: fd :: Object of: path :: String -> Nil =>
+    self check: ((Erlang file) write: fd with: contents) doing: "write" to: path
+    self check: ((Erlang file) sync: fd) doing: "sync" to: path
+    nil
+
+  /// The first `count` bytes of an open file, or fewer if it is shorter.
+  class read: count :: Integer from: fd :: Object of: path :: String -> Binary =>
+    ((Erlang file) pread: fd location: 0 number: count) match: [
+      Result ok: bytes -> bytes;
+      // At the end of the file, `file:pread/3` answers `eof` alone.
+      #eof -> Binary empty;
+      Result error: e -> self fail: "read" path: path posix: e reason
+    ]
+
+  /// Raise unless `place`, a descriptor or a path, leads to the file `held`.
+  class require: held :: FileIdentity at: place :: Object of: path :: String -> Nil =>
+    (self identityOf: place of: path) =:= held
+      ifFalse: [self fail: "go on with" path: path posix: #estale]
+    nil
+
+  class identityOf: place :: Object of: path :: String -> FileIdentity =>
+    info := self infoOf: place of: path
+    FileIdentity
+      inode: ((Erlang erlang) element: 12 with: info)
+      size: ((Erlang erlang) element: 2 with: info)
+
+  // A `#file_info{}`: size is its element 2, mode 8 and inode 12.
+  class infoOf: place :: Object of: path :: String -> Tuple =>
     self
-      withOpen: path
-      modes: modes
-      do: [:fd :: Object |
-        self check: ((Erlang file) write: fd with: contents) doing: "write" to: path
-        self check: ((Erlang file) sync: fd) doing: "sync" to: path
-      ]
+      check: ((Erlang file) read_file_info: place with: #(#raw, {#time, #posix}))
+      doing: "stat"
+      to: path
+
+  /// The permissions for a file that takes the place of `path`.
+  class modeOf: path :: String -> Integer =>
+    (self sizeOf: path) isNil ifTrue: [^384]
+    mode :: Integer := (Erlang erlang) element: 8 with: (self infoOf: path of: path)
+    mode bitAnd: 4095
+
+  class setMode: mode :: Integer of: path :: String -> Nil =>
+    nothing := (Erlang erlang) make_tuple: 14 with: #undefined
+    info := (Erlang erlang)
+      setelement: 8
+      with: ((Erlang erlang) setelement: 1 with: nothing with: #file_info)
+      with: mode
+    self
+      check: ((Erlang file) write_file_info: path with: info with: #(#raw))
+      doing: "set the permissions of"
+      to: path
+    nil
 
   /// Run `block` on a descriptor for `path`, closing it whatever happens. A
   /// close that fails is a failure too: some file systems report a lost

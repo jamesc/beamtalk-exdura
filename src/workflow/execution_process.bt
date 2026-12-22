@@ -3,11 +3,11 @@
 
 /// The process of one execution (SPEC.md §5.2, §6, §7).
 ///
-/// It owns the execution's history, and is the only process that appends to
-/// it. The workflow body runs in a second process linked to this one. Each
-/// step of the body is a call here, answered when the step's outcome is
-/// known. Activities, timers and the end of the body arrive as messages, so
-/// nothing here waits.
+/// It owns the execution's history, and is the only process that appends to it. It dies when it
+/// finds that another process has taken the history over, which is possible after its engine was
+/// killed. The workflow body runs in a second process linked to this one. Each step of the body is
+/// a call here, answered when the step's outcome is known. Activities, timers and the end of the
+/// body arrive as messages, so nothing here waits.
 ///
 /// The process always begins by taking over the history, so that a write its
 /// predecessor was killed in can no longer reach it. With no history it
@@ -36,7 +36,8 @@
 /// - The execution closes: the closing event is stored, and it stops.
 /// - The execution is suspended, because the code does not match the
 ///   history or a file operation failed (§6.3, §9): it stops the body and
-///   the activity, appends nothing, and stops.
+///   the activity, appends nothing, and stops. A full disk does this to every
+///   execution that writes or starts then, and each needs a `resume:`.
 /// - It crashes, or the body's process dies without a report: the supervisor
 ///   starts it again and it replays.
 ///
@@ -88,6 +89,8 @@ typed Server subclass: ExecutionProcess
   // by its command id.
   state: heartbeats :: Dictionary(Integer, Object) = #{}
   late state: record :: ExecutionRecord
+  // The file of the history, as this process wrote it last.
+  state: file :: FileIdentity | Nil = nil
   state: lastEventId :: Integer = 0
   // The recorded events that the body has not reached yet.
   state: unread :: List(ExduraEvent) = #()
@@ -130,11 +133,11 @@ typed Server subclass: ExecutionProcess
       self stopWith: #normal
       ^nil
     ]
-    admitted :: Boolean := self registryProcess
+    admission :: Admission := self registryProcess
       perform: #admit:process:
       withArguments: #(self.workflowId, self)
       timeout: #infinity
-    admitted ifFalse: [
+    admission =:= #refused ifTrue: [
       self stopWith: #normal
       ^nil
     ]
@@ -144,9 +147,15 @@ typed Server subclass: ExecutionProcess
     (self.store isMarkedCancelled: self.workflowId) ifTrue: [
       ^(self.store recordFor: self.workflowId) ifNotNil: [:marked | self closeByMarker: marked]
     ]
-    (Result tryDo: [self.store takeOver: self.workflowId]) match: [
-      Result ok: events -> events isEmpty ifTrue: [self startRun] ifFalse: [self replay: events];
-      Result error: e -> self cannotReplay: e message
+    // A predecessor that was killed may have left copies as large as the
+    // history. They only take up space.
+    admission =:= #again ifTrue: [Result tryDo: [self.store deleteLeftoversOf: self.workflowId]]
+    (Result tryDo: [self.store take: self.workflowId]) match: [
+      Result ok: taken -> [
+        self.file := taken file
+        taken events isEmpty ifTrue: [self startRun] ifFalse: [self replay: taken events]
+      ] value;
+      Result error: e -> self cannotReplay: (self whyStorageFailed: e)
     ]
     nil
 
@@ -584,10 +593,11 @@ typed Server subclass: ExecutionProcess
     self.step match: [
       step :: ActivityStep -> (step task notNil and: [step task =:= source]) ifTrue: [
         // It died with its supervisor, and the engine starts again.
-        (ActivityPool named: self.pool) unwrap hasTasks ifFalse: [
-          self stopWith: {#shutdown, #engineNotRunning}
-          ^nil
-        ]
+        ((Result tryDo: [(ActivityPool named: self.pool) unwrap hasTasks]) valueOr: false)
+          ifFalse: [
+            self stopWith: {#shutdown, #engineNotRunning}
+            ^nil
+          ]
         self
           activityFailed: step token
           error: "The activity's process died: {reason printString}"
@@ -739,9 +749,13 @@ typed Server subclass: ExecutionProcess
   startNextRun: closing :: ExduraEvent -> Nil =>
     self releaseChildren
     next := self.record startOfNextRun: closing
-    (Result tryDo: [self.store startNextRun: self.workflowId events: #(next)]) match: [
-      Result ok: stored -> self beginNextRun: stored;
-      Result error: e -> self suspend: e message
+    (Result tryDo: [self.store startNextRun: self.workflowId events: #(next) to: self.file]
+    ) match: [
+      Result ok: held -> [
+        self.file := held file
+        self beginNextRun: held events
+      ] value;
+      Result error: e -> self storageFailed: e
     ]
 
   beginNextRun: events :: List(ExduraEvent) -> Nil =>
@@ -888,10 +902,13 @@ typed Server subclass: ExecutionProcess
   /// Append events in one write, and answer the last one. See
   /// `record:payload:`.
   recordAll: events :: List(ExduraEvent) -> ExduraEvent | Nil =>
-    appended := Result
-      tryDo: [self.store append: self.workflowId after: self.lastEventId events: events]
+    appended := Result tryDo: [
+      self.store append: self.workflowId after: self.lastEventId events: events to: self.file
+    ]
     appended match: [
-      Result ok: stored -> [
+      Result ok: held -> [
+        stored := held events
+        self.file := held file
         last := stored last
         self.lastEventId := last eventId
         self.record := last eventType =:= #WorkflowStarted
@@ -902,9 +919,37 @@ typed Server subclass: ExecutionProcess
         last
       ] value;
       Result error: e -> [
-        self suspend: e message
+        self storageFailed: e
         nil
       ] value
+    ]
+
+  /// An append or a swap failed. If another process has taken over the history,
+  /// the execution is its business, and this one must not even suspend it.
+  storageFailed: problem :: Exception -> Nil =>
+    reason := problem match: [
+      e :: EventStoreError -> e reason;
+      _ -> nil
+    ]
+    reason match: [
+      {#io, _, #estale} -> [
+        self kill
+        nil
+      ] value;
+      _ -> self suspend: (self whyStorageFailed: problem)
+    ]
+
+  /// The message of an error of the store. For a file operation that failed, it
+  /// also says what to do.
+  whyStorageFailed: problem :: Exception -> String =>
+    reason := problem match: [
+      e :: EventStoreError -> e reason;
+      _ -> nil
+    ]
+    reason match: [
+      {#io, _, _} ->
+        "{problem message}. Fix the cause, for example free disk space, and then resume the workflow";
+      _ -> problem message
     ]
 
   // --- Private: steps ---

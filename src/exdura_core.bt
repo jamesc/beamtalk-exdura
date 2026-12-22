@@ -147,6 +147,10 @@ typed Supervisor subclass: ExduraCore
   /// Raises an `EventStoreError` with reason `{#notSuspended, workflowId}` if
   /// the execution is running or closed, or `{#unknownExecution, workflowId}`.
   ///
+  /// A full disk suspends every execution that writes to its history while it
+  /// is full, or whose process starts then: a process first makes a new copy of
+  /// the history. Free some space and resume them; `list:` finds them.
+  ///
   ///   core resume: "order-123"
   resume: workflowId :: String -> Nil =>
     self change: #resume: withArguments: #(workflowId) of: workflowId

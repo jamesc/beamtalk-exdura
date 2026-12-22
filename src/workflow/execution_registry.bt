@@ -1,6 +1,10 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
+/// What `admit:process:` answers. `#again` means that an earlier process of the
+/// execution crashed or suspended it.
+type Admission = #first | #again | #refused
+
 /// What `list:` selects by. An absent key matches every execution.
 type ExecutionFilter = #{?#status => ExecutionStatus, ?#workflowType => String}
 
@@ -93,11 +97,12 @@ typed Server subclass: ExecutionRegistry
   /// again. If it was killed itself, they still handle what is in their
   /// mailboxes, and would write beside the processes that take their place.
   ///
-  /// Nothing does this if the registry is killed at the same moment as that
-  /// supervisor. An old process can then still append what is in its mailbox to
-  /// the history that a new one has taken over, or lose it if it writes just
-  /// before that. Its sender was told that it is recorded. An event that is
-  /// repeated in this way suspends the execution when it is next replayed.
+  /// Nothing does this if the registry is killed at almost the same moment as
+  /// that supervisor. An old process then finds out at its next append that the
+  /// history has a new file, writes nothing to it, and dies. What it has
+  /// acknowledged is in the new file. Only a continue-as-new or a `.cancelled`
+  /// marker of the old process can still take effect: the first is renamed an
+  /// instant after its check, and the second has none.
   terminate: _reason :: Object -> Nil =>
     supervised := (ExecutionSupervisor named: self.executions) match: [
       Result ok: supervisor -> supervisor isAlive;
@@ -305,7 +310,7 @@ typed Server subclass: ExecutionRegistry
 
   // === From execution processes ===
 
-  /// An execution's process asks to run. False means it must stop, because
+  /// An execution's process asks to run. `#refused` means it must stop, because
   /// it has crashed too often, and its execution is then suspended; or because
   /// it is not the one that runs the execution; or because the engine stops.
   ///
@@ -318,9 +323,9 @@ typed Server subclass: ExecutionRegistry
   /// A process that ends an execution or suspends it reports that first. One
   /// that asks again without such a report has crashed.
   ///
-  ///   registry admit: "order-123" process: self   // => true
-  admit: workflowId :: String process: process :: ExecutionProcess -> Boolean =>
-    self.stopping ifTrue: [^false]
+  ///   registry admit: "order-123" process: self   // => #first
+  admit: workflowId :: String process: process :: ExecutionProcess -> Admission =>
+    self.stopping ifTrue: [^#refused]
     key := WorkflowId caseKey: workflowId
     entry := self.entries
       at: key
@@ -330,7 +335,7 @@ typed Server subclass: ExecutionRegistry
       nil -> entry record suspended notNil;
       other -> other =/= process and: [other isAlive]
     ]
-    refused ifTrue: [^false]
+    refused ifTrue: [^#refused]
     now := Time monotonic: #millisecond
     recent := entry crashes select: [:at | now - at < self class crashWindow]
     // `launch:` entered the first process itself.
@@ -340,8 +345,9 @@ typed Server subclass: ExecutionRegistry
     self.entries := self.entries at: key put: (entry withCrashes: crashes |> withProcess: process)
     admitted ifFalse: [
       self suspended: workflowId reason: "Its process crashed {crashes size} times within a minute"
+      ^#refused
     ]
-    admitted
+    (crashed or: [entry ended notNil]) ifTrue: [#again] ifFalse: [#first]
 
   /// An execution's record changed. Sent with `!`, after the change is
   /// stored.

@@ -127,11 +127,10 @@ typed TestCase subclass: ExecutionSuspendedTest
     self engine run: "wf-1" steps: #({#activity, "a"})
     self engine awaitActivity: "a"
     whole := self bytesOf: "wf-1"
-    (File delete: (self path: "wf-1.etf")) unwrap
-    (Erlang file) make_symlink: "/dev/full" with: (self path: "wf-1.etf")
+    BlockableStore fill: (self path: "wf-1.etf")
     self engine open
     self assert: (self engine await: "wf-1") suspended notNil
-    (File delete: (self path: "wf-1.etf")) unwrap
+    BlockableStore empty: (self path: "wf-1.etf")
     self put: <<whole/binary, 1:40>> for: "wf-1"
     self engine core resume: "wf-1"
     self

@@ -15,6 +15,10 @@
 /// gives the history a new file. The late write goes to the old one, and is
 /// lost. It was never acknowledged.
 ///
+/// An earlier owner may even live. It names the file it holds with every
+/// change, which then raises with reason `{#io, path, #estale}`. An event that
+/// it has acknowledged is in the new file.
+///
 /// The files, for a workflow id `<id>`:
 ///
 /// - `FORMAT`: `exdura-3`, written before any event file.
@@ -113,11 +117,22 @@ typed Value subclass: HistoryStore
   append: workflowId :: String
       after: lastEventId :: Integer
       events: events :: List(ExduraEvent) -> List(ExduraEvent) =>
+    (self append: workflowId after: lastEventId events: events to: nil) events
+
+  /// Like `append:after:events:`, but it also raises, with reason `{#io, path,
+  /// #estale}`, if the history is no longer the file `held`. It does not check
+  /// that if `held` is nil. The answer has the file to pass the next time.
+  ///
+  ///   held := store append: "wf-1" after: 3 events: #(completed) to: held file
+  append: workflowId :: String
+      after: lastEventId :: Integer
+      events: events :: List(ExduraEvent)
+      to: held :: FileIdentity | Nil -> HeldHistory =>
     path := self historyPath: workflowId
-    events isEmpty ifTrue: [^#()]
+    events isEmpty ifTrue: [^HeldHistory events: #() file: held]
     stamped := self stamp: events after: lastEventId
     frames := EventFrame encode: stamped
-    lastEventId =:= 0
+    file := lastEventId =:= 0
       ifTrue: [
         ((DurableFile sizeOf: path) ifNil: [0]) =:= 0 ifFalse: [
           EventStoreError
@@ -134,9 +149,15 @@ typed Value subclass: HistoryStore
             signal: "Cannot append to {workflowId}: it has no history"
             reason: {#noHistory, workflowId}
         ]
-        DurableFile append: path contents: frames
+        held match: [
+          nil -> [
+            DurableFile append: path contents: frames
+            nil
+          ] value;
+          known -> DurableFile append: path contents: frames to: known
+        ]
       ]
-    stamped
+    HeldHistory events: stamped file: file
 
   /// Read a history. An execution with no history has no events.
   ///
@@ -221,25 +242,54 @@ typed Value subclass: HistoryStore
   ///
   ///   store takeOver: "wf-1"   // => #(ExduraEvent(1: WorkflowStarted), ...)
   takeOver: workflowId :: String -> List(ExduraEvent) =>
+    (self take: workflowId) events
+
+  /// Like `takeOver:`, but the answer also has the file to name in the next
+  /// change.
+  ///
+  ///   (store take: "wf-1") events   // => #(ExduraEvent(1: WorkflowStarted), ...)
+  take: workflowId :: String -> HeldHistory =>
     path := self historyPath: workflowId
     DurableFile settle
-    bytes := DurableFile contentsOf: path
-    bytes isNil ifTrue: [^#()]
-    scan := self decode: bytes for: workflowId
-    scan ending =:= #torn ifTrue: [
-      torn := bytes size - scan goodBytes
-      DurableFile
-        append: "{path}.torn"
-        contents: (bytes part: scan goodBytes size: torn); syncDirectory: self eventsDir
-      Logger
-        warning: "exdura: moved {torn} bytes of an unfinished append from the history of {workflowId} to {path}.torn"
-        metadata: #{#workflowId => workflowId, #offset => scan goodBytes, #size => torn}
-    ]
-    DurableFile
-      replace: path
-      contents: (bytes part: 0 size: scan goodBytes)
+    taken := DurableFile
+      rewrite: path
       staging: (self stagingFor: path)
-    scan events
+      by: [:bytes |
+        scan := self decode: bytes for: workflowId
+        kept := scan goodBytes
+        scan ending =:= #torn ifTrue: [
+          self keepTorn: (bytes part: kept size: bytes size - kept) of: workflowId at: kept
+        ]
+        {bytes part: 0 size: kept, scan events}
+      ]
+    taken match: [
+      {events, file} -> HeldHistory events: events file: file;
+      _ -> HeldHistory new
+    ]
+
+  /// Add an unfinished frame to `<id>.etf.torn`.
+  keepTorn: bytes :: Binary of: workflowId :: String at: offset :: Integer -> Object =>
+    path := "{self historyPath: workflowId}.torn"
+    (DurableFile sizeOf: path) isNil
+      ifTrue: [DurableFile replace: path contents: bytes staging: (self stagingFor: path)]
+      ifFalse: [DurableFile append: path contents: bytes; syncDirectory: self eventsDir]
+    Logger
+      warning: "exdura: moved {bytes size} bytes of an unfinished append from the history of {workflowId} to {path}"
+      metadata: #{#workflowId => workflowId, #offset => offset, #size => bytes size}
+
+  /// Delete the staging files that earlier processes of this execution left
+  /// when they were killed. Its next process may call this once it runs, because
+  /// the names cannot be those of another execution. It lists the whole
+  /// directory. One that cannot be deleted stays.
+  ///
+  ///   store deleteLeftoversOf: "wf-1"   // => #("wf-1.etf.7.new")
+  deleteLeftoversOf: workflowId :: String -> List(String) =>
+    DurableFile settle
+    id := workflowId replaceAll: "." with: "\\."
+    pattern := "\\A{id}\\.(etf|etf\\.torn|cancelled)\\.[0-9]+\\.new\\z"
+    self deleteAll: ((DurableFile namesIn: self eventsDir)
+      select: [:name | name matchesRegex: pattern]
+    )
 
   /// Delete a history file that holds no bytes, as `takeOver:` leaves it when
   /// the first append of an execution was cut short. Answers whether it did.
@@ -265,10 +315,17 @@ typed Value subclass: HistoryStore
   deleteLeftovers -> List(String) =>
     DurableFile settle
     leftovers := (DurableFile namesIn: self eventsDir) select: [:name |
-      (name endsWith: ".new")
-        and: [(name includesSubstring: ".etf.") or: [name includesSubstring: ".cancelled."]]
+      // Builds before v0.3.0 staged markers in `.cancelled.tmp`.
+      (name endsWith: ".cancelled.tmp") or: [
+        (name endsWith: ".new")
+          and: [(name includesSubstring: ".etf.") or: [name includesSubstring: ".cancelled."]]
+      ]
     ]
-    leftovers select: [:name |
+    self deleteAll: leftovers
+
+  /// Delete these files, and answer the names of those that are gone.
+  deleteAll: names :: List(String) -> List(String) =>
+    names select: [:name |
       (Result tryDo: [DurableFile delete: "{self eventsDir}/{name}"]) match: [
         Result ok: _ -> true;
         Result error: e -> [
@@ -321,13 +378,22 @@ typed Value subclass: HistoryStore
   ///   store startNextRun: "wf-1" events: #(started)
   ///   // => #(ExduraEvent(1: WorkflowStarted))
   startNextRun: workflowId :: String events: events :: List(ExduraEvent) -> List(ExduraEvent) =>
+    (self startNextRun: workflowId events: events to: nil) events
+
+  /// Like `startNextRun:events:`, with `held` as in `append:after:events:to:`.
+  ///
+  ///   held := store startNextRun: "wf-1" events: #(started) to: held file
+  startNextRun: workflowId :: String
+      events: events :: List(ExduraEvent)
+      to: held :: FileIdentity | Nil -> HeldHistory =>
     path := self historyPath: workflowId
     stamped := self stamp: events after: 0
-    DurableFile
+    file := DurableFile
       replace: path
       contents: (EventFrame encode: stamped)
       staging: (self stagingFor: path)
-    stamped
+      held: held
+    HeldHistory events: stamped file: file
 
   // === Records ===
 
