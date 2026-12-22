@@ -77,12 +77,12 @@ typed Actor subclass: EventStore
         {dict, used} := (Erlang erlang) binary_to_term: remaining with: #(#used)
         {ExduraEvent new: dict, used}
       ] on: Error do: [:e | nil]
-      parsed isNil ifTrue: [^{events, offset}]
+      parsed isNil ifTrue: [^{events reversed, offset}]
       {evt, n} := parsed
-      events := events add: evt
+      events := events addFirst: evt
       offset := offset + n
     ]
-    {events, offset}
+    {events reversed, offset}
 
   /// Encode events as consecutive ETF terms, the on-disk event file format.
   class encodeEvents: evts :: List(ExduraEvent) -> Binary =>

@@ -268,9 +268,11 @@ typed Object subclass: DurableFile
     (self sizeOf: path) isNil ifTrue: [^#()]
     listed :: List := self check: ((Erlang file) list_dir_all: path) doing: "list" to: path
     names :: List(String) := #()
-    listed
-      do: [:each :: Object | (self nameFrom: each) ifNotNil: [:name | names := names add: name]]
-    names
+    // `add:` copies the list, which takes too long with thousands of files.
+    listed do: [:each :: Object |
+      (self nameFrom: each) ifNotNil: [:name | names := names addFirst: name]
+    ]
+    names reversed
 
   // --- Private ---
 
