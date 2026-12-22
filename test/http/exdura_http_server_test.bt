@@ -27,6 +27,14 @@ TestCase subclass: ExduraHttpServerTest
   startWorkflow: workflowClass id: workflowId args: args =>
     self.client start: workflowClass id: workflowId args: args taskQueue: "default" options: #{}
 
+  /// The status of a POST to a path below `/api/v1/workflows`.
+  post: path :: String body: body :: String -> Integer =>
+    (HTTPClient post: "{self.baseUrl}/api/v1/workflows{path}" body: body) unwrap status
+
+  /// The answer to a GET of a path below `/api/v1/workflows`.
+  get: path :: String -> HTTPResponse =>
+    (HTTPClient get: "{self.baseUrl}/api/v1/workflows{path}") unwrap
+
   // === POST /api/v1/workflows ===
   testStartWorkflowReturns202AndRunsIt =>
     resp := (HTTPClient
@@ -94,6 +102,22 @@ TestCase subclass: ExduraHttpServerTest
         assert: (ScratchStore reasonFrom: [self.client getExecution: workflowId])
         equals: {#unknownExecution, workflowId}
     ]
+
+  testStartOfAnIdInUseReturns409 =>
+    self startWorkflow: PassthroughWorkflow id: "http-start-3" args: #("a")
+    // Ids that differ only in case are the same.
+    body := Json generate: #{"workflowType" => "PassthroughWorkflow", "id" => "HTTP-start-3"}
+    self assert: (self post: "" body: body) equals: 409
+
+  testStartOfAnInvalidIdReturns400 =>
+    body := Json generate: #{"workflowType" => "PassthroughWorkflow", "id" => "a/b"}
+    self assert: (self post: "" body: body) equals: 400
+
+  testBodiesThatAreNoJsonObjectReturn400 =>
+    self startWorkflow: SlowWorkflow id: "http-body-1" args: #(5000)
+    self assert: (self post: "" body: "not json") equals: 400
+    self assert: (self post: "" body: "[1]") equals: 400
+    self assert: (self post: "/http-body-1/signal/go" body: "not json") equals: 400
 
   // === GET /api/v1/workflows/:id ===
   testGetWorkflowReturnsStatus =>
@@ -172,3 +196,117 @@ TestCase subclass: ExduraHttpServerTest
 
     exec := self awaitStatus: "http-cancel-1" timeout: 5000
     self assert: exec status equals: #cancelled
+
+  // === POST /api/v1/workflows/:id/resume ===
+  // A workflow whose changed code does not fit the history, and is rolled back.
+  testResumeWorkflowReturns202AndResumesIt =>
+    table := Ets new: #httpResume type: #set
+    [
+      started := ScratchStore
+        event: #WorkflowStarted
+        payload: #{
+          #workflowId => "http-resume-1",
+          #workflowType => "SwitchedWorkflow",
+          #args => #(#httpResume),
+          #runToken => WorkflowId newRunToken
+        }
+      timer := ScratchStore event: #TimerStarted payload: #{#duration => 1, #fireAt => 1}
+      store := self.client eventStore
+      dataDir := store dataDir
+      // While no engine runs: one that starts deletes the staging file of a write.
+      self.client destroy
+      store append: "http-resume-1" after: 0 events: #(started, timer)
+      table at: #changed put: true
+      self.client := ExduraClient connect: #{
+        #dataDir => dataDir,
+        #http => #{#port => 0, #workflows => #()}
+      }
+      self.baseUrl := "http://localhost:" ++ self.client httpServer port asString
+      ScratchCore await: "http-resume-1" in: self.client engine
+      status :: Dictionary(Dynamic, Dynamic) := (self get: "/http-resume-1") bodyAsJson unwrap
+      self assert: (status at: "status") equals: "running"
+      self deny: (status at: "suspended") =:= nil
+      self assert: (self post: "/http-resume-1/signal/go" body: "") equals: 409
+
+      table at: #changed put: false
+      self assert: (self post: "/http-resume-1/resume" body: "") equals: 202
+      self assert: (WorkflowHandle for: "http-resume-1" client: self.client) result equals: #done
+      self.client destroy
+    ] ensure: [table delete]
+
+  testResumeOfOneThatIsNotSuspendedReturns409 =>
+    self startWorkflow: PassthroughWorkflow id: "http-resume-2" args: #("a")
+    self awaitStatus: "http-resume-2" timeout: 5000
+    self assert: (self post: "/http-resume-2/resume" body: "") equals: 409
+
+  // === Errors ===
+  testRequestsForAnUnknownExecutionReturn404 =>
+    #("cancel", "resume", "signal/go")
+      do: [:request | self assert: (self post: "/does-not-exist/{request}" body: "") equals: 404]
+
+  testRequestsForAClosedExecutionReturn409 =>
+    self startWorkflow: PassthroughWorkflow id: "http-closed-1" args: #("a")
+    self awaitStatus: "http-closed-1" timeout: 5000
+    #("cancel", "signal/go")
+      do: [:request | self assert: (self post: "/http-closed-1/{request}" body: "") equals: 409]
+
+  testAnUnknownQueryReturns404 =>
+    self startWorkflow: OrderWorkflow id: "http-query-2" args: #("order-1")
+    self awaitStatus: "http-query-2" timeout: 5000
+    self assert: (self get: "/http-query-2/query/none") status equals: 404
+
+  // The server goes on without the engine, which the supervisor has given up.
+  testRequestsWithoutAnEngineReturn503 =>
+    server := HTTPServer
+      start: 0
+      handler: (ExduraHttpApi engine: #noSuchEngine workflows: #(#PassthroughWorkflow))
+    [
+      url := "http://localhost:{server port}/api/v1/workflows"
+      self assert: (HTTPClient get: url) unwrap status equals: 503
+      self assert: (HTTPClient get: "{url}/wf-1") unwrap status equals: 503
+      self assert: (HTTPClient post: "{url}/wf-1/cancel" body: "") unwrap status equals: 503
+    ] ensure: [server stop]
+
+  // === Percent-encoding ===
+  testAChildIsReachedByItsEncodedId =>
+    steps := #(
+      {#child, "child", #({#signal, "a b/c", #infinity}), #{}},
+      {#result, "child", #infinity}
+    )
+    table := Ets new: #httpChild type: #set
+    [
+      self
+        startWorkflow: ScriptedWorkflow
+        id: "http-parent"
+        args: #(#{#table => #httpChild, #steps => steps})
+      ScratchCore waitFor: "the child" until: [(self.client list: #{}) size =:= 2]
+      child := (self.client list: #{}) detect: [:each | each workflowId =/= "http-parent"]
+      self assert: (child workflowId includesSubstring: "#")
+      encoded := child workflowId urlEncoded
+
+      status :: Dictionary := (self get: "/{encoded}") bodyAsJson unwrap
+      self assert: (status at: "workflowId") equals: child workflowId
+      self assert: (status at: "parentWorkflowId") equals: "http-parent"
+      // A signal name is encoded, too.
+      self assert: (self post: "/{encoded}/signal/{"a b/c" urlEncoded}" body: "7") equals: 202
+      exec := self awaitStatus: "http-parent" timeout: 5000
+      self assert: exec status equals: #completed
+      self assert: (self.client getExecution: child workflowId) result equals: #(7)
+    ] ensure: [table delete]
+
+  testTheHistoryOfAChildIsReachedByItsEncodedId =>
+    self startWorkflow: SingleChildParent id: "http-parent" args: #(21)
+    self awaitStatus: "http-parent" timeout: 5000
+    child := (self.client list: #{#workflowType => "ChildDoubler"}) first
+    history :: Dictionary := (self get: "/{child workflowId urlEncoded}/history") bodyAsJson unwrap
+    self assert: (history at: "workflowId") equals: child workflowId
+
+  testAnEscapeIsReadAsItsCharacter =>
+    self startWorkflow: PassthroughWorkflow id: "http-escape.1" args: #("a")
+    status :: Dictionary := (self get: "/http%2Descape%2E1") bodyAsJson unwrap
+    self assert: (status at: "workflowId") equals: "http-escape.1"
+    // An encoded slash does not split the path.
+    self assert: (self get: "/http%2Fescape") status equals: 404
+
+  testAPathThatDoesNotDecodeReturns400 =>
+    #("%ZZ", "%FF") do: [:bad | self assert: (self get: "/{bad}") status equals: 400]
