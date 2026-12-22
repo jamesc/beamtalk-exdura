@@ -201,7 +201,7 @@ typed Server subclass: DirectoryLock
     private := "{File tempDirectory}/exdura-{self freshName}"
     link := "{private}/l"
     // This fails if the name is taken, whoever has it.
-    self check: (File mkdir: private) path: private
+    self check: ((Erlang file) make_dir: private) path: private
     [
       // 448 is 0700.
       self check: ((Erlang file) change_mode: private with: 448) path: private
@@ -285,7 +285,7 @@ typed Server subclass: DirectoryLock
     self.socket := lock listenAt: staging in: self.dataDir
     path := lock pathOf: number printString in: self.dataDir
     linked := (Erlang file) make_link: (lock pathOf: staging in: self.dataDir) with: path
-    File delete: (lock pathOf: staging in: self.dataDir)
+    (Erlang file) delete: (lock pathOf: staging in: self.dataDir)
     linked match: [
       Result error: e -> e reason match: [
         // Another engine has the number.
@@ -299,7 +299,7 @@ typed Server subclass: DirectoryLock
         (lock lastNumberIn: self.dataDir) =:= number
           ifTrue: [number]
           ifFalse: [
-            File delete: path
+            (Erlang file) delete: path
             self giveWay
           ]
     ]
@@ -318,7 +318,7 @@ typed Server subclass: DirectoryLock
         0 -> (name endsWith: ".new") and: [(lock probe: name in: self.dataDir) =:= #dead];
         other -> other < number
       ]
-      old ifTrue: [File delete: (lock pathOf: name in: self.dataDir)]
+      old ifTrue: [(Erlang file) delete: (lock pathOf: name in: self.dataDir)]
     ]
     nil
 
