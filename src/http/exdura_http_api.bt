@@ -147,6 +147,7 @@ typed Value subclass: ExduraHttpApi
       {#queryStateNotAvailable, _} -> 409;
       {#engineNotRunning} -> 503;
       {#processLimit, _} -> 503;
+      {#fileLimit, _} -> 503;
       _ -> 500
     ]
 

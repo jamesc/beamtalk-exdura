@@ -170,6 +170,27 @@ typed Value subclass: HistoryStore
     ]
     HeldHistory events: stamped file: file
 
+  /// How long the start of a workflow waits for its first file to be opened, in
+  /// milliseconds.
+  startPatience -> Integer => 30000
+
+  /// Answer `workflowId`, or raise with reason `{#fileLimit, limit}` if the node can
+  /// open no file for `startPatience`. A process that begins a history calls this
+  /// before anything else, so nothing is recorded then. Everything after that
+  /// waits for as long as it takes.
+  ///
+  ///   store requireRoomFor: "wf-1"
+  requireRoomFor: workflowId :: String -> String =>
+    (DurableFile hasRoom: "{self.dataDir}/FORMAT" within: self startPatience)
+      ifFalse: [FileLimit fail: "Workflow {workflowId} was not started"]
+    workflowId
+
+  /// Whether an execution has a history file, whatever is in it. Opens nothing.
+  ///
+  ///   store hasFile: "wf-1"   // => true
+  hasFile: workflowId :: String -> Boolean =>
+    (DurableFile sizeOf: (self historyPath: workflowId)) notNil
+
   /// Answer `workflowId`, or raise if it has a history already.
   requireNew: workflowId :: String -> String =>
     (self isBlank: workflowId) ifFalse: [

@@ -1,0 +1,102 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A node that can open no more files. Its workflows wait, and none is
+/// suspended (SPEC.md §9). Most tests have a node of their own with a low limit.
+typed TestCase subclass: FileLimitTest
+  field: dir :: String = ""
+
+  setUp -> Self =>
+    self.dir := ScratchStore freshDirectory: "fileLimitTest{System uniqueId}"
+    self
+
+  /// Call a method of `FullFileTable` on a new node.
+  call: selector :: Symbol -> Dynamic =>
+    peer := PeerNode startWithOpenFiles: 128
+    [
+      fixtures := #(
+        #'bt@full_file_table', #'bt@file_filler', #'bt@scratch_core', #'bt@scratch_store',
+        #'bt@blockable_store', #'bt@passthrough_workflow'
+      )
+      PeerNode on: peer run: {#code, #ensure_modules_loaded, #(fixtures)}
+      PeerNode on: peer run: {#'bt@full_file_table', selector, #(nil, self.dir)}
+    ] ensure: [PeerNode stop: peer]
+
+  testASignalWaitsUntilAFileCanBeOpened -> Nil =>
+    {waiting :: ExecutionRecord, isWaiting, record :: ExecutionRecord, types} := self
+      call: #class_signalIn:
+    self
+      assert: waiting suspended
+      equals: nil
+    self
+      assert: isWaiting
+      equals: true
+    self
+      assert: record suspended
+      equals: nil
+    self
+      assert: record result
+      equals: #(7, nil)
+    self
+      assert: types
+      equals: #(#WorkflowStarted, #SignalReceived, #TimerStarted, #TimerFired, #WorkflowCompleted)
+
+  testAStartWaitsUntilAFileCanBeOpened -> Nil =>
+    record :: ExecutionRecord := self call: #class_startSoonIn:
+    self assert: record suspended equals: nil
+    self assert: record result equals: 5
+
+  testAStartThatWaitsTooLongLeavesNothing -> Nil =>
+    {problem, reason, known, onDisk, record :: ExecutionRecord} := self call: #class_startLateIn:
+    self
+      assert: problem
+      equals: "Workflow wf-1 was not started: no more files can be opened: the limit of this node is 128 (ulimit -n)"
+    self
+      assert: reason
+      equals: {#fileLimit, 128}
+    self
+      assert: known
+      equals: {#unknownExecution, "wf-1"}
+    self
+      assert: onDisk
+      equals: #()
+    self
+      assert: record result
+      equals: 5
+
+  testTheStartOfAnEngineWaitsUntilAFileCanBeOpened -> Nil =>
+    record :: ExecutionRecord := self call: #class_recoverIn:
+    self assert: record suspended equals: nil
+    self assert: record result equals: #(7)
+
+  // The parent has recorded its child, so the child has to start.
+  testOnlyAStartThatACallerWaitsForGivesUp -> Nil =>
+    bench := EngineBench start: "fileLimitTest"
+    [
+      data := (ScratchCore storeOf: "fileLimitTest") dataDir
+      steps := #(
+        {#signal, "go", #infinity},
+        {#child, #c, #({#sleep, 1}), #{}},
+        {#result, #c, #infinity}
+      )
+      bench run: "wf-1" steps: steps
+      BlockableStore refuseStarts: data
+      self
+        assert: (ScratchStore reasonFrom: [bench run: "wf-2" steps: #()])
+        equals: {#fileLimit, FileLimit size}
+      bench core signal: "wf-1" name: "go" payload: 7
+      record := bench await: "wf-1"
+      self assert: record suspended equals: nil
+      self assert: record status equals: #completed
+      // The id is free.
+      BlockableStore acceptStarts: data
+      bench run: "wf-2" steps: #()
+      self assert: (bench await: "wf-2") status equals: #completed
+    ] ensure: [bench stop]
+
+  testTheLimitIsThatOfTheNode -> Nil =>
+    shown := (OS run: "ulimit -n") trim
+    self assert: "{FileLimit size}" equals: shown
+
+  testTheLimitToSetLeavesRoomForTheNode -> Nil =>
+    self assert: (FileLimit neededFor: 1000) equals: 1100

@@ -1,0 +1,42 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Uses up the files that a node may have open.
+///
+/// ## Examples
+/// ```beamtalk
+/// files := FileFiller fill
+/// FileFiller free: files
+/// ```
+typed Object subclass: FileFiller
+
+  /// Open files until the node can open no more, and answer them. They belong to
+  /// the caller, and are closed when it ends.
+  ///
+  ///   FileFiller fill
+  class fill -> List(Object) =>
+    files :: List(Object) := #()
+    full := false
+    [full] whileFalse: [
+      ((Erlang file) open: "/dev/null" with: #(#read, #raw)) match: [
+        Result ok: file -> files := files addFirst: file;
+        Result error: e -> [
+          e reason =:= #emfile ifFalse: [e signal]
+          full := true
+        ] value
+      ]
+    ]
+    files
+
+  /// Close the files that `fill` answered.
+  ///
+  ///   FileFiller free: files
+  class free: files :: List(Object) -> Nil =>
+    files do: [:file | (Erlang file) close: file]
+    nil
+
+  /// Wait until something of the engine has found no room for a file.
+  ///
+  ///   FileFiller awaitWait
+  class awaitWait -> Nil =>
+    ScratchCore waitFor: "an open to fail" until: [FileLimit lastWait > 0]

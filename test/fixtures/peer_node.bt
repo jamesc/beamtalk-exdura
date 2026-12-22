@@ -26,6 +26,24 @@ typed Object subclass: PeerNode
       #connection => #standard_io,
       #args => (arguments collect: [:each | each asCharlist])
     }
+    self load: peer
+
+  /// Start a node that may have only `limit` files open.
+  ///
+  ///   PeerNode startWithOpenFiles: 128
+  class startWithOpenFiles: limit :: Integer -> Pid =>
+    root :: List := (Erlang code) root_dir
+    erl := (Binary fromIolist: root) asString unwrap ++ "/bin/erl"
+    // The arguments of the node come after these.
+    shell := #("-c", "ulimit -n {limit}; exec ""$0"" ""$@""", erl)
+    {_, peer :: Pid, _} := (Erlang peer) start: #{
+      #connection => #standard_io,
+      #exec => {"/bin/sh" asCharlist, (shell collect: [:each :: String | each asCharlist])}
+    }
+    self load: peer
+
+  /// Load the modules on a node that has just started.
+  class load: peer :: Pid -> Pid =>
     self on: peer run: {#code, #add_paths, #((Erlang code) get_path)}
     self on: peer run: {#application, #ensure_all_started, #(#beamtalk_stdlib)}
     self on: peer run: {#application, #load, #(#exdura)}

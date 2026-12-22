@@ -455,6 +455,7 @@ TestCase subclass: ExduraHttpServerTest
     #(
       {#engineNotRunning},
       {#processLimit, 1024},
+      {#fileLimit, 256},
       {#outcomeUnknown, "a"},
       {#notRunning, "a"},
       {#unknownQuery, "a", "q"}
@@ -494,6 +495,7 @@ TestCase subclass: ExduraHttpServerTest
       {{#queryStateNotAvailable, "a"}, 409},
       {{#engineNotRunning}, 503},
       {{#processLimit, 1024}, 503},
+      {{#fileLimit, 256}, 503},
       {{#outcomeUnknown, "a"}, 500},
       {{#queryFailed, "a", "q"}, 500},
       {{#io, "p", #enospc}, 500}
