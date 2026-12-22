@@ -633,7 +633,11 @@ nothing can be appended to it, so the close is recorded in a marker file, `<name
 beside it. If a file operation fails while the history is taken over (§9), as on a full disk,
 nothing is written. `cancel:` then raises `{#io, path, posix}`, and the execution stays
 suspended and can be cancelled again once the cause is fixed. If the file can never be opened
-or read again, an operator deletes it while the engine runs, and the history counts as missing.
+or read again, an operator moves it out of `events/` and then calls `cancel:`, because the
+history now counts as missing. Both happen while the engine runs: after a node start, an id
+with no file has no execution. The marker's record then has only what the engine knew. If a
+`resume:` runs at the same moment, its process finds at its next append that the file is gone
+(§9), and acknowledges nothing.
 
 A `cancel:` that arrives while an execution is replayed, as after `resume:`, is recorded, and
 the workflow handles it once the replay is done. If the replay suspends the execution instead,
