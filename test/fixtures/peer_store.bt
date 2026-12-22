@@ -1,0 +1,21 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Run on a node that takes the names of files for another encoding than this
+/// one. No method sends to `self`: the test calls the compiled class methods
+/// directly, with no class object to send to.
+typed Object subclass: PeerStore
+
+  /// Go through what a store does with its files. Answers the types of the
+  /// events that are in the history of `workflowId` then, or none if the store does
+  /// not list it.
+  ///
+  ///   PeerStore append: #TimerStarted to: "wf-1" in: "data"   // => #(#TimerStarted)
+  class append: type :: Symbol to: workflowId :: String in: dataDir :: String -> List(Symbol) =>
+    store := HistoryStore openAt: dataDir
+    count := (store read: workflowId) size
+    count > 0 ifTrue: [store takeOver: workflowId]
+    event := ExduraEvent new: #{#eventType => type, #payload => #{}}
+    store append: workflowId after: count events: #(event)
+    (store workflowIds includes: workflowId) ifFalse: [^#()]
+    (store read: workflowId) collect: [:each | each eventType]

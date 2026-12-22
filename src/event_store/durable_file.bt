@@ -18,6 +18,11 @@
 /// its owner only. One that replaces another keeps the permissions of the old
 /// one.
 ///
+/// A path is the bytes of its UTF-8, whatever the locale. `(Erlang file)` takes a
+/// binary for that. `File` converts some of its paths to the encoding of the
+/// locale, and so would name another file, if a path is not ASCII and the locale
+/// is not UTF-8. So everything here that takes a path goes to `(Erlang file)`.
+///
 /// ## Examples
 /// ```beamtalk
 /// DurableFile append: "data/events/wf-1.etf" contents: frames
@@ -106,11 +111,11 @@ typed Object subclass: DurableFile
           self write: contents on: fd of: staging
         ]
       check value
-      self check: (File rename: staging to: path) doing: "rename" to: path
+      self check: ((Erlang file) rename: staging with: path) doing: "rename" to: path
     ]
       on: Error
       do: [:e |
-        File delete: staging
+        (Erlang file) delete: staging
         e pass
       ]
     self syncDirectory: (self directoryOf: path)
@@ -168,7 +173,7 @@ typed Object subclass: DurableFile
   ///
   ///   DurableFile delete: "data/events/wf-1.etf.new"
   class delete: path :: String -> Nil =>
-    self check: (File delete: path) doing: "delete" to: path
+    self check: ((Erlang file) delete: path) doing: "delete" to: path
     self syncDirectory: (self directoryOf: path)
 
   /// Wait until no process that has died can still rename or delete a file.
@@ -247,17 +252,40 @@ typed Object subclass: DurableFile
     (self sizeOf: path) notNil ifTrue: [^nil]
     parent := self directoryOf: path
     parent =:= path ifFalse: [self makeDirectory: parent]
-    self check: (File mkdirAll: path) doing: "create directory" to: path
+    ((Erlang file) make_dir: path) match: [
+      Result error: e ->
+        // Another process was faster, or `path` ends with a slash.
+        e reason =:= #eexist ifFalse: [self fail: "create directory" path: path posix: e reason];
+      _ -> nil
+    ]
     self syncDirectory: parent
 
-  /// The names in directory `path`, or an empty list if it does not exist.
+  /// The names in directory `path`, or an empty list if it does not exist. One
+  /// that is not UTF-8 is left out.
   ///
   ///   DurableFile namesIn: "data/events"   // => #("wf-1.etf")
   class namesIn: path :: String -> List(String) =>
     (self sizeOf: path) isNil ifTrue: [^#()]
-    self check: (File listDirectory: path) doing: "list" to: path
+    listed :: List := self check: ((Erlang file) list_dir_all: path) doing: "list" to: path
+    names :: List(String) := #()
+    listed
+      do: [:each :: Object | (self nameFrom: each) ifNotNil: [:name | names := names add: name]]
+    names
 
   // --- Private ---
+
+  /// The name of a file from what Erlang lists: the characters that its bytes are
+  /// in the encoding of the locale, or the bytes if they are none.
+  class nameFrom: listed :: Object -> String | Nil =>
+    encoding := (Erlang file) native_name_encoding
+    ((Erlang unicode) characters_to_binary: listed with: #unicode with: encoding) match: [
+      bytes :: Binary -> (Binary fromIolist: bytes) asString match: [
+        Result ok: name -> name;
+        Result error: _ -> nil
+      ];
+      _ -> nil
+    ]
+
   class write: contents :: Binary on: fd :: Object of: path :: String -> Nil =>
     self check: ((Erlang file) write: fd with: contents) doing: "write" to: path
     self check: ((Erlang file) sync: fd) doing: "sync" to: path
