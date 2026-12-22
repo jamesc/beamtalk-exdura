@@ -344,6 +344,121 @@ typed TestCase subclass: ExecutionSuspendedTest
     core cancel: "wf-1"
     self assert: (self record: "wf-1") status equals: #cancelled
 
+  testCancelMarksAnExecutionWhoseHistoryIsMissing -> Nil =>
+    self given: "wf-1" steps: #({#signal, "go", #infinity}) after: #()
+    self engine restart
+    process := self engine processOf: "wf-1"
+    // It has begun, so its history is read.
+    self engine core query: "wf-1" name: "status"
+    (File delete: (self path: "wf-1.etf")) unwrap
+    process kill
+    self assert: (self engine await: "wf-1") suspended equals: "It has no history"
+    self engine core cancel: "wf-1"
+    self assert: (self record: "wf-1") status equals: #cancelled
+    self assert: (self store isMarkedCancelled: "wf-1")
+
+  /// What SPEC.md §6.3 has an operator do with a history that can never be read
+  /// again. Answers the moved file.
+  moveAway: id :: String -> String =>
+    moved := "{self store dataDir}/{id}.etf"
+    (File rename: (self path: "{id}.etf") to: moved) unwrap
+    moved
+
+  testCancelMarksAnExecutionWhoseFileWasMovedAway -> Nil =>
+    self givenWithoutClass: "wf-1" after: #()
+    path := self path: "wf-1.etf"
+    before := self record: "wf-1"
+    BlockableStore block: path
+    core := self engine core
+    {#io, _, #eisdir} := self reasonOf: [core cancel: "wf-1"]
+    frames := ScratchStore framesAt: path
+    moved := self moveAway: "wf-1"
+    core cancel: "wf-1"
+    self assert: (self store isMarkedCancelled: "wf-1")
+    self assert: (ScratchStore framesAt: moved) equals: frames
+    self engine restart
+    record := self record: "wf-1"
+    self assert: record status equals: #cancelled
+    self assert: record runToken equals: before runToken
+
+  // The process that `resume:` started has the history in memory, but must not
+  // acknowledge what it cannot store. The cancel can then be repeated.
+  testAResumeBeforeTheFileIsMovedAcknowledgesNothing -> Nil =>
+    whole := self givenDamaged: #({#signal, "go", #infinity})
+    self put: whole for: "wf-1"
+    core := self engine core
+    core resume: "wf-1"
+    // Its process has read the history once it answers.
+    ScratchStore reasonFrom: [core query: "wf-1" name: "none"]
+    frames := ScratchStore framesAt: (self path: "wf-1.etf")
+    moved := self moveAway: "wf-1"
+    self assert: (self reasonOf: [core cancel: "wf-1"]) equals: {#outcomeUnknown, "wf-1"}
+    self assert: (self engine await: "wf-1") suspended notNil
+    core cancel: "wf-1"
+    self assert: (self record: "wf-1") status equals: #cancelled
+    self assert: (self store isMarkedCancelled: "wf-1")
+    self assert: (ScratchStore framesAt: moved) equals: frames
+
+  // === Cancelling when a file operation fails ===
+  // The error may pass, so it must not close a good history for good.
+  testACancelThatCannotTakeTheHistoryOverChangesNothing -> Nil =>
+    self givenWithoutClass: "wf-1" after: #()
+    path := self path: "wf-1.etf"
+    frames := ScratchStore framesAt: path
+    BlockableStore block: path
+    core := self engine core
+    #(1, 2) do: [:_ |
+      {#io, failed :: String, posix} := self reasonOf: [core cancel: "wf-1"]
+      self assert: failed equals: "{path}.new"
+      self assert: posix equals: #eisdir
+      self assert: (self record: "wf-1") status equals: #running
+      self assert: ((self record: "wf-1") suspended includesSubstring: "wf-1.etf.new")
+      self deny: (self store isMarkedCancelled: "wf-1")
+      self assert: (ScratchStore framesAt: path) equals: frames
+    ]
+    self assert: ((self messageOf: [core cancel: "wf-1"])
+      includesSubstring: "was not cancelled, and is still suspended"
+    )
+    BlockableStore unblock: path
+    core cancel: "wf-1"
+    self assert: (self record: "wf-1") status equals: #cancelled
+    self deny: (self store isMarkedCancelled: "wf-1")
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #CancelRequested, #WorkflowCancelled)
+
+  testACancelThatCannotFinishAContinueAsNewCanBeRepeated -> Nil =>
+    path := self path: "wf-1.etf"
+    self engine run: "wf-1" steps: #({#hold, "h"}, {#again, #({#activity, "a"})})
+    self engine awaitHold: "h"
+    BlockableStore blockSwap: path
+    self engine release: "h"
+    self assert: (self engine await: "wf-1") suspended notNil
+    core := self engine core
+    self assert: (self reasonOf: [core cancel: "wf-1"]) equals: {#io, path, #eio}
+    self assert: (self record: "wf-1") suspended notNil
+    self deny: (self store isMarkedCancelled: "wf-1")
+    BlockableStore unblockSwap: path
+    core cancel: "wf-1"
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #CancelRequested, #WorkflowCancelled)
+
+  // Its caller was answered, so the request still holds at the next replay.
+  testAnAcceptedCancelOutlivesAFailedFileOperation -> Nil =>
+    self givenReplayToMismatch: #({#signal, "go", #infinity}) after: #(self timerStarted)
+    self engine core cancel: "wf-1"
+    BlockableStore block: (self path: "wf-1.etf")
+    self engine release: "h"
+    ScratchCore
+      waitFor: "the failed cancel"
+      until: [((self record: "wf-1") suspended ifNil: [""]) includesSubstring: "wf-1.etf.new"]
+    self deny: (self store isMarkedCancelled: "wf-1")
+    BlockableStore unblock: (self path: "wf-1.etf")
+    self engine core resume: "wf-1"
+    self assert: (self engine await: "wf-1") status equals: #cancelled
+    self deny: (self store isMarkedCancelled: "wf-1")
+
   // === Parents and children ===
   childOf: policy :: Symbol -> Tuple =>
     steps := #({#activity, "child"}, {#uncaught, {#signal, "never", #infinity}})

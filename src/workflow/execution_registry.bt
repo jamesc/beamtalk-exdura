@@ -21,10 +21,10 @@ type ExecutionFilter = #{?#status => ExecutionStatus, ?#workflowType => String}
 /// in its own process. An execution that is neither closed nor suspended
 /// always has a process here.
 ///
-/// SPEC.md §6.3 has the messages between a cancelled execution and its parent
-/// and children sent again when the records are rebuilt. That is not needed:
-/// the registry never starts without the execution processes, and each of them
-/// reads the records of its parent and children before it goes on.
+/// The messages between a cancelled execution and its parent and children are
+/// not sent again when the records are rebuilt (SPEC.md §6.3). The registry
+/// never starts without the execution processes, and each of them reads the
+/// records of its parent and children before it goes on.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -212,8 +212,10 @@ typed Server subclass: ExecutionRegistry
   /// again, so that its process must be asked.
   ///
   /// Raises an `EventStoreError` with reason `{#notRunning, workflowId}` if the
-  /// execution is closed, or `{#outcomeUnknown, workflowId}` if its close could
-  /// not be stored for certain. It is then suspended still.
+  /// execution is closed. If its close could not be stored, it is suspended
+  /// still. The reason is then `{#io, path, posix}` if nothing was written,
+  /// because the history could not be taken over, or `{#outcomeUnknown,
+  /// workflowId}` if that is not certain.
   ///
   ///   registry cancelSuspended: "order-123"   // => true
   cancelSuspended: workflowId :: String -> Boolean =>
@@ -461,6 +463,43 @@ typed Server subclass: ExecutionRegistry
     Logger
       warning: "exdura: an earlier process of {workflowId} gave up: {reason}"
       metadata: #{#workflowId => workflowId}
+    nil
+
+  /// A process that was to close a suspended execution could not take over its
+  /// history, which is not damaged. It has written nothing, so the execution
+  /// stays suspended for `reason`, and `cancelSuspended:` raises `problem`. Sent
+  /// with `!`.
+  ///
+  /// If a process had accepted the request before, during a replay, nobody waits
+  /// here. The request then holds for the next replay, as `resume:` starts it.
+  ///
+  ///   registry cancelFailed: "order-123" problem: e reason: "..." process: self!
+  cancelFailed: workflowId :: String
+      problem: problem :: Exception
+      reason: reason :: String
+      process: process :: ExecutionProcess -> Nil =>
+    key := WorkflowId caseKey: workflowId
+    entry := self.entries at: key ifAbsent: [^nil]
+    entry process =:= process ifFalse: [^nil]
+    why := problem match: [
+      e :: EventStoreError -> e reason;
+      _ -> {#outcomeUnknown, workflowId}
+    ]
+    canceller := entry canceller
+    self.entries := self.entries at: key put: (entry withCanceller: nil)
+    self suspended: workflowId reason: reason
+    canceller isNil
+      ifTrue: [
+        self.entries := self.entries at: key put: ((self.entries at: key) withCancelAccepted: true)
+      ]
+      ifFalse: [
+        canceller replyError: (self errorFrom: [
+          EventStoreError
+            signal: "Workflow {workflowId} was not cancelled, and is still suspended: {problem message}. Fix the cause, and then cancel it again"
+            reason: why
+        ]
+        )
+      ]
     nil
 
   /// Suspend an execution that has no process, or whose process has stopped. The

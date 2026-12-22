@@ -164,7 +164,10 @@ typed Supervisor subclass: ExduraCore
   /// `signal:name:payload:`.
   ///
   /// A suspended execution runs no more code. It is closed `#cancelled` when
-  /// this answers, even if its history cannot be read (§6.3). One that is being
+  /// this answers, even if its history is damaged or missing (§6.3). If a file
+  /// operation fails before anything is written, this raises an `EventStoreError`
+  /// with reason `{#io, path, posix}`. The execution is then still suspended, and
+  /// can be cancelled once the cause is fixed. An execution that is being
   /// replayed, as after `resume:`, handles the request once the replay is done.
   /// If the replay suspends it instead, it is closed in the same way. Only if
   /// the engine itself stops or dies before that, the execution can be suspended

@@ -180,7 +180,7 @@ typed Server subclass: ExecutionProcess
         self.file := taken file
         taken events isEmpty ifTrue: [self startRun] ifFalse: [self replay: taken events]
       ] value;
-      Result error: e -> self cannotReplay: (self whyStorageFailed: e)
+      Result error: e -> self cannotTake: e
     ]
     nil
 
@@ -748,6 +748,30 @@ typed Server subclass: ExecutionProcess
     self stopWith: #normal
     nil
 
+  /// The history could not be taken over. If it is damaged, nothing will ever be
+  /// appended to it. Any other error may pass, so it must not close the
+  /// execution for good (SPEC.md §6.3).
+  cannotTake: problem :: Exception -> Nil =>
+    isDamaged := (self storageReason: problem) match: [
+      {#damaged, _, _} -> true;
+      _ -> false
+    ]
+    (self.cancelling isNil or: [isDamaged])
+      ifTrue: [self cannotReplay: (self whyStorageFailed: problem)]
+      ifFalse: [self cancelFailed: problem]
+
+  /// Stop without having cancelled the suspended execution. Nothing of the
+  /// request was written, so the caller can repeat it.
+  cancelFailed: problem :: Exception -> Nil =>
+    self.ended := true
+    self registryProcess
+      cancelFailed: self.workflowId
+      problem: problem
+      reason: (self whyStorageFailed: problem)
+      process: self!
+    self stopWith: #normal
+    nil
+
   /// There is no history that can be read. To cancel the execution, write a
   /// marker instead (SPEC.md §6.3).
   cannotReplay: problem :: String -> Nil =>
@@ -848,7 +872,10 @@ typed Server subclass: ExecutionProcess
         self.file := held file
         self beginNextRun: held events
       ] value;
-      Result error: e -> self storageFailed: e
+      Result error: e ->
+        (self.cancelling isNil or: [self isStale: e])
+          ifTrue: [self storageFailed: e]
+          ifFalse: [self cancelFailed: e]
     ]
 
   beginNextRun: events :: List(ExduraEvent) -> Nil =>
@@ -1141,26 +1168,30 @@ typed Server subclass: ExecutionProcess
   /// An append or a swap failed. If another process has taken over the history,
   /// the execution is its business, and this one must not even suspend it.
   storageFailed: problem :: Exception -> Nil =>
-    reason := problem match: [
+    (self isStale: problem) ifTrue: [
+      self kill
+      ^nil
+    ]
+    self suspend: (self whyStorageFailed: problem)
+
+  /// Whether `problem` says that another process has taken over the history.
+  isStale: problem :: Exception -> Boolean =>
+    (self storageReason: problem) match: [
+      {#io, _, #estale} -> true;
+      _ -> false
+    ]
+
+  /// The reason of an error of the store, or nil for any other error.
+  storageReason: problem :: Exception -> Object | Nil =>
+    problem match: [
       e :: EventStoreError -> e reason;
       _ -> nil
-    ]
-    reason match: [
-      {#io, _, #estale} -> [
-        self kill
-        nil
-      ] value;
-      _ -> self suspend: (self whyStorageFailed: problem)
     ]
 
   /// The message of an error of the store. For a file operation that failed, it
   /// also says what to do.
   whyStorageFailed: problem :: Exception -> String =>
-    reason := problem match: [
-      e :: EventStoreError -> e reason;
-      _ -> nil
-    ]
-    reason match: [
+    (self storageReason: problem) match: [
       {#io, _, #eexist} -> problem message;
       {#io, _, _} ->
         "{problem message}. Fix the cause, for example free disk space, and then resume the workflow";

@@ -27,14 +27,16 @@ typed TestCase subclass: LateMarkerTest
     {_, length} := (Erlang erlang) process_info: server with: #message_queue_len
     length
 
-  // The next process could append again, but must see that the execution is
-  // closed.
+  // The history is repaired meanwhile, so the next process could append again,
+  // but must see that the execution is closed.
   testAMarkerThatIsWrittenLateCounts -> Nil =>
     events := "{(ScratchCore storeOf: self engine name) dataDir}/events"
     path := "{events}/wf-1.etf"
     marker := "{events}/wf-1.cancelled"
     self engine run: "wf-1" steps: #({#signal, "go", #infinity})
-    BlockableStore block: path
+    whole := (File readBinary: path) unwrap
+    (File writeBinary: "{path}.whole" contents: whole) unwrap
+    (File writeBinary: path contents: <<whole/binary, 0:128>>) unwrap
     (self engine processOf: "wf-1") kill
     self assert: (self engine await: "wf-1") suspended notNil
     BlockableStore holdMarker: marker
@@ -45,7 +47,8 @@ typed TestCase subclass: LateMarkerTest
       (self engine processOf: "wf-1") kill
       ScratchCore waitFor: "the next process to wait" until: [self waitingForFileServer >= 2]
       // Without the file server, which is stopped.
-      OS run: "rm -r {path}.new {marker}.hold"
+      OS run: "mv {path}.whole {path} && rm -r {marker}.hold"
     ] ensure: [(Erlang sys) resume: #file_server_2]
     self assert: (self engine await: "wf-1") status equals: #cancelled
+    self assert: ((ScratchCore storeOf: self engine name) isMarkedCancelled: "wf-1")
     self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted)
