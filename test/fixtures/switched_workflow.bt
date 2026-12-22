@@ -1,0 +1,19 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A workflow whose code a test can change while it runs: it sleeps, or runs
+/// an activity first if the table has `#changed`.
+///
+/// ## Examples
+/// ```beamtalk
+/// core start: SwitchedWorkflow id: "wf-1" args: #(#my_table)
+/// ```
+Workflow subclass: SwitchedWorkflow
+
+  /// Take the steps of the code as it is now.
+  class run: input :: Object ctx: ctx :: WorkflowContext -> Symbol =>
+    tableName :: Symbol := input
+    ((Ets named: tableName) at: #changed ifAbsent: [false])
+      ifTrue: [ctx runActivity: GateActivity method: #pass: with: #(tableName, "new")]
+    ctx sleep: 1
+    #done
