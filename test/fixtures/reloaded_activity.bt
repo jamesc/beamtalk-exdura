@@ -14,10 +14,14 @@ typed Activity subclass: ReloadedActivity
     #[tableName, key] := args
     GateActivity count: {#noted, key} in: tableName by: 1
 
-  /// Hold in this class until the test releases `key`.
+  /// Hold in this class until the test releases `key`. The process that does so
+  /// is kept under `{#worker, key}`.
   class work: args :: List -> Symbol =>
     #[tableName, key] := args
     table := Ets named: tableName
+    // The process of this attempt is the one that is meant.
+    @expect class_method_process_resource
+    table at: {#worker, key} put: (Erlang erlang) self
     GateActivity count: {#holding, key} in: tableName by: 1
     [(table at: {#released, key} ifAbsent: [false])] whileFalse: [Timer sleep: 2]
     #worked
