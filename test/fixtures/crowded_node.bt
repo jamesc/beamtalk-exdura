@@ -86,15 +86,16 @@ typed Object subclass: CrowdedNode
 
   /// Have an activity run and another one wait for room, until the delays between
   /// two tries are at their longest. Then let the first end, which leaves room for
-  /// one process. Answers the milliseconds until the workflow of the second has its
-  /// result, and that.
+  /// one process. At once, have a third wait for room, and then make some.
+  /// Answers the milliseconds until the second had its result, and until the third
+  /// had it once there was room, and both results.
   ///
-  ///   CrowdedNode takeTurnsIn: "data"   // => {12, #(0, 1)}
+  ///   CrowdedNode takeTurnsIn: "data"   // => {12, 95, #(#(0, 1), #(0, 1))}
   class takeTurnsIn: dataDir :: String -> Tuple =>
     core := ScratchCore open: #{#dataDir => dataDir, #name => #crowdedNode}
     table := NodeFiller warmUp: core
     table at: #open put: false
-    #("wf-1", "wf-2") do: [:id |
+    #("wf-1", "wf-2", "wf-3") do: [:id |
       script := #{#table => #crowdedGate, #steps => #({#signal, "go", #infinity}, {#activity, id})}
       core start: ScriptedWorkflow id: id args: #(script)
     ]
@@ -107,10 +108,15 @@ typed Object subclass: CrowdedNode
     Timer sleep: 3300
     started := Time monotonic: #millisecond
     table at: #open put: true
-    result := core resultOf: "wf-2" timeout: 10000
+    second := core resultOf: "wf-2" timeout: 10000
     took := (Time monotonic: #millisecond) - started
-    NodeFiller free: fillers
-    {took, result}
+    more := NodeFiller fillBut: 0 with: core
+    core signal: "wf-3" name: "go" payload: 0
+    NodeFiller awaitDelayOf: "wf-3" in: core
+    NodeFiller free: fillers ++ more
+    started := Time monotonic: #millisecond
+    third := core resultOf: "wf-3" timeout: 10000
+    {took, (Time monotonic: #millisecond) - started, #(second, third)}
 
   /// Cancel a workflow whose activity cannot start. Then make room. Answers its
   /// record, and how often the activity ran.

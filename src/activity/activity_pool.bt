@@ -80,6 +80,7 @@ typed Server subclass: ActivityPool
   withdraw: token :: Reference -> Nil =>
     self.waiting := Queue withAll: (self.waiting asList reject: [:job | job token =:= token])
     self.delayed := self.delayed reject: [:job | job token =:= token]
+    self.delayed isEmpty ifTrue: [self stopTimer]
     self.running values do: [:entry |
       {started, task} := entry
       started =:= token ifTrue: [self kill: task]
@@ -132,31 +133,36 @@ typed Server subclass: ActivityPool
     job owner
       activityDelayed: job token
       reason: "{job activityClass}>>{job selector} waits to start: {ProcessLimit reached}"!
-    self.timer isNil ifTrue: [
-      self.delay := self class firstDelay
-      self tryLater
-    ]
+    self.timer isNil ifTrue: [self tryLater: self class firstDelay]
     nil
 
-  tryLater -> Nil =>
-    self.timer := Timer send: {#startDelayed} to: self after: self.delay
+  /// Set the timer, of which one runs at most.
+  tryLater: delay :: Integer -> Nil =>
+    self stopTimer
+    self.delay := delay
+    self.timer := Timer send: {#startDelayed} to: self after: delay
     nil
 
-  /// Start those that found no room, until one finds none again. Each start is
-  /// progress, so the delays begin anew.
+  stopTimer -> Nil =>
+    self.timer ifNotNil: [:set :: Timer | set cancel]
+    self.timer := nil
+
+  /// Start those that found no room, until one finds none again. A start is
+  /// progress, so the delays then begin anew.
   startFirst -> Nil =>
-    [self.delayed isEmpty not and: [self start: self.delayed first]] whileTrue: [
-      self.delayed := self.delayed rest
-      self.delay := self class firstDelay
-    ]
+    before := self.delayed size
+    [self.delayed isEmpty not and: [self start: self.delayed first]]
+      whileTrue: [self.delayed := self.delayed rest]
+    self.delayed isEmpty ifTrue: [^self stopTimer]
+    self.delayed size < before ifTrue: [self tryLater: self class firstDelay]
     nil
 
   /// The timer has come, and is set again if some still find no room.
   startDelayed -> Nil =>
-    self.timer := nil
-    self.delay := self.delay * 2 min: self class longestDelay
+    longer := self.delay * 2 min: self class longestDelay
+    self stopTimer
     self startFirst
-    self.delayed isEmpty ifFalse: [self tryLater]
+    (self.timer isNil and: [self.delayed isEmpty not]) ifTrue: [self tryLater: longer]
     self admit
 
   /// Start a task, and answer false if the node has no room for its process.
