@@ -76,6 +76,12 @@ typed TestCase subclass: ExecutionSuspendedTest
   reasonOf: block :: Block(Object) -> Object | Nil =>
     ScratchStore reasonFrom: block
 
+  messageOf: block :: Block(Object) -> String | Nil =>
+    [
+      block value
+      nil
+    ] on: EventStoreError do: [:e | e message]
+
   // === Resuming ===
   testAnExecutionIsResumedOnceItsHistoryIsRepaired -> Nil =>
     whole := self givenDamaged: #({#signal, "go", #infinity})
@@ -208,9 +214,19 @@ typed TestCase subclass: ExecutionSuspendedTest
     self
       assert: (self reasonOf: [core query: "wf-1" name: "status"])
       equals: {#queryStateNotAvailable, "wf-1"}
+    self
+      assert: (self messageOf: [core query: "wf-1" name: "status"])
+      equals: "The query state of workflow wf-1 is not available: it was closed without running its code, as when it is cancelled while it is suspended"
     self engine restart
-    self assert: (self record: "wf-1") equals: record
-    self assert: (self engine typesOf: "wf-1") equals: types
+    self
+      assert: (self messageOf: [self engine core query: "wf-1" name: "status"])
+      equals: "The query state of workflow wf-1 is not available: it closed before the engine last started"
+    self
+      assert: (self record: "wf-1")
+      equals: record
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: types
 
   testARecordedCancelRequestIsNotRecordedAgain -> Nil =>
     self givenWithoutClass: "wf-1" after: #(ScratchStore event: #CancelRequested payload: #{})
@@ -426,6 +442,119 @@ typed TestCase subclass: ExecutionSuspendedTest
         assert: (self engine typesOf: id)
         equals: #(#WorkflowStarted, #CancelRequested, #WorkflowCancelled)
     ]
+
+  /// Have the engine replay "wf-1", whose history does not match its code, after
+  /// a `resume:`. The body holds before it gets to the mismatch.
+  givenReplayToMismatch: steps :: List after: events :: List(ExduraEvent) -> Nil =>
+    self given: "wf-1" steps: (steps addFirst: {#hold, "h"}) after: events
+    whole := self damage: "wf-1"
+    self engine restart
+    self put: whole for: "wf-1"
+    self engine core resume: "wf-1"
+    self engine awaitHold: "h"
+    nil
+
+  timerStarted -> ExduraEvent =>
+    ScratchStore event: #TimerStarted payload: #{#duration => 5, #fireAt => 0}
+
+  // The request is recorded, and then the replay suspends the execution again.
+  testACancelInAReplayThatIsSuspendedCloses -> Nil =>
+    self givenReplayToMismatch: #({#signal, "go", #infinity}) after: #(self timerStarted)
+    self engine core cancel: "wf-1"
+    self engine release: "h"
+    record := self engine await: "wf-1"
+    self
+      assert: record suspended
+      equals: nil
+    self
+      assert: record status
+      equals: #cancelled
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #TimerStarted, #CancelRequested, #WorkflowCancelled)
+
+  // This one is not recorded, because the history has a request already. The
+  // execution was suspended while it cleaned up.
+  testASecondCancelInAReplayThatIsSuspendedCloses -> Nil =>
+    requested := ScratchStore event: #CancelRequested payload: #{}
+    self
+      givenReplayToMismatch: #({#signal, "go", #infinity}, {#now})
+      after: #(requested, self timerStarted)
+    self engine core cancel: "wf-1"
+    self engine release: "h"
+    record := self engine await: "wf-1"
+    self
+      assert: record suspended
+      equals: nil
+    self
+      assert: record status
+      equals: #cancelled
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #CancelRequested, #TimerStarted, #WorkflowCancelled)
+
+  // The next process does not know who asked.
+  testACancelOutlivesTheProcessThatAcceptedIt -> Nil =>
+    self givenReplayToMismatch: #({#signal, "go", #infinity}) after: #(self timerStarted)
+    self engine core cancel: "wf-1"
+    (self engine processOf: "wf-1") kill
+    self engine release: "h"
+    record := self engine await: "wf-1"
+    self assert: record suspended equals: nil
+    self assert: record status equals: #cancelled
+
+  // The replay came to its end, so the workflow handles the request. A later
+  // suspension keeps the history for the code that cleans up.
+  testACancelInAReplayThatSucceedsRunsTheCleanup -> Nil =>
+    self givenReplayToMismatch: #({#signal, "go", #infinity}, {#hold, "cleanup"}, {#now}) after: #()
+    self engine core cancel: "wf-1"
+    self engine release: "h"
+    self engine awaitHold: "cleanup"
+    BlockableStore fail: (self path: "wf-1.etf") with: #eio
+    self engine release: "cleanup"
+    self assert: (self engine await: "wf-1") suspended notNil
+    (File delete: (self path: "wf-1.etf.fail")) unwrap
+    self engine core resume: "wf-1"
+    self
+      assert: (self engine await: "wf-1") status
+      equals: #cancelled
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #CancelRequested, #ValueRecorded, #WorkflowCancelled)
+
+  // The replay suspends each execution again. Whoever comes first, a `cancel:`
+  // that answers has cancelled.
+  testCancelRacesWithAResumeInVain -> Nil =>
+    ids := (1 to: 60) asList collect: [:n | "wf-{n}"]
+    ids do: [:id | self given: id steps: #({#signal, "go", #infinity}) after: #(self timerStarted)]
+    self engine restart
+    ids do: [:id | self assert: (self engine await: id) suspended notNil]
+    core := self engine core
+    ids do: [:id |
+      (Erlang erlang) spawn: [ScratchStore reasonFrom: [core resume: id]]
+      core cancel: id
+    ]
+    ids do: [:id |
+      ScratchCore waitFor: "{id} to close" until: [(self record: id) isClosed]
+      self assert: (self record: id) status equals: #cancelled
+    ]
+
+  // === Damage after the end ===
+  testEventsAfterAClosingEventAreDamage -> Nil =>
+    self
+      given: "wf-1"
+      steps: #()
+      after: #(
+        ScratchStore event: #WorkflowCompleted payload: #{#result => 7},
+        ScratchStore event: #ActivityCompleted payload: #{#commandId => 2, #result => 1},
+        ScratchStore event: #WorkflowCompleted payload: #{#result => 8}
+      )
+    bytes := self bytesOf: "wf-1"
+    self engine restart
+    record := self record: "wf-1"
+    self assert: record status equals: #running
+    self assert: (record suspended includesSubstring: "event 3 comes after the end of the run")
+    self assert: (self bytesOf: "wf-1") equals: bytes
 
   // === Listing ===
   testListFiltersOnStatusAndType -> Nil =>

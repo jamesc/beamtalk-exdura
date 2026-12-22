@@ -32,5 +32,12 @@ typed Value subclass: ExduraEvent
       |> mapField: #timestamp
       |> mapField: #payload
 
+  /// Whether this event ends a run, so that nothing may follow it (SPEC.md §5.1).
+  ///
+  ///   (ExduraEvent new: #{#eventType => #WorkflowCompleted}) isClosing   // => true
+  isClosing -> Boolean =>
+    #(#WorkflowCompleted, #WorkflowFailed, #WorkflowCancelled, #WorkflowContinuedAsNew)
+      includes: self.eventType
+
   /// Display as ExduraEvent(1: WorkflowStarted)
   printString -> String => "ExduraEvent({self eventId}: {self eventType})"
