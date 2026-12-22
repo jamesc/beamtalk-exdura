@@ -1,0 +1,47 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// `LoadedCode` depends on a function that is internal to the runtime. This
+/// fails if that goes away, or no longer moves with each load of a class.
+typed TestCase subclass: LoadedCodeTest
+
+  // Classes are loaded here, which the tests of other classes could notice.
+  class serial -> Boolean => true
+
+  testTheMarkMovesWithEveryLoad -> Nil =>
+    versions := Reloader versions: 3 of: GatedBlocks
+    versions do: [:version :: Tuple |
+      mark := LoadedCode mark
+      self deny: (LoadedCode movedSince: mark)
+      Reloader load: #(version) every: 0
+      self assert: (LoadedCode movedSince: mark)
+    ]
+    self assert: (LoadedCode movedSince: nil)
+
+  // A purge comes with the second load, when the mark has moved with the first.
+  testTheMarkHasMovedWhenAPurgeKills -> Nil =>
+    table := "loadedCode{System uniqueId}" asAtom
+    Ets new: table type: #set
+    versions := Reloader versions: 2 of: ReloadedParts
+    mark := LoadedCode mark
+    process := [ReloadedParts hold: "a" in: table] fork
+    ScratchCore waitFor: "the process" until: [(Ets named: table) includesKey: {#holding, "a"}]
+    Reloader load: (versions take: 1) every: 0
+    self assert: process isAlive
+    self assert: (LoadedCode movedSince: mark)
+    Reloader load: versions rest every: 0
+    ScratchCore waitFor: "the purge" until: [process isAlive not]
+    (Ets named: table) delete
+    nil
+
+  testABlockWithoutCodeIsRecognized -> Nil =>
+    block := GatedBlocks doubler
+    Reloader reload: GatedBlocks times: 1 every: 0
+    self assert: (block value: 2) equals: 4
+    Reloader reload: GatedBlocks times: 1 every: 0
+    self assert: (LoadedCode isMissingFor: (Result tryDo: [block value: 2]) error)
+
+  testOtherErrorsAreNotTakenForIt -> Nil =>
+    #([self error: "badfun"], [1 / 0], [#() first])
+      do: [:block :: Block | self deny: (LoadedCode isMissingFor: (Result tryDo: block) error)]
+    nil

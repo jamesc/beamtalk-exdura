@@ -174,7 +174,8 @@ typed Supervisor subclass: ExduraCore
   /// Raises an `EventStoreError` with reason `{#unknownQuery, workflowId,
   /// name}`, `{#queryFailed, workflowId, name}` if the handler raised,
   /// `{#queryStateNotAvailable, workflowId}` if the execution closed before
-  /// this engine started, or `{#notRunning, workflowId}` if it is suspended.
+  /// this engine started or before its handler's code was reloaded twice, or
+  /// `{#notRunning, workflowId}` if it is suspended.
   ///
   ///   core query: "order-123" name: "getStatus"   // => "pending"
   query: workflowId :: String name: name :: String -> Dynamic =>
@@ -202,6 +203,10 @@ typed Supervisor subclass: ExduraCore
   /// Raises an `Error` with the reason if the workflow failed or was
   /// cancelled, a `WaitTimeoutError` if the time passes first, or an
   /// `EventStoreError` if there is no such execution.
+  ///
+  /// The caller waits in this class. If this very class is reloaded twice
+  /// meanwhile, the runtime kills the caller. That does not affect the
+  /// execution, so another process can ask again.
   ///
   ///   core resultOf: "order-123" timeout: 30000
   resultOf: workflowId :: String timeout: timeout :: Timeout -> Dynamic =>

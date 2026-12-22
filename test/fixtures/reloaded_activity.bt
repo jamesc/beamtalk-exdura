@@ -1,0 +1,86 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Activities for tests that reload code while they run.
+///
+/// ## Examples
+/// ```beamtalk
+/// ReloadedActivity note: #(#my_table, "a")
+/// ```
+typed Activity subclass: ReloadedActivity
+
+  /// Count the runs of `key`, and answer how many there were.
+  class note: args :: List -> Integer =>
+    #[tableName, key] := args
+    GateActivity count: {#noted, key} in: tableName by: 1
+
+  /// Hold in this class until the test releases `key`.
+  class work: args :: List -> Symbol =>
+    #[tableName, key] := args
+    table := Ets named: tableName
+    GateActivity count: {#holding, key} in: tableName by: 1
+    [(table at: {#released, key} ifAbsent: [false])] whileFalse: [Timer sleep: 2]
+    #worked
+
+  /// Hold in `ReloadedParts` until the test releases `key`.
+  class workInParts: args :: List -> Symbol =>
+    #[tableName, key] := args
+    ReloadedParts hold: key in: tableName
+    #worked
+
+  /// Hold until the test releases `key`, and then fail.
+  class refuse: args :: List -> Nil =>
+    #[tableName, key] := args
+    GateActivity hold: key in: tableName
+    self error: "refused"
+
+  /// Fail the first attempt.
+  class failOnce: args :: List -> Symbol =>
+    #[tableName, key] := args
+    GateActivity count: {#holding, key} in: tableName by: 1
+    GateActivity flaky: #(tableName, key, 1)
+    #worked
+
+  /// Take a block, hold until the test releases `key`, and then use the block.
+  class useBlock: args :: List -> Integer =>
+    #[tableName, key] := args
+    double := ReloadedParts doubler
+    GateActivity hold: key in: tableName
+    double value: 21
+
+  /// Heartbeat with the number of beats this activity has made, until the test
+  /// releases `key`. An attempt goes on from what the last one stored. One that
+  /// hears of a cancel request is counted under `{#heard, key}`.
+  class beat: args :: List -> Symbol =>
+    #[tableName, key] := args
+    table := Ets named: tableName
+    done :: Integer := Activity lastHeartbeatDetails ifNil: [0]
+    GateActivity count: {#holding, key} in: tableName by: 1
+    table at: {#from, key} put: done
+    [(table at: {#released, key} ifAbsent: [false])] whileFalse: [
+      done := done + 1
+      [Activity heartbeat: done]
+        on: CancellationError
+        do: [:e |
+          GateActivity count: {#heard, key} in: tableName by: 1
+          e signal
+        ]
+      table at: {#beats, key} put: done
+      Timer sleep: 2
+    ]
+    #worked
+
+  /// Heartbeat every 200 ms until the test releases `key`, but not while
+  /// `{#quiet, key}` is true.
+  class beatSlowly: args :: List -> Symbol =>
+    #[tableName, key] := args
+    table := Ets named: tableName
+    GateActivity count: {#holding, key} in: tableName by: 1
+    [(table at: {#released, key} ifAbsent: [false])] whileFalse: [
+      (table at: {#quiet, key} ifAbsent: [false]) ifFalse: [
+        Activity heartbeat
+        GateActivity count: {#slowBeats, key} in: tableName by: 1
+      ]
+      Timer sleep: 200
+    ]
+    #worked

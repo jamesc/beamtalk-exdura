@@ -14,8 +14,9 @@
 /// file, and an open, can still happen after the death of the caller. A
 /// rename or a delete cannot once `settle` has answered.
 ///
-/// A new file can be read and written by its owner only. One that replaces
-/// another keeps the permissions of the old one.
+/// A new file that `replace:contents:staging:` makes can be read and written by
+/// its owner only. One that replaces another keeps the permissions of the old
+/// one.
 ///
 /// ## Examples
 /// ```beamtalk

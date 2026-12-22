@@ -1,0 +1,52 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whether the end of something that runs user code can be due to a reload, and
+/// how often it was taken for that.
+///
+/// `LoadedCode` cannot always tell a purge from another kill. While classes are
+/// loaded all the time, an activity that kills itself would otherwise run again
+/// for ever. So at most `limit` ends within `window` milliseconds are put down
+/// to reloads. Nobody reloads code by hand that often, but an activity may well
+/// be lost more than a few times while its code is worked on.
+///
+/// `code` is the `LoadedCode mark` of the last start, and `times` are those of
+/// the losses, in milliseconds of the monotonic clock.
+///
+/// ## Examples
+/// ```beamtalk
+/// losses := ReloadLosses new started
+/// losses mayBeReload       // => false
+/// losses counted isSpent   // => false
+/// ```
+typed Value subclass: ReloadLosses
+  field: code :: Integer | Nil = nil
+  field: times :: List(Integer) = #()
+
+  /// The losses within `window` that are put down to reloads.
+  ///
+  ///   ReloadLosses limit   // => 20
+  class limit -> Integer => 20
+
+  /// See `limit`.
+  ///
+  ///   ReloadLosses window   // => 60000
+  class window -> Integer => 60000
+
+  /// It starts now, with the code that is loaded now.
+  started -> ReloadLosses => self withCode: LoadedCode mark
+
+  /// Whether a class was loaded since it started. If the start is not known,
+  /// because this class itself was loaded after it, one was.
+  mayBeReload -> Boolean => LoadedCode movedSince: self.code
+
+  /// One more loss.
+  counted -> ReloadLosses =>
+    self withTimes: (self recent addFirst: (Time monotonic: #millisecond))
+
+  /// Whether no further loss may be put down to a reload for now.
+  isSpent -> Boolean => self recent size >= self class limit
+
+  recent -> List(Integer) =>
+    now := Time monotonic: #millisecond
+    self.times select: [:at | now - at < self class window]

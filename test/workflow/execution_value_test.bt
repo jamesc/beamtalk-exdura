@@ -343,8 +343,9 @@ typed TestCase subclass: ExecutionValueTest
 
   // The histories are those of code without points. Code with a point before
   // each step must replay every one of them to the same end.
-  // The bad signal and the cancel can each end one sleep. A third one always
-  // leaves an event, so no point lies after the end of a history.
+  // The bad signal and the cancel each end one step. The wait for "go" keeps the
+  // execution open until it is cancelled. The sleep after it always leaves an
+  // event, so no point lies after the end of a history.
   testPointsAddedToOldCodeChangeNoHistory -> Nil =>
     point := {#version, "p", 2, 2}
     old := #(
@@ -359,6 +360,7 @@ typed TestCase subclass: ExecutionValueTest
       {#get, #x},
       {#sleep, 0},
       {#sleep, 0},
+      {#signal, "go", #infinity},
       {#sleep, 0}
     )
     steps := old inject: #() into: [:all :step | (all add: point) add: step]
@@ -372,6 +374,7 @@ typed TestCase subclass: ExecutionValueTest
       // The cancel may have closed it already.
       ScratchStore reasonFrom: [self engine core signal: id name: "a" payload: 2]
       ScratchStore reasonFrom: [self engine core signal: id name: "stop" payload: 3]
+      ScratchStore reasonFrom: [self engine core signal: id name: "go" payload: 4]
     ]
     ids eachWithIndex: [:id :n |
       record := self engine await: id
