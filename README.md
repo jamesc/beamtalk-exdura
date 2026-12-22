@@ -106,6 +106,16 @@ If the process crashes after step 3, the engine replays events 1-3 (skipping the
   go on after a node restart
 - **HTTP API** — start, look at, signal, query, cancel and resume workflows as JSON
 
+## Limits
+
+- **Finished workflows are kept.** Nothing deletes the history of a finished workflow, so disk
+  use grows with every workflow you run, and so does memory, a little.
+- **A start reads every history,** those of finished workflows too, so it takes longer the more
+  there are. The same happens if an internal part of the engine crashes while the node runs. No
+  workflow is lost, but until the histories are read, requests fail with `#engineNotRunning` or
+  have to wait.
+- **One node.** A data directory belongs to one engine at a time.
+
 ## Activity heartbeats
 
 A long activity can say that it is alive and store how far it
@@ -291,12 +301,16 @@ beamtalk build
 beamtalk test
 ```
 
+`bench/run.sh` runs a load test on Linux and prints its measurements. It takes about an hour, and
+`bench/run.sh tiny` a few minutes.
+
 ## Project Structure
 
 ```
 src/              Library source — engine, actors, data model
 test/             BUnit test suites
 test/fixtures/    Test-only workflows and activities
+bench/            Load test, a package of its own
 SPEC.md           Full specification
 CHANGELOG.md      What changed in each version
 AGENTS.md         Agent development guide
