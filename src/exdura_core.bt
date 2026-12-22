@@ -17,6 +17,10 @@ type CoreOptions = #{
 /// two share no process, no name and no data directory. Starting this tree
 /// is how a caller chooses the new engine.
 ///
+/// When it starts, it reads every history in the data directory, and resumes
+/// the executions that have not closed (SPEC.md §6.2). `start:` does not wait
+/// for that, but every request does until the histories are read.
+///
 /// If one of its four children crashes, all four are started again, as when
 /// the node starts: each depends on state the others hold. An execution
 /// process or an activity that crashes is not such a child, and affects
@@ -73,7 +77,8 @@ typed Supervisor subclass: ExduraCore
       withRestart: #permanent
       withArgs: #{#limit => (self args at: #limit), #tasks => (self nameOf: "Tasks")}
     executions := ExecutionSupervisor supervisionSpec withName: (self nameOf: "Executions")
-    #(registry, tasks, pool, executions)
+    // The registry comes last, because it starts executions when it starts.
+    #(tasks, pool, executions, registry)
 
   /// Start an execution, and answer its id once it is stored. See
   /// `ExecutionRegistry start:id:args:`.

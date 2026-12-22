@@ -668,8 +668,7 @@ typed Server subclass: ExecutionProcess
   /// process could tell them after a crash.
   startNextRun: closing :: ExduraEvent -> Nil =>
     self releaseChildren
-    args :: List := closing payload at: #args
-    next := self.record withArgs: args |> startOfRun
+    next := self.record startOfNextRun: closing
     (Result tryDo: [self.store startNextRun: self.workflowId events: #(next)]) match: [
       Result ok: stored -> self beginNextRun: stored;
       Result error: e -> self suspend: e message

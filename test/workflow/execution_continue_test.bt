@@ -330,8 +330,6 @@ typed TestCase subclass: ExecutionContinueTest
   /// Resume "wf-1" after a crash, and check that it goes on as one new run.
   continuesFromHere -> Nil =>
     self engine restart
-    self assert: (self engine core getExecution: "wf-1") status equals: #running
-    self resume: "wf-1"
     self results: #(nil) events: #(#TimerStarted, #TimerFired)
     self deny: (self tokenOf: "wf-1") =:= self token
     self deny: (File exists: "{self path}.new")
@@ -388,9 +386,7 @@ typed TestCase subclass: ExecutionContinueTest
       write: childId
       history: #(self startedChild: childId)
     self engine restart
-    // The child starts first, and sees the old run's record.
-    self resume: childId
-    self resume: "wf-1"
+    // The child finds that its parent is in another run.
     self assert: (self engine await: childId) error equals: "Parent workflow closed"
     self results: #(nil) events: #(#TimerStarted, #TimerFired)
 
@@ -407,7 +403,6 @@ typed TestCase subclass: ExecutionContinueTest
       write: childId
       history: #(self startedChild: childId, self continued: #({#hold, "never"}))
     self engine restart
-    self resume: childId
     self assert: (self engine await: childId) error equals: "Parent workflow closed"
     self assert: (self engine typesOf: childId) equals: #(#WorkflowStarted, #WorkflowFailed)
 
@@ -422,7 +417,6 @@ typed TestCase subclass: ExecutionContinueTest
       history: #(self startedChild: childId)
     self engine restart
     self engine core registry parentClosed: #(childId) cancelled: false!
-    self resume: childId
     self assert: (self engine await: childId) error equals: "Parent workflow closed"
 
   // The old run's history stays whole, and the swap is finished later.

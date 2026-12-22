@@ -19,8 +19,8 @@ typed Object subclass: ScratchCore
     self restart: name limit: limit dataDir: (ScratchStore freshDirectory: name)
 
   /// Start an engine on an existing data directory, and wait until it has
-  /// read the records there. It would take a file that a test adds sooner for
-  /// an old record.
+  /// read the histories there and started to resume them. It would do that
+  /// with a file that a test adds sooner, too.
   ///
   ///   ScratchCore restart: "my-test" limit: 10 dataDir: dir
   class restart: name :: String limit: limit :: Integer dataDir: dataDir :: String -> ExduraCore =>
@@ -37,10 +37,10 @@ typed Object subclass: ScratchCore
       #heartbeatWriteInterval => interval
     }
 
-  /// Start an engine, and wait until it has read the records on disk.
+  /// Start an engine, and wait until it has read the histories on disk.
   class open: options :: CoreOptions -> ExduraCore =>
     core := ExduraCore start: options
-    // The registry reads them before it answers its first call.
+    // The registry does so before it answers its first call.
     ScratchStore reasonFrom: [core getExecution: "none"]
     core
 
@@ -50,9 +50,9 @@ typed Object subclass: ScratchCore
   class storeOf: name :: String -> HistoryStore =>
     HistoryStore dataDir: "_build/bt-test-tmp/{name}"
 
-  /// Run an execution from a history that was put on disk before the engine
-  /// started, and answer its process once the engine knows of it. This stands
-  /// in for the recovery at node start.
+  /// Run an execution from a history that was put on disk after the engine
+  /// started, and answer its process once the engine knows of it. One that was
+  /// there before is resumed by the engine itself.
   ///
   ///   ScratchCore resume: "wf-1" in: core named: "my-test"
   class resume: workflowId :: String

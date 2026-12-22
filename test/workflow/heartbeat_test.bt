@@ -339,6 +339,17 @@ typed TestCase subclass: HeartbeatTest
     self tell: "a" attempt: 2 to: {#finish, 1}
     self assert: self answers equals: #(1)
 
+  testAnEngineRestartHandsTheDetailsToTheRunAgain -> Nil =>
+    self engine run: "wf-1" steps: #((self drive: #{#heartbeatTimeout => 60000}))
+    self awaitAttempt: 1 of: "a"
+    self have: "a" attempt: 1 do: {#beat, "kept"}
+    self engine await: "wf-1" event: #ActivityHeartbeat
+    self engine restart
+    self awaitAttempt: 2 of: "a"
+    self assert: (self saw: "a" attempt: 2) equals: "kept"
+    self tell: "a" attempt: 2 to: {#finish, 1}
+    self assert: self answers equals: #(1)
+
   // === Cancellation ===
   cancel -> Nil => self engine core cancel: "wf-1"
 
