@@ -259,6 +259,23 @@ typed TestCase subclass: EngineStopTest
     ScratchCore waitFor: "no process" until: [supervisor children isEmpty]
     self assert: (self engine core getExecution: "wf-1") suspended equals: nil
 
+  // What it refuses leaves no trace in it.
+  testARefusedRequestChangesNothing -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    BlockableStore block: "{(ScratchCore storeOf: self engine name) dataDir}/events/wf-1.etf"
+    (self engine processOf: "wf-1") kill
+    suspended := (self engine await: "wf-1") suspended
+    self assert: suspended notNil
+    registry := self engine core registry
+    registry stopping
+    #(1, 2) do: [:_ |
+      self assert: [self engine run: "wf-2" steps: #()] fails: {#engineNotRunning}
+      self assert: [registry getExecution: "wf-2"] fails: {#unknownExecution, "wf-2"}
+      self assert: [registry resume: "wf-1"] fails: {#engineNotRunning}
+      self assert: [registry cancelSuspended: "wf-1"] fails: {#engineNotRunning}
+      self assert: (registry getExecution: "wf-1") suspended equals: suspended
+    ]
+
   // The stopper is stopped first, with the rest of the engine still there.
   testExecutionsStopFirst -> Nil =>
     (1 to: 3) do: [:n | self engine run: "wf-{n}" steps: #({#signal, "go", #infinity})]

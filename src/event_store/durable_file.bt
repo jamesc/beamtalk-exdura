@@ -122,18 +122,6 @@ typed Object subclass: DurableFile
       modes: #(#read, #raw, #binary)
       do: [:fd :: Object | self rewrite: path from: fd staging: staging by: block]
 
-  class rewrite: path :: String
-      from: fd :: Object
-      staging: staging :: String
-      by: block :: Block(Binary, Tuple) -> Tuple =>
-    size := (self identityOf: fd of: path) size
-    bytes := self read: size from: fd of: path
-    {contents :: Binary, answer} := block value: bytes
-    file := self replace: path contents: contents staging: staging
-    (self identityOf: fd of: path) size > size
-      ifTrue: [self rewrite: path from: fd staging: staging by: block]
-      ifFalse: [{answer, file}]
-
   /// Flush a file's data to stable storage, whoever wrote it.
   ///
   ///   DurableFile sync: "data/events/wf-1.etf"
@@ -237,6 +225,18 @@ typed Object subclass: DurableFile
     self check: (File listDirectory: path) doing: "list" to: path
 
   // --- Private ---
+  class rewrite: path :: String
+      from: fd :: Object
+      staging: staging :: String
+      by: block :: Block(Binary, Tuple) -> Tuple =>
+    size := (self identityOf: fd of: path) size
+    bytes := self read: size from: fd of: path
+    {contents :: Binary, answer} := block value: bytes
+    file := self replace: path contents: contents staging: staging
+    (self identityOf: fd of: path) size > size
+      ifTrue: [self rewrite: path from: fd staging: staging by: block]
+      ifFalse: [{answer, file}]
+
   class write: contents :: Binary on: fd :: Object of: path :: String -> Nil =>
     self check: ((Erlang file) write: fd with: contents) doing: "write" to: path
     self check: ((Erlang file) sync: fd) doing: "sync" to: path
