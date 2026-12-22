@@ -7,6 +7,7 @@ exdura/
 ├── beamtalk.toml          # Package manifest and dependencies
 ├── src/                   # Source files (.bt), one class per file
 ├── test/                  # BUnit tests (TestCase subclasses)
+│   ├── property/          # Property tests (forAll:check:); `just soak` runs many random cases
 │   └── fixtures/          # Test-only workflow/activity definitions
 ├── _build/                # Build output (generated, gitignored)
 ├── Justfile               # just build / test / fmt / lint / ci

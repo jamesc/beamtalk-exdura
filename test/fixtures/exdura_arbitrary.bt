@@ -1,0 +1,190 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Arbitraries for the property tests: values that a workflow can store,
+/// events, histories, workflow ids and retry policies.
+///
+/// The simplest value of each comes first, so a failing case shrinks toward it.
+///
+/// ## Examples
+/// ```beamtalk
+/// ExduraArbitrary payload sample: 3 seed: 1
+/// ```
+typed Object subclass: ExduraArbitrary
+
+  /// The event types that do not end a run (SPEC.md §5.1).
+  ///
+  ///   ExduraArbitrary openTypes size   // => 18
+  class openTypes -> List(Symbol) =>
+    #(
+      #WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #ActivityFailed, #ActivityTimedOut,
+      #ActivityAttemptFailed, #ActivityHeartbeat, #TimerStarted, #TimerFired, #WaitStarted,
+      #WaitTimedOut, #SignalReceived, #CancelRequested, #ChildWorkflowStarted,
+      #ChildWorkflowCompleted, #ChildWorkflowFailed, #VersionMarker, #ValueRecorded
+    )
+
+  /// The event types that end a run.
+  ///
+  ///   ExduraArbitrary closingTypes size   // => 4
+  class closingTypes -> List(Symbol) =>
+    #(#WorkflowCompleted, #WorkflowFailed, #WorkflowCancelled, #WorkflowContinuedAsNew)
+
+  /// A value with no parts that survives `term_to_binary`.
+  ///
+  ///   ExduraArbitrary scalar sample: 3 seed: 1
+  class scalar -> Arbitrary(Object) =>
+    Arbitrary oneOf: {
+      Arbitrary constant: nil,
+      Arbitrary integer,
+      Arbitrary boolean,
+      Arbitrary stringMaxSize: 8,
+      Arbitrary elements: #(#ok, #error, #'', #'a b', #'é', #nil),
+      Arbitrary float,
+      Arbitrary binaryMaxSize: 8,
+      Arbitrary integer map: [:n | n * 1000000007 * 1000000007 * 1000000007]
+    }
+
+  /// A value that a workflow can store: scalars, and lists, tuples,
+  /// dictionaries, arrays and value objects of them.
+  ///
+  ///   ExduraArbitrary value sample: 3 seed: 1
+  class value -> Arbitrary(Object) =>
+    Arbitrary
+      recursive: [:inner |
+        Arbitrary oneOf: {
+          Arbitrary listOf: inner maxSize: 3,
+          Arbitrary tuple: {inner, inner},
+          Arbitrary dictionaryOf: self scalar to: inner maxSize: 3,
+          (Arbitrary listOf: inner maxSize: 3) map: [:parts :: List | parts asArray],
+          inner map: [:part | Signal name: "go" payload: part]
+        }
+      ]
+      base: self scalar
+
+  /// The payload of an event.
+  ///
+  ///   ExduraArbitrary payload sample: 3 seed: 1
+  class payload -> Arbitrary(Dictionary) =>
+    Arbitrary
+      dictionaryOf: (Arbitrary elements: #(#result, #args, #details, #commandId))
+      to: self value
+      maxSize: 3
+
+  /// An event that does not end a run, before the store numbers it.
+  ///
+  ///   ExduraArbitrary openEvent sample: 3 seed: 1
+  class openEvent -> Arbitrary(ExduraEvent) => self eventOf: self openTypes
+
+  /// An event of one of these types.
+  ///
+  ///   ExduraArbitrary eventOf: #(#TimerFired)
+  class eventOf: types :: List(Symbol) -> Arbitrary(ExduraEvent) =>
+    (Arbitrary tuple: {Arbitrary elements: types, self payload}) map: [:drawn :: Tuple |
+      {type, payload} := drawn
+      ExduraEvent new: #{#eventType => type, #payload => payload}
+    ]
+
+  /// The events of a history, of at least one and with the ids 1, 2, 3 and so
+  /// on. It may be closed.
+  ///
+  ///   ExduraArbitrary history sample: 1 seed: 1
+  class history -> Arbitrary(List(ExduraEvent)) =>
+    parts := Arbitrary tuple: {
+      Arbitrary listOf: self openEvent minSize: 1 maxSize: 5,
+      Arbitrary listOf: (self eventOf: self closingTypes) maxSize: 1,
+      Arbitrary integerFrom: 0 to: 2000000000000
+    }
+    parts map: [:drawn :: Tuple |
+      {open :: List, closing :: List, at} := drawn
+      nextId := 0
+      (open ++ closing) collect: [:event :: ExduraEvent |
+        nextId := nextId + 1
+        event withEventId: nextId |> withTimestamp: at + nextId
+      ]
+    ]
+
+  /// A string that may be a workflow id: allowed ones, some of them with the
+  /// endings that the store gives its files, child ids, and text that is not
+  /// allowed.
+  ///
+  ///   ExduraArbitrary idText sample: 3 seed: 1
+  class idText -> Arbitrary(String) =>
+    stem := (Arbitrary
+      listOf: (Arbitrary elements: #("a", "A", "b", "B", ".", "-", "_", "0", "z", "Z"))
+      minSize: 1
+      maxSize: 4
+    )
+      map: [:parts :: List | parts join]
+    endings := Arbitrary elements: #(
+      "", ".etf", ".cancelled", ".torn", ".etf.torn", ".etf.7", ".etf.7.new", ".new",
+      ".cancelled.7.new", ".cancelled.tmp"
+    )
+    child := (Arbitrary tuple: {
+      Arbitrary elements: #("0", "a", "f"),
+      Arbitrary integerFrom: 1 to: 3
+    }
+    )
+      map: [:drawn :: Tuple |
+        {digit :: String, number} := drawn
+        "{digit repeat: 32}#{number}"
+      ]
+    any := Arbitrary frequency: {
+      {
+        6,
+        (Arbitrary tuple: {stem, endings}) map: [:drawn :: Tuple |
+          {name, ending} := drawn
+          "{name}{ending}"
+        ]
+      },
+      {1, child},
+      {1, (Arbitrary integerFrom: 198 to: 202) map: [:size | "x" repeat: size]},
+      {1, Arbitrary stringMaxSize: 4}
+    }
+    any map: [:id :: String | id]
+
+  /// Two of `idText`. Often the second is the first with the case of its
+  /// letters changed, or with something added.
+  ///
+  ///   ExduraArbitrary idPair sample: 3 seed: 1
+  class idPair -> Arbitrary(Tuple) =>
+    self idText bind: [:id :: String |
+      other := Arbitrary oneOf: {
+        self idText,
+        Arbitrary elements: #(
+          id uppercase,
+          id lowercase,
+          id capitalize,
+          id replaceAll: "." with: "x"
+        ),
+        (Arbitrary elements: #(".", ".etf", ".torn", "a")) map: [:more | "{id}{more}"]
+      }
+      other map: [:second | {id, second}]
+    ]
+
+  /// The `#retryPolicy` of an activity, as a workflow gives it.
+  ///
+  ///   ExduraArbitrary retryPolicy sample: 3 seed: 1
+  class retryPolicy -> Arbitrary(Dictionary) =>
+    coefficient := Arbitrary oneOf: {
+      Arbitrary elements: #(2.0, 1.0, 1.5, 1.1, 3, 10.0, 0.5, 0, 1),
+      (Arbitrary integerFrom: 0 to: 500) map: [:n | n / 100]
+    }
+    parts := Arbitrary tuple: {
+      self optional: #initialInterval from: (Arbitrary integerFrom: 0 to: 100000),
+      self optional: #backoffCoefficient from: coefficient,
+      self optional: #maximumInterval from: (Arbitrary integerFrom: 0 to: 10000000),
+      self optional: #maximumAttempts from: (Arbitrary integerFrom: 1 to: 50),
+      self
+        optional: #nonRetryableErrors
+        from: (Arbitrary listOf: (Arbitrary elements: #(#Boom, "Boom", "Other")) maxSize: 2)
+    }
+    parts map: [:drawn :: Tuple |
+      (#(0, 1, 2, 3, 4) collect: [:n | drawn at: n + 1])
+        inject: #{}
+        into: [:all :: Dictionary :part :: Dictionary | all merge: part]
+    ]
+
+  /// `#{}`, or a dictionary with only this key.
+  class optional: key :: Symbol from: values :: Arbitrary(Object) -> Arbitrary(Dictionary) =>
+    (Arbitrary oneOf: {Arbitrary constant: #{}, values map: [:value | #{} at: key put: value]})
+      map: [:entry :: Dictionary | entry]

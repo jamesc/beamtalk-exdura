@@ -12,6 +12,10 @@ build:
 test:
     beamtalk test --warnings-as-errors
 
+# Run many random cases of the property tests, as the nightly soak does
+soak cases="5000":
+    beamtalk test test/property --property-seed random --property-cases {{cases}} --property-timeout-cap 900
+
 # Check formatting
 fmt:
     beamtalk fmt-check

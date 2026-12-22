@@ -1,0 +1,55 @@
+# Copyright 2026 exdura authors
+# SPDX-License-Identifier: Apache-2.0
+
+# The property tests of test/property with many random cases. A pull request
+# runs few, and always the same ones (ci.yml). The log starts with the seed, and
+# a failure prints the smallest failing case and a token that replays it:
+#
+#   beamtalk test --property-replay TOKEN
+
+name: Property soak
+
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: The base seed, a number or "random"
+        default: random
+      cases:
+        description: Cases for each property
+        default: '5000'
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    name: Erlang/OTP ${{ matrix.otp }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        otp: ['28', '29']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Erlang/OTP
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp }}
+
+      # --edge as in ci.yml.
+      - name: Install beamtalk
+        run: |
+          curl -fsSL https://beamtalk.dev/install.sh | sudo sh -s -- --edge --prefix /usr/local
+          beamtalk --version
+
+      - name: Properties
+        env:
+          BEAMTALK_PROPERTY_SEED: ${{ inputs.seed || 'random' }}
+          BEAMTALK_PROPERTY_CASES: ${{ inputs.cases || '5000' }}
+        run: beamtalk test test/property --property-timeout-cap 900

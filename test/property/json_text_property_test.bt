@@ -1,0 +1,89 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Laws of `JsonText`: it writes valid JSON for any value, and leaves what JSON
+/// can represent as it is.
+typed TestCase subclass: JsonTextPropertyTest
+
+  class propertyCases -> Dictionary =>
+    #{#testAnyValueIsValidJson => 300, #testAValueOfJsonComesBack => 300}
+
+  /// Values that JSON has no form for, among them some that raise.
+  oddScalar -> Arbitrary(Object) =>
+    Arbitrary elements: #(
+      {},
+      {#ok, 1},
+      [1],
+      [:x :: Integer | x],
+      String,
+      #'é',
+      <<255:8>>,
+      <<1:3>>,
+      -0.0,
+      1.0e300,
+      OddJson kind: #tuple,
+      OddJson kind: #itself,
+      OddJson kind: #raises,
+      #(1, 2) asSet,
+      (Erlang erlang) self,
+      (Erlang erlang) make_ref,
+      Result ok: {1},
+      Result error: #bad,
+      1 to: 3,
+      DateTime year: 2026 month: 12 day: 22
+    )
+
+  /// Any value, with odd ones at any depth and as keys.
+  anyValue -> Arbitrary(Object) =>
+    leaf := Arbitrary oneOf: {ExduraArbitrary scalar, self oddScalar}
+    Arbitrary
+      recursive: [:inner |
+        Arbitrary oneOf: {
+          Arbitrary listOf: inner maxSize: 4,
+          Arbitrary dictionaryOf: leaf to: inner maxSize: 4,
+          Arbitrary tuple: {inner, inner},
+          (Arbitrary listOf: inner maxSize: 3) map: [:parts :: List | parts asArray],
+          inner map: [:part | Signal name: "go" payload: part]
+        }
+      ]
+      base: leaf
+
+  testAnyValueIsValidJson -> Nil =>
+    self
+      forAll: self anyValue
+      check: [:value |
+        text := JsonText from: value
+        self assert: text class equals: String
+        self assert: (Json parse: text) isOk
+        // What stands beside a value stays as it is.
+        (Json parse: (JsonText from: #("before", value, 7))) match: [
+          Result ok: read :: List -> [
+            self assert: read size equals: 3
+            self assert: {read first, read last} equals: {"before", 7}
+          ] value;
+          _ -> self fail: "not a list"
+        ]
+      ]
+
+  /// Values that JSON has a form for, and that it reads back as they were.
+  jsonValue -> Arbitrary(Object) =>
+    Arbitrary
+      recursive: [:inner |
+        Arbitrary oneOf: {
+          Arbitrary listOf: inner maxSize: 4,
+          Arbitrary dictionaryOf: (Arbitrary stringMaxSize: 4) to: inner maxSize: 4
+        }
+      ]
+      base: (Arbitrary oneOf: {
+        Arbitrary constant: nil,
+        Arbitrary integer,
+        Arbitrary boolean,
+        Arbitrary string,
+        Arbitrary float
+      }
+      )
+
+  testAValueOfJsonComesBack -> Nil =>
+    self
+      forAll: self jsonValue
+      check: [:value | self assert: (Json parse: (JsonText from: value)) unwrap equals: value]

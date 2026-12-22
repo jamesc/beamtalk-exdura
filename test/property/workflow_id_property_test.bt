@@ -1,0 +1,88 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Laws of workflow ids and the files they name (SPEC.md §4.7), for pairs of
+/// ids that are often almost the same.
+typed TestCase subclass: WorkflowIdPropertyTest
+  field: dir :: String = ""
+
+  class propertyCases -> Dictionary =>
+    #{#testTwoIdsNeverShareAFile => 60, #testAnIdIsRefusedForItsTextOrItsCase => 100}
+
+  // Each case makes a few files, and waits for the disk.
+  class propertyCaseLimits -> Dictionary =>
+    #{#testTwoIdsNeverShareAFile => 10000, #testAnIdIsRefusedForItsTextOrItsCase => 10000}
+
+  setUp -> Self =>
+    self.dir := ScratchStore freshDirectory: "workflow-id-property"
+    self
+
+  freshStore -> HistoryStore =>
+    (File isDirectory: self.dir) ifTrue: [(File deleteAll: self.dir) unwrap]
+    ScratchStore openIn: self.dir
+
+  names -> List(String) => (File listDirectory: "{self.dir}/events") unwrap sort
+
+  /// The rule for a caller's id, stated without the engine's pattern.
+  isAllowed: id :: String -> Boolean =>
+    bytes := (Binary fromIolist: id) toBytes
+    safe := bytes allSatisfy: [:byte :: Integer |
+      (byte between: 48 and: 57) or: [
+        (byte between: 65 and: 90)
+          or: [(byte between: 97 and: 122) or: [#(45, 46, 95) includes: byte]]
+      ]
+    ]
+    safe and: [(bytes size between: 1 and: 200) and: [bytes first =/= 46]]
+
+  /// Every file that the store can make for an id: a history, a torn end, a
+  /// marker, and one of each that waits for its rename.
+  makeAllFilesOf: id :: String in: store :: HistoryStore -> List(String) =>
+    before := self names
+    history := "{self.dir}/events/{id}.etf"
+    store append: id after: 0 events: #(ScratchStore started: id)
+    whole := (File readBinary: history) unwrap
+    (File writeBinary: history contents: <<whole/binary, 0:8>>) unwrap
+    store takeOver: id
+    store markCancelled: (ExecutionRecord new: #{#workflowId => id})
+    #("etf", "etf.torn", "cancelled")
+      do: [:kind | (File writeAll: "{self.dir}/events/{id}.{kind}.7.new" contents: "x") unwrap]
+    self names reject: [:name | before includes: name]
+
+  testTwoIdsNeverShareAFile -> Nil =>
+    self
+      forAll: ExduraArbitrary idPair
+      check: [:pair :: Tuple |
+        {one :: String, two :: String} := pair
+        self assume: one =/= two
+        self assume: (WorkflowId isAnyId: one)
+        self assume: (WorkflowId isAnyId: two)
+        // The store refuses the second of these. See the next test.
+        self assume: (WorkflowId caseKey: one) =/= (WorkflowId caseKey: two)
+        store := self freshStore
+        ones := self makeAllFilesOf: one in: store
+        twos := self makeAllFilesOf: two in: store
+        // All six are new each time, so none was there under the other id.
+        self assert: ones size equals: 6
+        self assert: twos size equals: 6
+        self assert: store workflowIds equals: #(one, two) sort
+        // Deleting what a dead process left does not touch the other's.
+        store deleteLeftoversOf: one
+        self assert: (twos allSatisfy: [:name | self names includes: name])
+        self assert: self names size equals: 9
+      ]
+
+  testAnIdIsRefusedForItsTextOrItsCase -> Nil =>
+    self
+      forAll: ExduraArbitrary idPair
+      check: [:pair :: Tuple |
+        {one :: String, two :: String} := pair
+        self assert: (WorkflowId isCallerId: one) equals: (self isAllowed: one)
+        self assert: (WorkflowId isCallerId: two) equals: (self isAllowed: two)
+        self assume: (WorkflowId isAnyId: one)
+        store := self freshStore
+        store append: one after: 0 events: #(ScratchStore started: one)
+        expected := (self isAllowed: two)
+          ifFalse: [{#invalidWorkflowId, two}]
+          ifTrue: [one lowercase =:= two lowercase ifTrue: [{#executionExists, one}] ifFalse: [nil]]
+        self assert: (ScratchStore reasonFrom: [store requireUnusedId: two]) equals: expected
+      ]
