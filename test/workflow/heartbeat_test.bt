@@ -376,6 +376,28 @@ typed TestCase subclass: HeartbeatTest
     self tell: "a" attempt: 2 to: {#finish, 1}
     self assert: self answers equals: #(1)
 
+  // The supervisor of the executions is held, so that the activity outlives the
+  // pool for as long as the test needs.
+  testAHeartbeatAfterThePoolHasDiedDoesNotFailTheActivity -> Nil =>
+    self engine run: "wf-1" steps: #((self drive: #{}))
+    self awaitAttempt: 1 of: "a"
+    executions :: Pid := (Erlang erlang) whereis: #heartbeatTestExecutions
+    pool :: Pid := (Erlang erlang) whereis: #heartbeatTestPool
+    (Erlang erlang) suspend_process: executions
+    [
+      pool kill
+      ScratchCore waitFor: "the pool to be gone" until: [pool isAlive not]
+      self have: "a" attempt: 1 do: #beat
+    ] ensure: [(Erlang erlang) resume_process: executions]
+    self awaitAttempt: 2 of: "a"
+    self tell: "a" attempt: 2 to: {#finish, 1}
+    self
+      assert: self answers
+      equals: #(1)
+    self
+      assert: (self typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #WorkflowCompleted)
+
   // === Cancellation ===
   cancel -> Nil => self engine core cancel: "wf-1"
 

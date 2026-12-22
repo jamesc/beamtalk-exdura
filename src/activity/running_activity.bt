@@ -35,6 +35,12 @@ typed Value subclass: RunningActivity
 
   /// Whether this attempt is asked to stop.
   ///
+  /// It is not if the table is gone. The pool has died then, and the engine is
+  /// about to end this process and to run the attempt again. An error here
+  /// would count as one of the activity.
+  ///
   ///   attempt isCancelled   // => false
   isCancelled -> Boolean =>
-    (Ets named: self.cancellations) includesKey: self.token
+    [(Ets named: self.cancellations) includesKey: self.token]
+      on: Error
+      do: [:e | (Ets exists: self.cancellations) ifTrue: [e signal] ifFalse: [false]]
