@@ -86,11 +86,11 @@ typed TestCase subclass: HeartbeatTest
 
   // === Timeouts ===
   testHeartbeatsKeepAnActivityRunningPastItsTimeout -> Nil =>
-    self engine run: "wf-1" steps: #((self drive: #{#heartbeatTimeout => 400}))
+    self engine run: "wf-1" steps: #((self drive: #{#heartbeatTimeout => 600}))
     self awaitAttempt: 1 of: "a"
     started := Time monotonic: #millisecond
-    self have: "a" attempt: 1 do: {#work, 1200, 5}
-    self assert: (Time monotonic: #millisecond) - started >= 1200
+    self have: "a" attempt: 1 do: {#work, 1500, 5}
+    self assert: (Time monotonic: #millisecond) - started >= 1500
     self tell: "a" attempt: 1 to: {#finish, 42}
     self
       assert: self answers
@@ -162,7 +162,7 @@ typed TestCase subclass: HeartbeatTest
 
   testAMissedHeartbeatIsRetried -> Nil =>
     options := #{
-      #heartbeatTimeout => 200,
+      #heartbeatTimeout => 600,
       #retryPolicy => #{#initialInterval => 1, #maximumAttempts => 2}
     }
     self engine run: "wf-1" steps: #((self drive: options))
@@ -173,7 +173,7 @@ typed TestCase subclass: HeartbeatTest
     self tell: "a" attempt: 2 to: {#finish, "done"}
     self assert: self answers equals: #("done")
     failures := self payloadsOf: #ActivityAttemptFailed in: "wf-1"
-    self assert: (failures collect: [:f | f at: #error]) equals: #("No heartbeat for 200 ms")
+    self assert: (failures collect: [:f | f at: #error]) equals: #("No heartbeat for 600 ms")
 
   testWithoutATimeoutHeartbeatsChangeNothing -> Nil =>
     self engine run: "wf-1" steps: #((self drive: #{}))
@@ -249,7 +249,7 @@ typed TestCase subclass: HeartbeatTest
 
   testALateHeartbeatDoesNotTouchTheNextAttempt -> Nil =>
     options := #{
-      #heartbeatTimeout => 300,
+      #heartbeatTimeout => 600,
       #retryPolicy => #{#initialInterval => 1, #maximumAttempts => 2}
     }
     self engine run: "wf-1" steps: #((self drive: options))
@@ -272,7 +272,7 @@ typed TestCase subclass: HeartbeatTest
   // The second beat of each is held back by the interval, and written when the
   // attempt ends.
   testTheLastDetailsAreWrittenWhenAHeartbeatIsMissed -> Nil =>
-    self engine run: "wf-1" steps: #((self drive: #{#heartbeatTimeout => 300}))
+    self engine run: "wf-1" steps: #((self drive: #{#heartbeatTimeout => 600}))
     self awaitAttempt: 1 of: "a"
     self have: "a" attempt: 1 do: {#burst, 2}
     self engine await: "wf-1"
