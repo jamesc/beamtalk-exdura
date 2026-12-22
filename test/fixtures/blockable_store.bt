@@ -1,0 +1,29 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A store that a test can keep from writing a new file over a history or a
+/// marker. The name of that file is not known before, so the test cannot take
+/// it. `block:` takes the name `<file>.new`, which this store then uses.
+///
+/// ## Examples
+/// ```beamtalk
+/// BlockableStore block: "{dir}/events/wf-1.etf"
+/// store takeOver: "wf-1"   // raises, with reason {#io, path, #eisdir}
+/// ```
+typed HistoryStore subclass: BlockableStore
+
+  /// Keep every `BlockableStore` from replacing `path`.
+  ///
+  ///   BlockableStore block: "{dir}/events/wf-1.etf"
+  class block: path :: String -> Nil =>
+    // Not empty, so that it cannot be deleted like a file.
+    (File mkdirAll: "{path}.new/in") unwrap
+
+  /// End what `block:` began.
+  ///
+  ///   BlockableStore unblock: "{dir}/events/wf-1.etf"
+  class unblock: path :: String -> Nil => (File deleteAll: "{path}.new") unwrap
+
+  stagingFor: path :: String -> String =>
+    blocked := "{path}.new"
+    (File isDirectory: blocked) ifTrue: [blocked] ifFalse: [super stagingFor: path]

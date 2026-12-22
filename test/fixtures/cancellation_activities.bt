@@ -10,7 +10,10 @@
 /// ```
 Activity subclass: CancellationActivities
 
-  /// Simulate a long-running task that takes 5 seconds.
+  /// Simulate a long-running task that takes 3 seconds.
+  ///
+  /// The v0.2.0 engine runs it in its own process, so a call to the engine waits
+  /// for it. That must take clearly less than the 5 seconds a call may last.
   ///
   /// ## Examples
   /// ```beamtalk
@@ -19,7 +22,7 @@ Activity subclass: CancellationActivities
   /// ```
   class longTask: args :: List -> Dictionary =>
     data := args at: 1
-    Timer sleep: 5000
+    Timer sleep: 3000
     #{#status => "completed", #data => data}
 
   /// Simulate a quick task that completes immediately.

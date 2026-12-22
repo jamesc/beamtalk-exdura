@@ -46,7 +46,7 @@ typed TestCase subclass: HistoryRepairTest
         equals: length
 
       self
-        assert: (self.store repair: "wf-1")
+        assert: (self.store takeOver: "wf-1")
         equals: (events take: 2)
       self
         assert: (self bytesAt: self path)
@@ -60,7 +60,7 @@ typed TestCase subclass: HistoryRepairTest
     events := self threeEvents
     whole := self bytesAt: self path
     self put: (whole part: 0 size: whole size - 1)
-    self.store repair: "wf-1"
+    self.store takeOver: "wf-1"
     more := self.store
       append: "wf-1"
       after: 2
@@ -71,17 +71,17 @@ typed TestCase subclass: HistoryRepairTest
     self threeEvents
     whole := self bytesAt: self path
     self put: <<whole/binary, "abc">>
-    self.store repair: "wf-1"
+    self.store takeOver: "wf-1"
     self put: <<whole/binary, "de">>
-    self.store repair: "wf-1"
+    self.store takeOver: "wf-1"
     self assert: (self bytesAt: self path ++ ".torn") equals: (Binary fromIolist: "abcde")
 
   testRepairOfAWholeHistoryChangesNothing -> Nil =>
     events := self threeEvents
     before := ScratchStore contentsUnder: self.dir
-    self assert: (self.store repair: "wf-1") equals: events
+    self assert: (self.store takeOver: "wf-1") equals: events
     self assert: (ScratchStore contentsUnder: self.dir) equals: before
-    self assert: (self.store repair: "wf-2") isEmpty
+    self assert: (self.store takeOver: "wf-2") isEmpty
     self assert: (ScratchStore contentsUnder: self.dir) equals: before
 
   testAFirstAppendCutShortLeavesNoExecution -> Nil =>
@@ -90,7 +90,7 @@ typed TestCase subclass: HistoryRepairTest
     self put: (whole part: 0 size: 20)
     // Only an empty file may go; this one still has bytes in it.
     self deny: (self.store deleteEmpty: "wf-1")
-    self assert: (self.store repair: "wf-1") isEmpty
+    self assert: (self.store takeOver: "wf-1") isEmpty
     self assert: (self.store deleteEmpty: "wf-1")
     self deny: (self.store hasExecution: "wf-1")
     self deny: (File exists: self path)
@@ -115,7 +115,7 @@ typed TestCase subclass: HistoryRepairTest
       #formatter => {#logger_formatter, #{#single_line => true}}
     }
     ((Erlang logger) add_handler: #historyRepairTest module: #logger_std_h config: config) unwrap
-    self.store repair: "wf-1"
+    self.store takeOver: "wf-1"
     (Erlang logger_std_h) filesync: #historyRepairTest
     (Erlang logger) remove_handler: #historyRepairTest
     logged := (File readAll: log) unwrap
@@ -127,7 +127,7 @@ typed TestCase subclass: HistoryRepairTest
     before := ScratchStore contentsUnder: self.dir
     reason := {#damaged, "wf-1", offset}
     self assert: (ScratchStore reasonFrom: [self.store read: "wf-1"]) equals: reason
-    self assert: (ScratchStore reasonFrom: [self.store repair: "wf-1"]) equals: reason
+    self assert: (ScratchStore reasonFrom: [self.store takeOver: "wf-1"]) equals: reason
     self assert: (ScratchStore reasonFrom: [self.store recordFor: "wf-1"]) equals: reason
     self assert: (self.store hasHistory: "wf-1")
     self assert: (ScratchStore contentsUnder: self.dir) equals: before

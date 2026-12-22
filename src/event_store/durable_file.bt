@@ -9,20 +9,17 @@
 /// and nothing is retried: a second fsync can report success for data the
 /// kernel already dropped.
 ///
+/// A process that is killed inside a file operation is dead at once, but the
+/// operation goes on, and nothing tells when it ends. So a write to an open
+/// file, and an open, can still happen after the death of the caller. A
+/// rename or a delete cannot once `settle` has answered.
+///
 /// ## Examples
 /// ```beamtalk
-/// DurableFile create: "data/events/wf-1.etf" contents: frames
-/// DurableFile append: "data/events/wf-1.etf" contents: moreFrames
+/// DurableFile append: "data/events/wf-1.etf" contents: frames
+/// DurableFile contentsOf: "data/events/wf-1.etf"
 /// ```
 typed Object subclass: DurableFile
-
-  /// Create `path` with `contents`. Raises, with posix `#eexist`, if the
-  /// file is already there.
-  ///
-  ///   DurableFile create: "data/events/wf-1.etf" contents: frames
-  class create: path :: String contents: contents :: Binary -> Nil =>
-    self write: contents to: path modes: #(#write, #exclusive, #raw, #binary)
-    self syncDirectory: (self directoryOf: path)
 
   /// Add `contents` to the end of `path`. Creates the file if it is
   /// missing, without syncing its directory; a caller that may be creating
@@ -34,26 +31,23 @@ typed Object subclass: DurableFile
 
   /// Replace `path` with `contents` atomically, through the temporary file
   /// `staging` in the same directory. A crash leaves the old file or the
-  /// new one, never a mixture.
+  /// new one, never a mixture. If this raises, `staging` is gone.
+  ///
+  /// `path` names another file afterwards. A process that opened it before,
+  /// dead or alive, can no longer change what `path` holds.
   ///
   ///   DurableFile replace: "data/FORMAT" contents: bytes staging: "data/FORMAT.tmp"
   class replace: path :: String contents: contents :: Binary staging: staging :: String -> Nil =>
-    self write: contents to: staging modes: #(#write, #raw, #binary)
-    self check: (File rename: staging to: path) doing: "rename" to: path
-    self syncDirectory: (self directoryOf: path)
-
-  /// Cut `path` to its first `size` bytes.
-  ///
-  ///   DurableFile truncate: "data/events/wf-1.etf" to: 120
-  class truncate: path :: String to: size :: Integer -> Nil =>
-    self
-      withOpen: path
-      modes: #(#read, #write, #raw, #binary)
-      do: [:fd :: Object |
-        self check: ((Erlang file) position: fd location: size) doing: "seek" to: path
-        self check: ((Erlang file) truncate: fd) doing: "truncate" to: path
-        self check: ((Erlang file) sync: fd) doing: "sync" to: path
+    [
+      self write: contents to: staging modes: #(#write, #raw, #binary)
+      self check: (File rename: staging to: path) doing: "rename" to: path
+    ]
+      on: Error
+      do: [:e |
+        File delete: staging
+        e pass
       ]
+    self syncDirectory: (self directoryOf: path)
 
   /// Flush a file's data to stable storage, whoever wrote it.
   ///
@@ -70,6 +64,17 @@ typed Object subclass: DurableFile
   class delete: path :: String -> Nil =>
     self check: (File delete: path) doing: "delete" to: path
     self syncDirectory: (self directoryOf: path)
+
+  /// Wait until no process that has died can still rename or delete a file.
+  ///
+  /// OTP's file server does the renames and deletes of the whole node, one at
+  /// a time in the order they were asked for. The working directory is asked
+  /// of it only to get to the end of that queue.
+  ///
+  ///   DurableFile settle
+  class settle -> Nil =>
+    File cwd
+    nil
 
   /// Flush a directory, so files created, renamed or deleted in it stay
   /// that way. Windows cannot open a directory, and has no equivalent.

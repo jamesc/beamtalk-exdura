@@ -37,9 +37,16 @@ typed Object subclass: ScratchCore
       #heartbeatWriteInterval => interval
     }
 
-  /// Start an engine, and wait until it has read the histories on disk.
+  /// Start an engine, and wait until it has read the histories on disk. Its
+  /// store is a `BlockableStore`.
   class open: options :: CoreOptions -> ExduraCore =>
-    core := ExduraCore start: options
+    HistoryStore openAt: (options at: #dataDir)
+    core := ExduraCore spawnWith: #{
+      #store => (BlockableStore new: #{#dataDir => (options at: #dataDir)}),
+      #limit => (options at: #maxConcurrentActivities ifAbsent: [10]),
+      #heartbeatWriteInterval => (options at: #heartbeatWriteInterval ifAbsent: [5000]),
+      #name => (options at: #name ifAbsent: [#exduraCore])
+    }
     // The registry does so before it answers its first call.
     ScratchStore reasonFrom: [core getExecution: "none"]
     core

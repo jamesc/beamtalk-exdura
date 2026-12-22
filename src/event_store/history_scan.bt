@@ -9,8 +9,8 @@
 /// - `#complete`: nothing, the file ends with a frame.
 /// - `#torn`: a frame the file ends inside. An append was cut short, and was
 ///   never acknowledged.
-/// - `#damaged`: a frame that is there but cannot be read, for the reason
-///   in `problem`. The events must not be used.
+/// - `#damaged`: a frame that is there but cannot be read, or whose event does
+///   not have the next id, for the reason in `problem`. The events must not be used.
 ///
 /// ## Examples
 /// ```beamtalk

@@ -421,13 +421,15 @@ typed TestCase subclass: ExecutionContinueTest
 
   // The old run's history stays whole, and the swap is finished later.
   testASwapThatFailsSuspends -> Nil =>
-    (File mkdir: "{self path}.new") unwrap
-    self engine run: "wf-1" steps: #({#again, #({#sleep, 1})})
+    self engine run: "wf-1" steps: #({#hold, "h"}, {#again, #({#sleep, 1})})
+    self engine awaitHold: "h"
+    BlockableStore block: self path
+    self engine release: "h"
     record := self engine await: "wf-1"
     self assert: record status equals: #running
     self assert: record suspended notNil
     self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted, #WorkflowContinuedAsNew)
-    (File deleteAll: "{self path}.new") unwrap
+    BlockableStore unblock: self path
     self continuesFromHere
 
   // The process is killed at any moment, around the swaps too.
