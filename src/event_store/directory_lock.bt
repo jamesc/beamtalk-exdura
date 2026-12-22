@@ -26,6 +26,9 @@ type LockProbe = Tuple | #dead | #gone
 /// The socket is a file in the directory, so it does not matter by which path
 /// an engine gets there. It also works between containers on one machine.
 ///
+/// Whoever gets the directory creates the files of a `HistoryStore` there, if it
+/// is new. An engine that is refused changes nothing.
+///
 /// This is the first part of an engine to start and the last to stop. If the
 /// supervisor above it was killed, it waits until the executions and the
 /// activities have ended. The socket belongs to this process, which runs no code
@@ -39,6 +42,10 @@ type LockProbe = Tuple | #dead | #gone
 /// - A directory that two operating systems share on one machine, such as a Mac
 ///   and a Linux container on it. Each takes the other's engine for dead.
 /// - A directory whose `lock` somebody deletes while an engine runs.
+/// - The moment after this process alone was killed, until the engine has
+///   stopped its other parts. An engine in another operating system process can
+///   get the directory then. It takes the histories over, so the old executions
+///   can no longer write, but an activity that they run may run a second time.
 /// - On macOS, an engine whose operating system process was stopped with
 ///   `SIGSTOP`, once more than a hundred others have tried to start. macOS then
 ///   refuses connections as if nobody listened. On Linux it keeps the directory.
@@ -188,7 +195,8 @@ typed Server subclass: DirectoryLock
       in: dataDir :: String
       do: block :: Block(Dictionary, R) -> R =>
     path := self pathOf: name in: dataDir
-    path size <= self longestPath ifTrue: [^block value: (self addressOf: path)]
+    (Binary fromIolist: path) size <= self longestPath
+      ifTrue: [^block value: (self addressOf: path)]
     target := (File absolutePath: "{dataDir}/lock") unwrap
     private := "{File tempDirectory}/exdura-{self freshName}"
     link := "{private}/l"
@@ -222,15 +230,9 @@ typed Server subclass: DirectoryLock
       reason: {#io, path, posix}
 
   initialize -> Nil =>
-    System osFamily =:= "win32" ifTrue: [
-      Logger
-        warning: "exdura: Windows cannot lock {self.dataDir}; make sure that no other engine uses it"
-        metadata: #{#dataDir => self.dataDir}
-      ^nil
-    ]
-    DurableFile makeDirectory: "{self.dataDir}/lock"
-    self take
-    self acceptWaiting
+    System osFamily =:= "win32" ifTrue: [self warnOfWindows] ifFalse: [self lockDirectory]
+    HistoryStore openAt: self.dataDir
+    nil
 
   /// A connection has come, or the time to try again after a failure.
   handleInfo: message :: Object -> Nil =>
@@ -250,6 +252,15 @@ typed Server subclass: DirectoryLock
     nil
 
   // --- Private: taking the directory ---
+  warnOfWindows -> Nil =>
+    Logger
+      warning: "exdura: Windows cannot lock {self.dataDir}; make sure that no other engine uses it"
+      metadata: #{#dataDir => self.dataDir}
+
+  lockDirectory -> Nil =>
+    DurableFile makeDirectory: "{self.dataDir}/lock"
+    self take
+    self acceptWaiting
 
   /// Take the next number, or raise an `EventStoreError` with reason
   /// `{#directoryInUse, dataDir, holder}`.

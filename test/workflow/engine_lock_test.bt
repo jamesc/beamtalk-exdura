@@ -72,6 +72,31 @@ typed TestCase subclass: EngineLockTest
     second := self start: #engineLockTestB
     self assert: (second getExecution: "wf-1") result equals: #(1)
 
+  testARefusedEngineChangesNothing -> Nil =>
+    self start: #engineLockTestA
+    format := self.dir ++ "/FORMAT"
+    (File delete: format) unwrap
+    self refusalOf: #engineLockTestB in: self.dir
+    self deny: (File exists: format)
+
+  // Each of them would create what a data directory needs.
+  testOneOfManyEnginesGetsANewDirectory -> Nil =>
+    names := #(#engineLockTestA, #engineLockTestB, #engineLockTestC, #engineLockTestD)
+    (1 to: 5) do: [:round |
+      dir := "{self.dir}/{round}"
+      starts := names
+        collect: [:name | [ScratchStore reasonFrom: [self start: "{name}{round}" asAtom in: dir]]]
+      reasons := Parallel all: starts |> collect: [:done | done unwrap]
+      refused := reasons select: [:reason |
+        reason match: [
+          {#directoryInUse, _, _} -> true;
+          _ -> false
+        ]
+      ]
+      self assert: refused size equals: 3
+      self assert: (reasons includes: nil)
+    ]
+
   testAnEngineThatCannotLockDoesNotStart -> Nil =>
     (File mkdirAll: self.dir) unwrap
     path := self.dir ++ "/lock"

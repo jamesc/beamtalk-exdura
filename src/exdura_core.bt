@@ -62,9 +62,11 @@ typed Supervisor subclass: ExduraCore
     ((interval isKindOf: Integer) and: [interval >= 0])
       ifFalse: [self error: "#heartbeatWriteInterval must be an Integer, 0 or more"]
     dataDir := options at: #dataDir
+    // The lock creates the files, once no other engine can.
+    HistoryStore check: dataDir
     arguments := #{
       #heartbeatWriteInterval => interval,
-      #store => (HistoryStore openAt: dataDir),
+      #store => (HistoryStore dataDir: dataDir),
       #limit => limit,
       #name => (options at: #name ifAbsent: [#exduraCore])
     }
