@@ -1,0 +1,29 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Arithmetic and formats for the tables of the load test.
+///
+/// ## Examples
+/// ```beamtalk
+/// LoadFigures ms: 1234   // => "1.23"
+/// ```
+typed Object subclass: LoadFigures
+
+  /// The value that `percent` of the values do not exceed.
+  class percentile: percent :: Integer of: values :: List(Integer) -> Integer =>
+    values isEmpty ifTrue: [^0]
+    sorted := values sort
+    sorted at: ((sorted size - 1) * percent div: 100) + 1
+
+  /// Microseconds as milliseconds with two decimals.
+  class ms: us :: Number -> String => self fixed: us / 1000
+
+  /// A number with two decimals.
+  class fixed: number :: Number -> String =>
+    float :: Float := number * 1.0
+    digits :: Binary := (Erlang erlang) float_to_binary: float with: #({#decimals, 2})
+    digits asString unwrap
+
+  class average: values :: List(Integer) -> Number =>
+    values isEmpty ifTrue: [^0]
+    (values inject: 0 into: [:sum :each | sum + each]) / values size

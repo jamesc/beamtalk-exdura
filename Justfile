@@ -16,6 +16,10 @@ test:
 soak cases="5000":
     beamtalk test test/property --property-seed random --property-cases {{cases}} --property-timeout-cap 900
 
+# Run the load test, or only some parts of it. See bench/run.sh
+bench *parts:
+    bench/run.sh {{parts}}
+
 # Check formatting
 fmt:
     beamtalk fmt-check

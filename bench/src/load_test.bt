@@ -1,0 +1,435 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The parts of the load test. `run.sh` runs each in a node of its own, prints
+/// the headers of the tables, and kills nodes between the parts that need it.
+///
+/// Each method prints rows of a Markdown table, and `# ...` lines with remarks.
+///
+/// ## Examples
+/// ```
+/// beamtalk run --optimize LoadTest main: throughput /tmp/bench 100 5 10
+/// ```
+typed Object subclass: LoadTest
+
+  class main: args :: List(String) -> Nil =>
+    part := args first
+    dir := args at: 2
+    numbers := (args drop: 2) collect: [:each | each asInteger]
+    part match: [
+      "machine" -> self machine: dir;
+      "throughput" -> self throughputIn: dir with: numbers;
+      "growth" -> self growthIn: dir with: numbers;
+      "waiting" -> self waitingIn: dir with: numbers;
+      "fill" -> self fillIn: dir with: numbers;
+      "recover" -> self recoverIn: dir with: numbers;
+      "history" -> self historyIn: dir with: numbers;
+      "mixed" -> MixedLoad runIn: dir with: numbers;
+      "limit" -> self limitIn: dir with: numbers;
+      "after" -> self afterLimitIn: dir with: numbers;
+      _ -> self error: "Unknown part {part}"
+    ]
+    nil
+
+  class connect: dir :: String -> ExduraClient =>
+    ExduraClient connect: #{#dataDir => "{dir}/data", #maxConcurrentActivities => 100}
+
+  class start: id :: String job: job :: Object with: client :: ExduraClient -> WorkflowHandle =>
+    client start: LoadWorkflow id: id args: #(job) taskQueue: "default" options: #{}
+
+  class now -> Integer => Time monotonic: #microsecond
+
+  class print: line :: String -> Nil => Console printLine: line
+
+  class row: cells :: List -> Nil =>
+    text := cells inject: "|" into: [:all :: String :cell :: Object | "{all} {cell} |"]
+    self print: text
+
+  /// Evaluate `work` in `count` processes, each with its number, and raise the
+  /// first error.
+  class inParallel: count :: Integer do: work :: Block(Integer, Object) -> List(Object) =>
+    blocks := (1 to: count) asList collect: [:number :: Integer | [work value: number]]
+    (Parallel all: blocks) collect: [:result | result unwrap]
+
+  // === Machine ===
+
+  /// The versions, and how long an append with fsync takes on this disk.
+  class machine: dir :: String -> Nil =>
+    path := "{dir}/fsync"
+    file := ((Erlang file) open: path with: #(#append, #raw, #binary)) unwrap
+    bytes := "x" repeat: 200
+    times := (1 to: 1000) asList collect: [:_ |
+      began := self now
+      (Erlang file) write: file with: bytes
+      (Erlang file) sync: file
+      self now - began
+    ]
+    (Erlang file) close: file
+    schedulers := (Erlang erlang) system_info: #schedulers_online
+    self print: "- Erlang/OTP {System erlangVersion}, {schedulers} schedulers"
+    self print: "- append of 200 bytes and fsync, 1,000 times: median {LoadFigures ms: (LoadFigures percentile: 50 of: times)} ms, p99 {LoadFigures ms: (LoadFigures percentile: 99 of: times)} ms"
+
+  // === Throughput ===
+
+  /// `{clients, activities, seconds}`: each client starts a workflow, waits for
+  /// its result, and starts the next one.
+  class throughputIn: dir :: String with: numbers :: List(Integer) -> Nil =>
+    #[clients, activities, seconds] := numbers asArray
+    client := self connect: dir
+    self
+      loadFrom: client
+      clients: clients
+      activities: activities
+      prefix: "warm"
+      for: seconds * 100000
+    sampler := Sampler spawnWith: #{#gap => 20}
+    sampler begin!
+    cpu := NodeFigures cpuMs
+    began := self now
+    times := self
+      loadFrom: client
+      clients: clients
+      activities: activities
+      prefix: "wf"
+      for: seconds * 1000000
+    took := (self now - began) / 1000000
+    busy := (NodeFigures cpuMs - cpu) / 1000 / took
+    self row: #(
+      activities,
+      clients,
+      (times size / took) rounded,
+      LoadFigures ms: (LoadFigures percentile: 50 of: times),
+      LoadFigures ms: (LoadFigures percentile: 99 of: times),
+      LoadFigures fixed: busy
+    )
+    self profile: sampler
+    client destroy
+    nil
+
+  /// `{windows, seconds}`: ten clients at once, and how fast they are as the
+  /// engine knows more and more workflows that have ended.
+  class growthIn: dir :: String with: numbers :: List(Integer) -> Nil =>
+    #[windows, seconds] := numbers asArray
+    client := self connect: dir
+    1
+      to: windows
+      do: [:window |
+        known := (client list: #{}) size
+        times := self
+          loadFrom: client
+          clients: 10
+          activities: 1
+          prefix: "wf-{window}"
+          for: seconds * 1000000
+        self row: #(known, (times size / seconds) rounded)
+      ]
+    client destroy
+    nil
+
+  class profile: sampler :: Sampler -> Nil =>
+    (sampler report: 6) do: [:line | self print: "# busy {line}"]
+    sampler stop
+    nil
+
+  /// The time from each start to its result, in microseconds.
+  class loadFrom: client :: ExduraClient
+      clients: clients :: Integer
+      activities: activities :: Integer
+      prefix: prefix :: String
+      for: us :: Integer -> List(Integer) =>
+    deadline := self now + us
+    lists := self
+      inParallel: clients
+      do: [:number |
+        times := #()
+        count := 0
+        [self now < deadline] whileTrue: [
+          began := self now
+          handle := self start: "{prefix}-{number}-{count}" job: {#steps, activities} with: client
+          handle result =:= activities ifFalse: [self error: "A wrong result"]
+          times := times addFirst: self now - began
+          count := count + 1
+        ]
+        times
+      ]
+    lists inject: #() into: [:all :: List :list :: List | list ++ all]
+
+  // === Many that wait ===
+
+  /// Start `count` workflows from 50 processes, named "<prefix>-1" and so on.
+  class start: count :: Integer
+      prefix: prefix :: String
+      with: client :: ExduraClient
+      job: job :: Block(String, Object) -> Nil =>
+    clients := count < 50 ifTrue: [count] ifFalse: [50]
+    self
+      inParallel: clients
+      do: [:number |
+        next := number
+        [next <= count] whileTrue: [
+          id := "{prefix}-{next}"
+          self start: id job: (job value: id) with: client
+          next := next + clients
+        ]
+      ]
+    nil
+
+  /// `{count}`: start that many workflows that wait, and look at the node.
+  class waitingIn: dir :: String with: numbers :: List(Integer) -> Nil =>
+    count := numbers first
+    client := self connect: dir
+    self start: 100 prefix: "warm" with: client job: [:_ | {#steps, 1}]
+    NodeFigures collect
+    Timer sleep: 2000
+    memory := NodeFigures erlangBytes
+    resident := NodeFigures residentKib
+    files := NodeFigures openFiles
+    processes := NodeFigures processes
+    sampler := Sampler spawnWith: #{#gap => 200}
+    sampler begin!
+    began := self now
+    self start: count prefix: "wf" with: client job: [:_ | #wait]
+    took := (self now - began) / 1000000
+    self profile: sampler
+    Timer sleep: 3000
+    grown := (NodeFigures erlangBytes - memory) / 1024 / count
+    residentGrown := (NodeFigures residentKib - resident) / count
+    self printMemory
+    NodeFigures collect
+    collected := (NodeFigures erlangBytes - memory) / 1024 / count
+    Timer sleep: 1000
+    cpu := NodeFigures cpuMs
+    Timer sleep: 10000
+    idle := (NodeFigures cpuMs - cpu) / 100
+    openNow := NodeFigures openFiles
+    processesNow := NodeFigures processes
+    acknowledged := #()
+    answered := #()
+    1
+      to: 200
+      do: [:number |
+        id := "wf-{(number * 7919) % count + 1}"
+        (client getExecution: id) isClosed ifFalse: [
+          sent := self now
+          client signal: id name: "go" payload: number
+          acknowledged := acknowledged addFirst: self now - sent
+          (WorkflowHandle for: id client: client) result =:= number
+            ifFalse: [self error: "A wrong answer"]
+          answered := answered addFirst: self now - sent
+        ]
+      ]
+    self row: #(
+      count,
+      (count / took) rounded,
+      LoadFigures fixed: grown,
+      LoadFigures fixed: collected,
+      LoadFigures fixed: residentGrown,
+      LoadFigures fixed: (processesNow - processes) / count,
+      "{files} / {openNow}",
+      "{LoadFigures fixed: idle}%",
+      LoadFigures ms: (LoadFigures percentile: 50 of: acknowledged),
+      LoadFigures ms: (LoadFigures percentile: 50 of: answered),
+      LoadFigures ms: (LoadFigures percentile: 99 of: answered)
+    )
+    // Its workflows stay as they are, as after a crash.
+    System halt
+
+  /// The kinds of process that hold the most memory.
+  class printMemory -> Nil =>
+    kinds :: Dictionary(String, Integer) := #{}
+    pids :: List := (Erlang erlang) processes
+    pids do: [:pid :: Pid |
+      info :: Object := (Erlang erlang) process_info: pid with: #memory
+      info match: [
+        {_, bytes :: Integer} -> [
+          call :: Object := (Erlang proc_lib) translate_initial_call: pid
+          kinds := kinds at: "{call}" put: (kinds at: "{call}" ifAbsent: [0]) + bytes
+        ] value;
+        _ -> nil
+      ]
+    ]
+    most := (kinds keys sort: [:a :b | (kinds at: a) >= (kinds at: b)]) take: 3
+    most do: [:kind | self print: "# memory {(kinds at: kind) div: 1048576} MiB in {kind}"]
+
+  // === Recovery ===
+
+  /// `{count, until}`: start `count` workflows that have a timer which is due at
+  /// `until`, in milliseconds since 1970. When all are in it, write "filled", and
+  /// wait to be killed.
+  class fillIn: dir :: String with: numbers :: List(Integer) -> Nil =>
+    #[count, until] := numbers asArray
+    client := self connect: dir
+    self
+      start: count
+      prefix: "wf"
+      with: client
+      job: [:id | {#recover, "{dir}/steps.log", id, until}]
+    store := client eventStore
+    1
+      to: count
+      do: [:number |
+        [(store read: "wf-{number}") last eventType =:= #TimerStarted] whileFalse: [Timer sleep: 5]
+      ]
+    Time nowMs > until ifTrue: [self error: "Starting took too long"]
+    (File writeAll: "{dir}/filled" contents: "") unwrap
+    Timer sleep: 3600000
+
+  /// `{count}`: open the engine that was killed, and wait until all have ended.
+  class recoverIn: dir :: String with: numbers :: List(Integer) -> Nil =>
+    count := numbers first
+    ids := (1 to: count) asList collect: [:number | "wf-{number}"]
+    sampler := Sampler spawnWith: #{#gap => 20}
+    sampler begin!
+    began := Time nowMs
+    client := self connect: dir
+    client list: #{}
+    listed := Time nowMs - began
+    ids do: [:id |
+      (WorkflowHandle for: id client: client) result =:= id
+        ifFalse: [self error: "{id} has a wrong result"]
+    ]
+    all := Time nowMs - began
+    self profile: sampler
+    store := client eventStore
+    resumed := ids collect: [:id |
+      events := store read: id
+      types := events collect: [:event | event eventType]
+      types =:= #(
+        #WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #ValueRecorded, #TimerStarted,
+        #TimerFired, #ActivityScheduled, #ActivityCompleted, #WorkflowCompleted
+      )
+        ifFalse: [self error: "{id} has the events {types}"]
+      (events at: 6) timestamp - began
+    ]
+    lines := (File readAll: "{dir}/steps.log") unwrap lines
+    wanted := (ids collect: [:id | "{id} a"]) ++ (ids collect: [:id | "{id} b"])
+    lost := (wanted asSet difference: lines asSet) size
+    again := lines size - lines asSet size
+    self row: #(count, listed, resumed min, resumed max, all, lost, again)
+    client destroy
+    nil
+
+  // === Long histories ===
+
+  /// `{events}`: one workflow with about that many events.
+  class historyIn: dir :: String with: numbers :: List(Integer) -> Nil =>
+    count := (numbers first - 1) div: 2
+    table := #loadTestSteps
+    Ets new: table type: #orderedSet
+    client := self connect: dir
+    sampler := Sampler spawnWith: #{#gap => 2}
+    sampler begin!
+    began := self now
+    self start: "wf" job: {#long, table, count} with: client
+    [(client query: "wf" name: "at") =:= count] whileFalse: [Timer sleep: 1]
+    took := self now - began
+    self profile: sampler
+    notes := (Ets named: table) values
+    first := ((notes at: 101) - (notes at: 1)) / 100
+    last := ((notes at: count) - (notes at: count - 100)) / 100
+    bytes := (File info: (client eventStore historyPath: "wf")) unwrap size
+    second := Sampler spawnWith: #{#gap => 2}
+    second begin!
+    killed := self now
+    (client engine registry processOf: "wf") kill
+    replayed := nil
+    [replayed =:= count] whileFalse: [
+      replayed := (Result tryDo: [client query: "wf" name: "at"]) valueOr: nil
+      Timer sleep: 1
+    ]
+    replay := self now - killed
+    self profile: second
+    client signal: "wf" name: "go" payload: 1
+    (WorkflowHandle for: "wf" client: client) result
+    self row: #(
+      count * 2 + 1,
+      bytes div: 1024,
+      LoadFigures ms: first,
+      LoadFigures ms: last,
+      LoadFigures ms: took,
+      LoadFigures ms: replay
+    )
+    client destroy
+    nil
+
+  // === Limits ===
+
+  /// `{count}`: start that many workflows that wait, from 50 processes, on a node
+  /// that has too little of something. Print what the starts answered, and write
+  /// the ids of those that were acknowledged.
+  class limitIn: dir :: String with: numbers :: List(Integer) -> Nil =>
+    count := numbers first
+    client := self connect: dir
+    lists := self
+      inParallel: 50
+      do: [:number |
+        answers := #()
+        next := number
+        [next <= count] whileTrue: [
+          id := "wf-{next}"
+          answer := [
+            self start: id job: #wait with: client
+            #acknowledged
+          ] on: Error do: [:e | self kindOf: e]
+          answers := answers addFirst: {id, answer}
+          next := next + 50
+        ]
+        answers
+      ]
+    all := lists inject: #() into: [:sum :: List :list :: List | sum ++ list]
+    self
+      printCounts: (all collect: [:each :: Tuple |
+        {_, answer} := each
+        "start: {answer}"
+      ]
+      )
+    suspended := (client list: #{}) reject: [:record | record suspended isNil]
+    self
+      printCounts: (suspended collect: [:record | "suspended: {self withoutIds: record suspended}"])
+    kept := all select: [:each :: Tuple |
+      {_, answer} := each
+      answer =:= #acknowledged
+    ]
+    text := kept
+      inject: ""
+      into: [:sum :each :: Tuple |
+        {id, _} := each
+        "{sum}{id}\n"
+      ]
+    (File writeAll: "{dir}/acknowledged" contents: text) unwrap
+    System halt
+
+  class kindOf: e :: Error -> String =>
+    e match: [
+      known :: EventStoreError -> self withoutIds: "{known reason}";
+      other -> "{other class name}: {self withoutIds: other message}"
+    ]
+
+  /// A message without the numbers and names of one workflow.
+  class withoutIds: text :: Object -> String =>
+    "{text}" replaceAllRegex: "wf-[0-9]+" with: "wf-N"
+      |> replaceAllRegex: "[.][0-9]+[.]new" with: ".N.new"
+
+  class printCounts: texts :: List -> Nil =>
+    texts asSet asList do: [:text :: String |
+      number := (texts select: [:each :: String | each =:= text]) size
+      self print: "# {number} x {text}"
+    ]
+
+  /// `{}`: the limit is gone. Resume what is suspended, send every workflow its
+  /// signal, and count those that were acknowledged and are lost.
+  class afterLimitIn: dir :: String with: _numbers :: List(Integer) -> Nil =>
+    client := self connect: dir
+    known := client list: #{}
+    known do: [:record | record suspended isNil ifFalse: [client resume: record workflowId]]
+    ids := known collect: [:record | record workflowId]
+    ids do: [:id |
+      client signal: id name: "go" payload: id
+      (WorkflowHandle for: id client: client) result =:= id
+        ifFalse: [self error: "{id} has a wrong result"]
+    ]
+    acknowledged := (File readAll: "{dir}/acknowledged") unwrap words
+    lost := acknowledged asSet difference: ids asSet
+    self row: #(acknowledged size, ids size, lost size)
+    client destroy
+    nil
