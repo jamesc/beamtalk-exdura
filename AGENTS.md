@@ -15,6 +15,8 @@ exdura/
 │   ├── copilot-instructions.md
 │   └── workflows/ci.yml
 ├── .mcp.json              # MCP server config (live REPL for agents)
+├── SPEC.md                # The contract of the engine
+├── CHANGELOG.md
 ├── README.md
 └── .gitignore
 ```
@@ -476,7 +478,7 @@ naming the issue that tracks it.
 
 - **Always add type annotations** using `::` syntax on state declarations, method parameters, and return types
 - State: `state: count :: Integer = 0`
-- Parameters: `createExecution: execution :: WorkflowExecution =>`
+- Parameters: `getExecution: workflowId :: String -> ExecutionRecord =>`
 - Return types: `count -> Integer => self.count`
 - Nullable fields: `state: x :: T | Nil = nil` (see the `late` rule above for lifecycle slots)
 - **Always add doc comments** (`///`) on all classes and meaningful methods, with examples
@@ -484,18 +486,19 @@ naming the issue that tracks it.
 - Method-level: describe behavior, params, return value, and include a usage example
 - Example:
   ```beamtalk
-  /// Append events to a workflow's history, auto-assigning eventIds.
+  /// The events of a workflow, oldest first, from this event id on.
   ///
-  ///   store appendEvents: "wf-1" events: #(ExduraEvent new)
+  ///   store readEvents: "wf-1" fromSeq: 1
   ///   // => #(ExduraEvent(eventId: 1, ...))
-  appendEvents: workflowId :: String events: newEvents :: List =>
+  readEvents: workflowId :: String fromSeq: first :: Integer -> List(ExduraEvent) =>
   ```
 - **Always run `beamtalk fmt` before committing** — CI enforces `beamtalk fmt-check`
 
 ## Actor Design Notes
 
-- **Inherited self-sends work** but go through a slower fallback path (hierarchy walk via `beamtalk_dispatch:super/5` instead of direct `__sealed_*` calls). **Caution:** inherited self-sends inside blocks can interact with the `calling_self` deadlock-prevention mechanism.
 - **Actor subclass state field access works as designed** — `parent:init()` populates inherited fields in the state map.
 - **Objects have no state** — `Object` is for stateless behavior only. Use `Value` for immutable data (auto-generates getters, `withX:` setters, equality). Use `Actor` when mutable state is needed.
-- **Prefer composition over deep Actor inheritance** — avoids deadlock risks in block contexts and keeps responsibilities clear. E.g. the `run:ctx:` pattern where a WorkflowContext actor is passed to workflows.
-
+- **Prefer composition over deep Actor inheritance** — it keeps responsibilities clear, and actors that call each other can deadlock. E.g. `run:ctx:`, where a workflow is a class method that gets a `WorkflowContext`.
+- **Each running workflow is an actor of its own**, an `ExecutionProcess`, and the only one that writes its history. Long work never runs in it: the workflow's body, each activity and each query run in processes that report back by message. SPEC.md §5 and §7 describe this.
+- **Don't poll or sleep** to wait for something. Defer the reply, monitor the process, or use a timer message.
+- **Don't keep blocks in a long-lived process.** A block belongs to the version of the module that made it, and stops working after two reloads of that module. Keep a class name and a selector instead.
