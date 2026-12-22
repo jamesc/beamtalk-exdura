@@ -149,7 +149,9 @@ is not an attempt. Nothing is recorded or counted against the retry policy, and 
 keeps its place among the running ones (§7). The engine tries again after 100 ms, and then after
 delays that double up to 2 seconds, until the attempt can start, under the same number. The
 timeouts of an attempt begin when it does. Until then the record's `delayed` says why the
-activity waits (§5.3). An attempt that cannot start for any other reason has failed.
+activity waits (§5.3). It is `nil` once the attempt has started. Like the record it is in memory
+only: after a restart it is `nil`, until the attempt finds no room again. An attempt that cannot
+start for any other reason has failed.
 
 The final outcome is recorded as `ActivityCompleted`, `ActivityFailed`, or `ActivityTimedOut`
 when the last attempt ended by a timeout. A final failure raises an `Error` in the body whose

@@ -41,7 +41,7 @@ lists every difference in behaviour.
   `suspended` has the reason of a suspension.
 - An activity that cannot start because the node has as many processes as it may have (`erl +P`)
   waits until there is room, and has not failed. The record's `delayed`, also over HTTP, says why it
-  waits.
+  waits. It is in memory only, and nil once the activity has started.
 - `signal:` and `cancel:` raise if the workflow is closed or suspended.
 - `start:` raises an `EventStoreError` with reason `{#processLimit, limit}` when the node has as many
   processes as it may have (`erl +P`). Nothing is recorded, and the id is free. HTTP answers 503.

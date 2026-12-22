@@ -81,6 +81,12 @@ typed TestCase subclass: ProcessLimitTest
     self assert: record delayed equals: nil
     self assert: started equals: 0
 
+  testAClientIsDestroyedWhileAnActivityWaitsForRoom -> Nil =>
+    {took, result} := self call: #class_destroyIn:
+    // What does not stop by itself is killed after 5 seconds.
+    self assert: took < 5000
+    self assert: result equals: #(0, 1)
+
   testAnActivityThatWaitsForRoomOutlivesTheNode -> Nil =>
     peer :: Pid := self.peer
     osPid := PeerNode osPidOf: peer

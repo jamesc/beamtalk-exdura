@@ -94,7 +94,9 @@ If the process crashes after step 3, the engine replays events 1-3 (skipping the
 - **Durable execution** — workflows survive crashes via event-sourced replay
 - **Activity retry** — exponential backoff with configurable retry policies
 - **Activity pool** — activities run in processes of their own, 10 at once unless you set
-  `#maxConcurrentActivities`; the others wait for a place
+  `#maxConcurrentActivities`; the others wait for a place. If the node has as many processes as it
+  may have (`erl +P`), an activity waits until it can start, which does not count as an attempt. The
+  workflow's record, also over HTTP, says why in `delayed`
 - **Signals** — send data to running workflows; a signal sent before the workflow waits is kept
 - **Queries** — read workflow state without affecting execution
 - **Timers** — durable sleep that reconstructs remaining time on replay

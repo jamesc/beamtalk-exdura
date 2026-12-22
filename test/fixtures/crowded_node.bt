@@ -106,6 +106,26 @@ typed Object subclass: CrowdedNode
     Timer sleep: ActivityPool longestDelay + 200
     {record, table at: {#started, "a"} ifAbsent: [0]}
 
+  /// Destroy a client while the activity of its workflow cannot start. Then make
+  /// room, and connect again. Answers the milliseconds that the destroy took, and
+  /// the result of the workflow.
+  ///
+  ///   CrowdedNode destroyIn: "data"   // => {40, #(0, 1)}
+  class destroyIn: dataDir :: String -> Tuple =>
+    client := ExduraClient connect: #{#dataDir => dataDir}
+    NodeFiller warmUp: client engine
+    script := #{#table => #crowdedGate, #steps => #({#signal, "go", #infinity}, {#activity, "a"})}
+    client engine start: ScriptedWorkflow id: "wf-1" args: #(script)
+    fillers := NodeFiller fillBut: 0 with: client engine
+    client engine signal: "wf-1" name: "go" payload: 0
+    NodeFiller awaitDelayOf: "wf-1" in: client engine
+    started := Time monotonic: #millisecond
+    client destroy
+    took := (Time monotonic: #millisecond) - started
+    NodeFiller free: fillers
+    next := ExduraClient connect: #{#dataDir => dataDir}
+    {took, next engine resultOf: "wf-1" timeout: 10000}
+
   /// Start a workflow whose activity cannot start, and make the directory `delayed`
   /// in the data directory once that is so. Then wait for the end of the node.
   ///
