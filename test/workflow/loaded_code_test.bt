@@ -45,3 +45,12 @@ typed TestCase subclass: LoadedCodeTest
     #([self error: "badfun"], [1 / 0], [#() first])
       do: [:block :: Block | self deny: (LoadedCode isMissingFor: (Result tryDo: block) error)]
     nil
+
+  testTheVersionOfAClassDiffersOnlyAfterItsOwnLoad -> Nil =>
+    version := LoadedCode versionOf: "GatedBlocks"
+    self deny: version isNil
+    Reloader reload: ReloadedParts times: 1 every: 0
+    self assert: (LoadedCode versionOf: "GatedBlocks") equals: version
+    Reloader reload: GatedBlocks times: 1 every: 0
+    self deny: (LoadedCode versionOf: "GatedBlocks") =:= version
+    self assert: (LoadedCode versionOf: "NoSuchClassAtAll") equals: nil

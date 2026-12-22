@@ -528,51 +528,137 @@ typed TestCase subclass: ExecutionReplacedTest
     ] ensure: [Reloader restore: ReloadedWorkflow]
     nil
 
-  // === No more than a few in a minute ===
+  // === How often ===
+
+  /// Whether the body is in a step, and its activity, if it has one, runs.
+  isSettled: process :: ExecutionProcess -> Boolean =>
+    body :: Pid | Nil := process fieldAt: #body
+    (body isNil or: [body isAlive not]) ifTrue: [^false]
+    (process fieldAt: #step) match: [
+      nil -> false;
+      step :: ActivityStep -> (step task ifNil: [false] ifNotNil: [:task | task isAlive]);
+      _ -> true
+    ]
+
+  /// Load versions of a class, each once all has settled after the last.
+  loadCalmly: versions :: List -> Nil =>
+    process := self process
+    versions do: [:version :: Object |
+      Reloader load: #(version) every: 0
+      ScratchCore waitFor: "the execution to settle" until: [self isSettled: process]
+    ]
+    nil
+
+  // A replacement that starts before the new version is there is lost to the
+  // next load.
+  testOnlyEverySecondLoadCostsABody -> Nil =>
+    versions := Reloader versions: 10 of: ReloadedWorkflow
+    self start: "wf-1" mode: #wait
+    self loadCalmly: versions
+    self assert: (self count: {#runs, "wf-1"}) equals: 6
+    self signal: "wf-1" name: "end"
+    self assert: (self resultOf: "wf-1") equals: {0, 1}
+
+  testOnlyEverySecondLoadCostsAnAttempt -> Nil =>
+    versions := Reloader versions: 6 of: ReloadedActivity
+    self start: "wf-1" mode: {#activity, #work:, #{}}
+    self loadCalmly: versions
+    self assert: (self count: {#holding, "wf-1"}) equals: 4
+    self engine release: "wf-1"
+    self assert: (self resultOf: "wf-1") equals: {0, #worked}
+
+  /// Load a class and kill what `victim` answers, `count` times. After each but
+  /// the last, wait until `again` holds, given how many that were, and the last.
+  kill: victim :: Block(Pid)
+      times: count :: Integer
+      until: again :: Block(Integer, Pid, Boolean) -> Nil =>
+    index := 0
+    (Reloader turns: count of: GatedBlocks) do: [:version :: Object |
+      index := index + 1
+      Reloader load: #(version) every: 0
+      killed := victim value
+      killed kill
+      index < count ifTrue: [
+        ScratchCore
+          waitFor: "loss {index} to be made good"
+          until: [again value: index value: killed]
+      ]
+    ]
+    nil
+
+  // Each attempt may be lost so often.
   testAnAttemptIsNotRunAgainForEver -> Nil =>
+    policy := #{#maximumAttempts => 2, #initialInterval => 1}
+    self start: "wf-1" mode: {#activity, #work:, #{#retryPolicy => policy}}
+    process := self process
+    runs := 2 * (AttemptLosses limit + 1)
+    self
+      kill: [self taskOf: process]
+      times: runs
+      until: [:index :_killed |
+        (self count: {#holding, "wf-1"}) =:= (index + 1) and: [self isSettled: process]
+      ]
+    self assert: (self engine await: "wf-1") status equals: #failed
+    self assert: (self count: {#holding, "wf-1"}) equals: runs
+    types := self engine typesOf: "wf-1"
+    self assert: (types select: [:type | type =:= #ActivityAttemptFailed]) size equals: 1
+
+  testAnActivityWaitsWhileItsOwnClassIsReloaded -> Nil =>
+    versions := Reloader versions: 4 of: ReloadedActivity
     self start: "wf-1" mode: {#activity, #work:, #{}}
     process := self process
-    limit := ReloadLosses limit
-    index := 0
-    (Reloader turns: limit + 1 of: GatedBlocks) do: [:version :: Object |
-      index := index + 1
-      Reloader load: #(version) every: 0
-      (self taskOf: process) kill
-      index <= limit ifTrue: [
-        ScratchCore
-          waitFor: "attempt {index} to run again"
-          until: [
-            (self count: {#holding, "wf-1"}) =:= (index + 1)
-              and: [(self taskOrNilOf: process) notNil]
-          ]
+    self loadCalmly: (versions take: 2)
+    self assert: (self count: {#holding, "wf-1"}) equals: 2
+    // The next loss makes it wait.
+    Reloader load: (versions drop: 2) every: 0
+    ScratchCore
+      waitFor: "the wait"
+      until: [
+        step :: ActivityStep := process fieldAt: #step
+        step task isNil
       ]
-    ]
-    self assert: (self engine await: "wf-1") status equals: #failed
-    self assert: (self count: {#holding, "wf-1"}) equals: limit + 1
+    self assert: (self count: {#holding, "wf-1"}) equals: 2
+    self engine core cancel: "wf-1"
+    self assert: (self engine await: "wf-1") status equals: #cancelled
+    self assert: (self count: {#holding, "wf-1"}) equals: 2
 
-  taskOrNilOf: process :: ExecutionProcess -> Pid | Nil =>
-    step :: ActivityStep := process fieldAt: #step
-    step task
-
-  testABodyIsNotReplacedForEver -> Nil =>
-    self start: "wf-1" mode: #wait
+  testABodyThatComputesIsNotReplacedForEver -> Nil =>
+    self start: "wf-1" mode: #own
     process := self process
-    limit := ReloadLosses limit
-    index := 0
-    (Reloader turns: limit + 1 of: GatedBlocks) do: [:version :: Object |
-      index := index + 1
-      body :: Pid := process fieldAt: #body
-      Reloader load: #(version) every: 0
-      body kill
-      index <= limit ifTrue: [
-        ScratchCore
-          waitFor: "body {index + 1}"
-          until: [(self count: {#runs, "wf-1"}) =:= (index + 1)]
-      ]
-    ]
+    runs := ReloadLosses limit + 1
+    self
+      kill: [process fieldAt: #body]
+      times: runs
+      until: [:index :_killed | (self count: {#holding, "wf-1"}) =:= (index + 1)]
     record := self engine await: "wf-1"
     self deny: record suspended isNil
-    self assert: (self count: {#runs, "wf-1"}) equals: limit + 1
+    self assert: (self count: {#holding, "wf-1"}) equals: runs
+
+  // Its own code cannot have killed it.
+  testABodyInAStepIsReplacedHoweverOften -> Nil =>
+    self start: "wf-1" mode: #wait
+    process := self process
+    runs := ReloadLosses limit + 3
+    self
+      kill: [process fieldAt: #body]
+      times: runs
+      until: [:index :_killed |
+        (self count: {#runs, "wf-1"}) =:= (index + 1) and: [self isSettled: process]
+      ]
+    self signal: "wf-1" name: "end"
+    self assert: (self resultOf: "wf-1") equals: {0, 1}
+    self assert: (self count: {#runs, "wf-1"}) equals: runs + 1
+
+  testAProcessIsNotStartedAgainForEver -> Nil =>
+    self start: "wf-1" mode: #wait
+    self
+      kill: [self process pid]
+      times: ReloadLosses limit + ExecutionRegistry crashLimit
+      until: [:_index :killed |
+        (self engine processOfOrNil: "wf-1") ifNil: [false] ifNotNil: [:now | now pid =/= killed]
+      ]
+    record := self engine await: "wf-1"
+    self deny: record suspended isNil
 
   // More often than a crash without a load may.
   testAProcessThatIsKilledAfterALoadHasNotCrashed -> Nil =>

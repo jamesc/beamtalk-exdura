@@ -100,7 +100,9 @@ typed Server subclass: ExecutionProcess
   // When the body and the running attempt were started, and how often one was
   // lost to a reload.
   state: bodyLosses :: ReloadLosses = ReloadLosses new
-  state: attemptLosses :: ReloadLosses = ReloadLosses new
+  // The `LoadedCode versionOf:` the workflow's class then.
+  state: bodyVersion :: Object | Nil = nil
+  state: activityLosses :: AttemptLosses = AttemptLosses new
   // Whether the body is being killed, to be started again.
   state: renewing :: Boolean = false
   // The activity that ran when the body was lost, until the new body is in its
@@ -565,10 +567,19 @@ typed Server subclass: ExecutionProcess
     (self postpone: #activityLostCode:error:errorClass: with: #(token, error, errorClass))
       ifTrue: [^nil]
     (self currentStep: token) match: [
-      _ :: ActivityStep ->
-        (self.attemptLosses mayBeReload and: [self.attemptLosses isSpent not])
-          ifTrue: [self runAgain]
-          ifFalse: [self activityFailed: token error: error errorClass: errorClass];
+      step :: ActivityStep -> [
+        LoadedCode settle: step activityClass since: self.activityLosses version
+        losses := self.activityLosses mayBeReload
+          ifTrue: [self.activityLosses afterLossIn: step activityClass]
+          ifFalse: [nil]
+        losses match: [
+          nil -> self activityFailed: token error: error errorClass: errorClass;
+          known -> [
+            self.activityLosses := known
+            self runAgain
+          ] value
+        ]
+      ] value;
       _ -> nil
     ]
 
@@ -759,6 +770,7 @@ typed Server subclass: ExecutionProcess
     input := (args isNil or: [args isEmpty]) ifTrue: [nil] ifFalse: [args first]
     execution := self
     self.bodyLosses := self.bodyLosses started
+    self.bodyVersion := LoadedCode versionOf: workflowType
     self.body := (Erlang erlang)
       spawn_link: [WorkflowBody run: workflowClass input: input for: execution]
     nil
@@ -857,7 +869,8 @@ typed Server subclass: ExecutionProcess
   //
   // A new body has a new mark, so one body is replaced at most once for each
   // move of the mark. If that is too often (`ReloadLosses`), the execution is
-  // suspended, as after too many crashes.
+  // suspended, as after too many crashes. A body that is parked in a step cannot
+  // have killed itself, so its loss does not count.
 
   /// Whether `problem` is due to a reload. The body is then replaced.
   renewsFor: problem :: Exception -> Boolean =>
@@ -871,14 +884,15 @@ typed Server subclass: ExecutionProcess
   renew -> Nil =>
     self.renewing ifTrue: [^nil]
     self.renewing := true
-    self setAside
-    self.bodyLosses isSpent ifTrue: [^self suspendForLosses]
+    self setAside ifFalse: [^nil]
     self.body isNil ifFalse: [self.body kill]
     nil
 
   /// Leave the step of a lost body, but keep its activity running. Whatever
-  /// else it waited for is started again from the history.
-  setAside -> Nil =>
+  /// else it waited for is started again from the history. Suspends the
+  /// execution and answers false if a body was lost too often.
+  setAside -> Boolean =>
+    parked := self.step notNil
     self.queryProgress := self.queryProgress restarted
     self.heldQueries := self.heldQueries ifNil: [#()]
     self.step match: [
@@ -888,16 +902,19 @@ typed Server subclass: ExecutionProcess
       _ -> nil
     ]
     self.step := nil
-    nil
+    parked ifTrue: [^true]
+    self.bodyLosses isSpent ifTrue: [
+      self suspend: "Its body was lost {ReloadLosses limit} times within a minute, while classes were loaded"
+      ^false
+    ]
+    self.bodyLosses := self.bodyLosses counted
+    true
 
   /// The old body has ended. Start a new one on the history.
   replayBody -> Nil =>
-    self.renewing ifFalse: [
-      self setAside
-      self.bodyLosses isSpent ifTrue: [^self suspendForLosses]
-    ]
+    (self.renewing or: [self setAside]) ifFalse: [^nil]
     self.renewing := false
-    self.bodyLosses := self.bodyLosses counted
+    LoadedCode settle: self.record workflowType since: self.bodyVersion
     Logger
       warning: "exdura: a reload took the code of workflow {self.workflowId}; it is replayed"
       metadata: #{#workflowId => self.workflowId}
@@ -910,9 +927,6 @@ typed Server subclass: ExecutionProcess
       ] value;
       Result error: e -> self suspend: e message
     ]
-
-  suspendForLosses -> Nil =>
-    self suspend: "Its body was lost {ReloadLosses limit} times within a minute, while classes were loaded"
 
   /// Keep a report about the kept activity for when the new body is in its
   /// step. Answers false if it is about another attempt.
@@ -1195,10 +1209,12 @@ typed Server subclass: ExecutionProcess
     self.entering := false
     self.step match: [
       // One that is asked to stop was adopted for that.
-      activity :: ActivityStep ->
-        (activity cancel notNil or: [self adopt: activity])
-          ifTrue: [nil]
-          ifFalse: [self dispatch: activity];
+      activity :: ActivityStep -> (activity cancel notNil or: [self adopt: activity])
+        ifTrue: [nil]
+        ifFalse: [
+          self.activityLosses := AttemptLosses new
+          self dispatch: activity
+        ];
       timer :: TimerStep -> self arm: timer token at: timer fireAt;
       wait :: WaitStep -> wait deadline match: [
         deadline :: Integer -> self arm: wait token at: deadline;
@@ -1486,7 +1502,7 @@ typed Server subclass: ExecutionProcess
   // --- Private: activities ---
   dispatch: step :: ActivityStep -> Nil =>
     self.step := step
-    self.attemptLosses := self.attemptLosses started
+    self.activityLosses := self.activityLosses startedIn: step activityClass
     pool := (ActivityPool named: self.pool) unwrap
     pool dispatch: (ActivityDispatch
       token: step token
@@ -1712,11 +1728,17 @@ typed Server subclass: ExecutionProcess
       nil -> nil;
       step :: ActivityStep -> step cancel match: [
         nil -> [
-          self.attemptLosses := self.attemptLosses counted
           Logger
             warning: "exdura: a reload took the code of {step activityClass}>>{step selector} in workflow {self.workflowId}; attempt {step attempt} runs again"
             metadata: #{#workflowId => self.workflowId}
-          self dispatch: (step forAttempt: step attempt)
+          again := step forAttempt: step attempt
+          delay := self.activityLosses delay
+          delay =:= 0
+            ifTrue: [self dispatch: again]
+            ifFalse: [
+              self.step := again
+              self send: {#backoffOver, again token} after: delay
+            ]
         ] value;
         problem -> self failStep: problem
       ];
@@ -1727,6 +1749,8 @@ typed Server subclass: ExecutionProcess
     step match: [
       activity :: ActivityStep -> [
         self.step := activity forAttempt: activity attempt + 1
+        // On a replay, they may be those of the kept attempt.
+        self.entering ifFalse: [self.activityLosses := AttemptLosses new]
         nil
       ] value;
       _ -> nil

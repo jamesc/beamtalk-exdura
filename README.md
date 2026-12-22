@@ -166,9 +166,12 @@ Limits:
 - The engine takes a kill for the work of a reload if a class was loaded since the attempt
   began. An activity that something else killed after a load gets one more run. Each such run, and
   each replay, is logged as a warning.
-- At most 20 losses of a workflow's activities within a minute are put down to reloads, and at
-  most 20 of its body. After that, a lost attempt has failed, and a lost body suspends the
-  execution.
+- An activity whose own class is reloaded faster than it can finish does not fail. It runs again
+  after a delay that grows to 8 seconds, and finishes once the reloads pause.
+- One attempt is run again at most 20 times for reloads of other classes, its helpers included.
+  After that it has failed, and the retry policy applies.
+- A workflow that waits in a step is replayed however often it is reloaded. One that is lost 20
+  times within a minute while it computes is suspended.
 - A new version of a native Erlang module does not count as a load, so what it kills has failed.
 - A process that waits in `core resultOf:` is killed if `ExduraCore` itself is reloaded twice.
   The execution goes on, and another process can ask again.

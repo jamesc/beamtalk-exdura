@@ -1,14 +1,14 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Whether the end of something that runs user code can be due to a reload, and
-/// how often it was taken for that.
+/// Whether the end of a workflow body or of an execution's process can be due to
+/// a reload, and how often it was taken for that. `AttemptLosses` is the like
+/// for activities.
 ///
 /// `LoadedCode` cannot always tell a purge from another kill. While classes are
-/// loaded all the time, an activity that kills itself would otherwise run again
-/// for ever. So at most `limit` ends within `window` milliseconds are put down
-/// to reloads. Nobody reloads code by hand that often, but an activity may well
-/// be lost more than a few times while its code is worked on.
+/// loaded all the time, a body that kills itself would otherwise be replaced for
+/// ever. So at most `limit` ends within `window` milliseconds are put down to
+/// reloads.
 ///
 /// `code` is the `LoadedCode mark` of the last start, and `times` are those of
 /// the losses, in milliseconds of the monotonic clock.

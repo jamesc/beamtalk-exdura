@@ -154,6 +154,7 @@ typed TestCase subclass: ExecutionHotReloadTest
         WorkflowBody,
         LoadedCode,
         ReloadLosses,
+        AttemptLosses,
         KeptActivity,
         QueryProgress,
         QueryState,

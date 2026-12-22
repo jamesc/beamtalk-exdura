@@ -1,0 +1,37 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+typed TestCase subclass: AttemptLossesTest
+
+  // Classes are loaded here, which the tests of other classes could notice.
+  class serial -> Boolean => true
+
+  started -> AttemptLosses => AttemptLosses new startedIn: "GatedBlocks"
+
+  // `losses` after `count` more, or nil if one of them is not free.
+  lose: count :: Integer from: losses :: AttemptLosses -> AttemptLosses | Nil =>
+    left := losses
+    (1 to: count) do: [:_n | left := left ifNotNil: [:known | known afterLossIn: "GatedBlocks"]]
+    left
+
+  testNothingIsPutDownToAReloadWithoutOne -> Nil =>
+    self deny: self started mayBeReload
+    self assert: AttemptLosses new mayBeReload
+
+  // However long it takes to get there.
+  testLoadsOfOtherClassesAreFreeUpToTheLimit -> Nil =>
+    losses := self started
+    Reloader reload: ReloadedParts times: 1 every: 0
+    self assert: losses mayBeReload
+    last := self lose: AttemptLosses limit from: losses
+    self assert: (last ifNotNil: [:known | known delay]) equals: 0
+    self assert: (self lose: AttemptLosses limit + 1 from: losses) equals: nil
+
+  testLoadsOfItsOwnClassAreAlwaysFreeAndCostTime -> Nil =>
+    losses := self started
+    Reloader reload: GatedBlocks times: 1 every: 0
+    delays := (1 to: 8) asList collect: [:count :: Integer |
+      (self lose: count from: losses) ifNotNil: [:known | known delay]
+    ]
+    self assert: delays equals: #(0, 250, 500, 1000, 2000, 4000, 8000, 8000)
+    self deny: (self lose: AttemptLosses limit * 2 from: losses) isNil

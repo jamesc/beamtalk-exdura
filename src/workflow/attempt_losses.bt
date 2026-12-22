@@ -1,0 +1,63 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// How often one attempt of an activity was lost to a reload, and whether it
+/// may run again for free.
+///
+/// `LoadedCode` cannot always tell a purge from another kill. An activity that
+/// kills itself while classes are loaded would otherwise run again for ever. So
+/// at most `limit` losses of one attempt are put down to loads of other classes,
+/// among them the helpers of the activity. They are `counted`.
+///
+/// If the activity's own class was loaded since the attempt began, that is
+/// taken for the cause, however often it happens. Such losses are `owned`. An
+/// activity that takes longer than the time between the loads cannot finish
+/// until they pause, so it is run again after a `delay` that grows.
+///
+/// `code` is the `LoadedCode mark` of the last start, and `version` the
+/// `LoadedCode versionOf:` the activity's class then.
+///
+/// ## Examples
+/// ```beamtalk
+/// losses := AttemptLosses new startedIn: "OrderActivities"
+/// losses mayBeReload       // => false
+/// ```
+typed Value subclass: AttemptLosses
+  field: code :: Integer | Nil = nil
+  field: version :: Object | Nil = nil
+  field: counted :: Integer = 0
+  field: owned :: Integer = 0
+
+  /// The losses of one attempt that are put down to loads of other classes.
+  ///
+  ///   AttemptLosses limit   // => 20
+  class limit -> Integer => 20
+
+  /// The `delay` after the first loss that is `owned`, the second, and so on, in
+  /// milliseconds. The last one holds for all that follow.
+  ///
+  ///   AttemptLosses delays first   // => 0
+  class delays -> List(Integer) => #(0, 250, 500, 1000, 2000, 4000, 8000)
+
+  /// The attempt starts now, with the code that is loaded now.
+  ///
+  ///   losses startedIn: "OrderActivities"
+  startedIn: activityClass :: String -> AttemptLosses =>
+    self withCode: LoadedCode mark |> withVersion: (LoadedCode versionOf: activityClass)
+
+  /// Whether a class was loaded since the attempt started. If its start is not
+  /// known, because this class itself was loaded after it, one was.
+  mayBeReload -> Boolean => LoadedCode movedSince: self.code
+
+  /// These losses and one more, or nil if the attempt may not run again for it.
+  ///
+  ///   losses afterLossIn: "OrderActivities"
+  afterLossIn: activityClass :: String -> AttemptLosses | Nil =>
+    self.version =/= (LoadedCode versionOf: activityClass) ifTrue: [^self withOwned: self.owned + 1]
+    self.counted >= self class limit ifTrue: [nil] ifFalse: [self withCounted: self.counted + 1]
+
+  /// How long to wait before the attempt runs again, in milliseconds.
+  delay -> Integer =>
+    self.owned =:= 0 ifTrue: [^0]
+    left := self class delays drop: self.owned - 1
+    left isEmpty ifTrue: [self class delays last] ifFalse: [left first]
