@@ -111,6 +111,7 @@ typed Value subclass: ExduraHttpApi
       {#executionExists, _} -> 409;
       {#notRunning, _} -> 409;
       {#notSuspended, _} -> 409;
+      {#suspended, _} -> 409;
       {#queryStateNotAvailable, _} -> 409;
       {#engineNotRunning} -> 503;
       _ -> 500
@@ -139,9 +140,13 @@ typed Value subclass: ExduraHttpApi
     self core start: workflowClass id: workflowId args: args
     self jsonResponse: 202 body: #{"workflowId" => workflowId, "status" => "running"}
 
-  /// List the executions that `?status=` and `?workflowType=` select.
+  /// List the executions that `?status=` and `?workflowType=` select. An empty
+  /// one selects all.
   list: request :: HTTPRequest -> HTTPResponse =>
-    status := self statusFor: (request queryParams at: "status" ifAbsent: [""])
+    statusText := request queryParams at: "status" ifAbsent: [""]
+    status := self statusFor: statusText
+    (status isNil and: [statusText isEmpty not])
+      ifTrue: [^self errorResponse: 400 message: "unknown status: {statusText}"]
     workflowType := request queryParams at: "workflowType" ifAbsent: [""]
     byStatus := status isNil ifTrue: [#{}] ifFalse: [#{#status => status}]
     filter := workflowType isEmpty

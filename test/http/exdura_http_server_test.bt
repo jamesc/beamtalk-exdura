@@ -146,6 +146,15 @@ TestCase subclass: ExduraHttpServerTest
     ids := workflows collect: [:w | w at: "workflowId"]
     self assert: (ids includes: "http-list-1")
 
+  // Without the 400, a client would take the full list for the filtered one.
+  testListWithAnUnknownStatusReturns400 =>
+    resp := (HTTPClient get: self.baseUrl ++ "/api/v1/workflows?status=bogus") unwrap
+    self assert: resp status equals: 400
+    body :: Dictionary(Dynamic, Dynamic) := resp bodyAsJson unwrap
+    self assert: (body at: "error") equals: "unknown status: bogus"
+    all := (HTTPClient get: self.baseUrl ++ "/api/v1/workflows?status=") unwrap
+    self assert: all status equals: 200
+
   // === GET /api/v1/workflows/:id/history ===
   testGetHistoryReturnsEvents =>
     self startWorkflow: PassthroughWorkflow id: "http-history-1" args: #("a")
@@ -254,6 +263,27 @@ TestCase subclass: ExduraHttpServerTest
     self startWorkflow: OrderWorkflow id: "http-query-2" args: #("order-1")
     self awaitStatus: "http-query-2" timeout: 5000
     self assert: (self get: "/http-query-2/query/none") status equals: 404
+
+  testTheStatusOfEachReason =>
+    api := ExduraHttpApi engine: #noSuchEngine workflows: #()
+    #(
+      {{#invalidWorkflowId, "a b"}, 400},
+      {{#unknownExecution, "a"}, 404},
+      {{#unknownQuery, "a", "q"}, 404},
+      {{#executionExists, "a"}, 409},
+      {{#notRunning, "a"}, 409},
+      {{#notSuspended, "a"}, 409},
+      {{#suspended, "a"}, 409},
+      {{#queryStateNotAvailable, "a"}, 409},
+      {{#engineNotRunning}, 503},
+      {{#outcomeUnknown, "a"}, 500},
+      {{#queryFailed, "a", "q"}, 500},
+      {{#io, "p", #enospc}, 500}
+    )
+      do: [:each |
+        {reason, status} := each
+        self assert: (api statusForReason: reason) equals: status
+      ]
 
   // The server goes on without the engine, which the supervisor has given up.
   testRequestsWithoutAnEngineReturn503 =>

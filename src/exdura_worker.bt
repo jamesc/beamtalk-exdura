@@ -9,7 +9,7 @@ type WorkerOptions = #{
 
 /// Another way to call `ExduraClient connect:`, kept for code written for
 /// v0.2.0. It takes the workflow classes of the HTTP API beside `#http`, where
-/// `connect:` takes them in it.
+/// `connect:` takes them in it. Without `#workflows`, those in `#http` count.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -26,8 +26,8 @@ typed Object subclass: ExduraWorker
   ///
   ///   client := ExduraWorker start: #{#maxConcurrentActivities => 20}
   class start: options :: WorkerOptions -> ExduraClient =>
-    workflows := options at: #workflows ifAbsent: [#()]
     others :: Dictionary := options removeKey: #workflows
     http :: HttpApiOptions | Nil := options at: #http ifAbsent: [nil]
     http isNil ifTrue: [^ExduraClient connect: others]
+    workflows := options at: #workflows ifAbsent: [http at: #workflows ifAbsent: [#()]]
     ExduraClient connect: (others at: #http put: (http at: #workflows put: workflows))
