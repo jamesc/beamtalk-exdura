@@ -13,32 +13,19 @@ typed TestCase subclass: FileNameTest
 
   /// Run `block` with a node that is started with `flag`.
   withNode: flag :: String do: block :: Block(Pid, Object) -> Nil =>
-    options := #{#connection => #standard_io, #args => #(flag asCharlist)}
-    {_, peer :: Pid, _} := (Erlang peer) start: options
-    [
-      self on: peer run: {#code, #add_paths, #((Erlang code) get_path)}
-      self on: peer run: {#application, #ensure_all_started, #(#beamtalk_stdlib)}
-      self on: peer run: {#application, #load, #(#exdura)}
-      found :: Result := (Erlang application) get_key: #exdura with: #modules
-      modules :: List(Symbol) := found unwrap
-      self on: peer run: {#code, #ensure_modules_loaded, #(modules)}
-      block value: peer
-    ] ensure: [(Erlang peer) stop: peer]
+    peer := PeerNode start: #(flag)
+    [block value: peer] ensure: [PeerNode stop: peer]
     nil
 
-  on: peer :: Pid run: call :: Tuple -> Dynamic =>
-    {module, function, arguments} := call
-    (Erlang peer) call: peer with: module with: function with: arguments with: 30000
-
   append: type :: Symbol in: dir :: String on: peer :: Pid -> Object =>
-    self on: peer run: {#'bt@peer_store', #class_append:to:in:, #(nil, type, "wf-1", dir)}
+    PeerNode on: peer run: {#'bt@peer_store', #class_append:to:in:, #(nil, type, "wf-1", dir)}
 
   testADirectoryIsTheSameInEveryLocale -> Nil =>
     dir := self.dir ++ "/données-日本"
     self
       withNode: "+fnl"
       do: [:peer |
-        encoding := self on: peer run: {#file, #native_name_encoding, #()}
+        encoding := PeerNode on: peer run: {#file, #native_name_encoding, #()}
         self assert: encoding equals: #latin1
         self assert: (self append: #WorkflowStarted in: dir on: peer) equals: #(#WorkflowStarted)
       ]
@@ -55,4 +42,20 @@ typed TestCase subclass: FileNameTest
         self
           assert: (self append: #TimerFired in: dir on: peer)
           equals: #(#WorkflowStarted, #TimerStarted, #TimerFired)
+      ]
+
+  // The second path is too long for a socket, so the lock goes through a link.
+  testALockLeavesNothingBehindInAnyLocale -> Nil =>
+    marker := self.dir ++ "/marker"
+    self
+      withNode: "+fnl"
+      do: [:peer |
+        #("données-日本", "é" repeat: 90) do: [:name |
+          dir := "{self.dir}/{name}"
+          raced := PeerNode
+            on: peer
+            run: {#'bt@peer_locks', #class_race:marker:times:, #(nil, dir, marker, 3)}
+          self assert: raced equals: {3, 0}
+          self assert: (DurableFile namesIn: dir ++ "/lock") equals: #("3")
+        ]
       ]

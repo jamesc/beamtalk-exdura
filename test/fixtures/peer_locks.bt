@@ -1,0 +1,42 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Run on several nodes, that are OS processes of their own, to have them
+/// compete for a directory. No method sends to `self`: the test calls the
+/// compiled class methods directly, with no class object to send to.
+typed Object subclass: PeerLocks
+
+  /// Try once to take a directory, and keep it. Answers `#won`, or the reason
+  /// why not.
+  ///
+  ///   PeerLocks take: "data" as: "peer 1"   // => #won
+  class take: dir :: String as: holder :: String -> Object =>
+    outcome := Result tryDo: [DirectoryLock spawnWith: #{#dataDir => dir, #holder => holder}]
+    outcome match: [
+      Result ok: _ -> #won;
+      Result error: e -> e hint
+    ]
+
+  /// Try to take a directory `times` times, and give it up at once. Whoever has
+  /// it holds the file `marker` too, which only one can create. Answers
+  /// `{won, clashes}`: how often this node had the directory, and how often
+  /// another one had it then.
+  ///
+  ///   PeerLocks race: "data" marker: "m" times: 100   // => {31, 0}
+  class race: dir :: String marker: marker :: String times: times :: Integer -> Tuple =>
+    won := 0
+    clashes := 0
+    (1 to: times) do: [:_ |
+      attempt := Result tryDo: [DirectoryLock spawnWith: #{#dataDir => dir, #holder => "racer"}]
+      attempt match: [
+        Result ok: lock -> [
+          won := won + 1
+          (File mkdir: marker) isOk
+            ifTrue: [(Erlang file) del_dir: marker]
+            ifFalse: [clashes := clashes + 1]
+          lock stop
+        ] value;
+        Result error: _ -> nil
+      ]
+    ]
+    {won, clashes}

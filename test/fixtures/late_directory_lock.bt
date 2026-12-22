@@ -1,0 +1,18 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A `DirectoryLock` that is held up before it links its number. Meanwhile
+/// other engines have had that number and the next one, and a third one runs.
+///
+/// ## Examples
+/// ```beamtalk
+/// LateDirectoryLock spawnWith: #{#dataDir => dir, #holder => "late"}   // raises
+/// ```
+typed DirectoryLock subclass: LateDirectoryLock
+
+  tryNumber: number :: Integer -> Integer =>
+    (1 to: 3) do: [:n |
+      lock := DirectoryLock spawnWith: #{#dataDir => self.dataDir, #holder => "engine {n}"}
+      n < 3 ifTrue: [lock stop]
+    ]
+    super tryNumber: number

@@ -1,0 +1,28 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A `DirectoryLock` whose last look at the numbers is out of date, as it can be
+/// if others are deleted while the directory is read.
+///
+/// It is held up before it links 1. Meanwhile engines have had 1, 2 and 3. While
+/// it looks, engine 3 ends, and engine 4 takes the directory.
+///
+/// ## Examples
+/// ```beamtalk
+/// StaleDirectoryLock spawnWith: #{#dataDir => dir, #holder => "stale"}   // raises
+/// ```
+typed DirectoryLock subclass: StaleDirectoryLock
+  late state: third :: DirectoryLock
+
+  tryNumber: number :: Integer -> Integer =>
+    #("engine 1", "engine 2") do: [:name | (self engine: name) stop]
+    self.third := self engine: "engine 3"
+    super tryNumber: number
+
+  lastNumber -> Integer =>
+    self.third stop
+    self engine: "engine 4"
+    1
+
+  engine: name :: String -> DirectoryLock =>
+    DirectoryLock spawnWith: #{#dataDir => self.dataDir, #holder => name}

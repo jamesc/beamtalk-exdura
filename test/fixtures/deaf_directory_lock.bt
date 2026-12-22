@@ -1,0 +1,17 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A `DirectoryLock` that cannot accept a connection the first time, as when
+/// there are too many open files.
+///
+/// ## Examples
+/// ```beamtalk
+/// DeafDirectoryLock spawnWith: #{#dataDir => dir, #holder => "deaf"}
+/// ```
+typed DirectoryLock subclass: DeafDirectoryLock
+  state: failed :: Boolean = false
+
+  nextConnectionOn: socket :: Tuple -> Object =>
+    self.failed ifTrue: [^super nextConnectionOn: socket]
+    self.failed := true
+    Result error: #emfile

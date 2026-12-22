@@ -1,0 +1,311 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Who gets a data directory, and when it is free again.
+typed TestCase subclass: DirectoryLockTest
+  field: dir :: String = ""
+  field: table :: Symbol = #none
+
+  // A load can be noticed by every engine on the node.
+  class serial -> Boolean => true
+
+  setUp -> Self =>
+    self.dir := ScratchStore freshDirectory: "directoryLockTest"
+    self.table := "locks_{System uniqueId}" asAtom
+    Ets new: self.table type: #set
+    self
+
+  /// Stop every lock and node that a test has started and not stopped.
+  tearDown -> Nil =>
+    locks := Ets named: self.table
+    locks keys do: [:key |
+      (locks at: key) match: [
+        lock :: DirectoryLock -> lock stop;
+        peer -> PeerNode stop: peer
+      ]
+    ]
+    locks delete
+    nil
+
+  start: holder :: String in: dir :: String -> DirectoryLock =>
+    lock := DirectoryLock spawnWith: #{#dataDir => dir, #holder => holder}
+    (Ets named: self.table) at: System uniqueId put: lock
+    lock
+
+  start: holder :: String -> DirectoryLock => self start: holder in: self.dir
+
+  /// The reason in the `EventStoreError` that keeps a lock from starting.
+  refusalOf: block :: Block(Object) -> Object | Nil =>
+    (Result tryDo: block) match: [
+      Result ok: _ -> nil;
+      Result error: e -> e hint
+    ]
+
+  /// Fails unless a new lock on `dir` is refused in the name of `holder`.
+  assert: dir :: String isHeldBy: holder :: String -> Nil =>
+    self assert: (DirectoryLock holderOf: dir) equals: {#held, holder}
+    refusal :: Object := self refusalOf: [self start: "intruder" in: dir]
+    self assert: (refusal printString includesSubstring: "is in use by {holder}")
+    self assert: (DirectoryLock holderOf: dir) equals: {#held, holder}
+    nil
+
+  names -> List(String) => (File listDirectory: self.dir ++ "/lock") unwrap sort
+
+  // === One holder ===
+  testASecondHolderIsRefused -> Nil =>
+    self assert: (DirectoryLock holderOf: self.dir) equals: nil
+    self start: "first"
+    self assert: self.dir isHeldBy: "first"
+    self assert: self names equals: #("1")
+
+  testEveryPathToTheDirectoryIsTheSame -> Nil =>
+    self start: "first"
+    absolute := (File absolutePath: self.dir) unwrap
+    link := absolute ++ "/link"
+    ((Erlang file) make_symlink: absolute with: link) unwrap
+    #(absolute, link, "{self.dir}/../directoryLockTest", "{self.dir}/")
+      do: [:path | self assert: path isHeldBy: "first"]
+
+  // Linux takes at most 107 bytes for the address of a socket.
+  testALongPath -> Nil =>
+    part := "directory-with-a-long-name-"
+    long := "{self.dir}/{part}{part}{part}/{part}{part}{part}"
+    before := self linksInTemp
+    first := self start: "first" in: long
+    self assert: long isHeldBy: "first"
+    first stop
+    self start: "second" in: long
+    self assert: long isHeldBy: "second"
+    self assert: self linksInTemp equals: before
+
+  // Its characters are few enough, but not its bytes.
+  testAPathOfManyBytes -> Nil =>
+    long := "{self.dir}/{"é" repeat: 50}"
+    self assert: long size < DirectoryLock longestPath
+    size := DirectoryLock
+      withAddressOf: "1"
+      in: long
+      do: [:address |
+        path :: Binary := address at: #path
+        path size
+      ]
+    self assert: size <= DirectoryLock longestPath
+
+  linksInTemp -> List(String) =>
+    (File listDirectory: File tempDirectory) unwrap select: [:name | name startsWith: "exdura-"]
+
+  testOneOfManyGetsADirectory -> Nil =>
+    first := self start: "first"
+    first kill
+    dir := self.dir
+    table := Ets named: self.table
+    (1 to: 5) do: [:round |
+      done := Ets new: "{self.table}_{round}" asAtom type: #set
+      (1 to: 12) do: [:n |
+        (Erlang erlang) spawn: [
+          outcome := Result
+            tryDo: [DirectoryLock spawnWith: #{#dataDir => dir, #holder => "{round}-{n}"}]
+          outcome isOk ifTrue: [table at: {round, n} put: outcome unwrap]
+          done at: {round, n} put: outcome isOk
+        ]
+      ]
+      ScratchCore waitFor: "all to try" until: [done size =:= 12]
+      won := done keys select: [:key | (done at: key) =:= true]
+      done delete
+      self assert: won size equals: 1
+      winner :: DirectoryLock := table at: won first
+      {_, number} := won first
+      self assert: (DirectoryLock holderOf: dir) equals: {#held, "{round}-{number}"}
+      round isEven ifTrue: [winner kill] ifFalse: [winner stop]
+    ]
+
+  testOneThatWasOvertakenGivesWay -> Nil =>
+    refusal :: Object := self
+      refusalOf: [LateDirectoryLock spawnWith: #{#dataDir => self.dir, #holder => "late"}]
+    self assert: (refusal printString includesSubstring: "is in use by engine 3")
+    self assert: (DirectoryLock holderOf: self.dir) equals: {#held, "engine 3"}
+    self assert: self names equals: #("1", "3")
+
+  // The listing shows neither the number of the holder nor the one before.
+  testOneWithAnOldListingGivesWay -> Nil =>
+    refusal :: Object := self
+      refusalOf: [StaleDirectoryLock spawnWith: #{#dataDir => self.dir, #holder => "stale"}]
+    self assert: (refusal printString includesSubstring: "is in use by engine 4")
+    self assert: (DirectoryLock holderOf: self.dir) equals: {#held, "engine 4"}
+    self assert: self names equals: #("4")
+
+  // The proof in the class needs this order.
+  testOldNumbersAreDeletedInAscendingOrder -> Nil =>
+    names := #("10", "x.new", "9", "12", "007", "2", "11", "notes")
+    self assert: (DirectoryLock numbersBelow: 11 among: names) equals: #(2, 9, 10)
+
+  // === Many OS processes ===
+
+  // A peer that has the directory is killed, and the others try again at once.
+  testOneOfManyProcessesGetsADirectory -> Nil =>
+    peers := self startPeers: 4
+    (1 to: 4) do: [:round |
+      outcomes := self on: peers call: #class_take:as: args: [:n | #(self.dir, "{round}-{n}")]
+      won := (1 to: 4) asList select: [:n | (outcomes at: n) =:= #won]
+      self assert: won size equals: 1
+      winner := won first
+      self assert: (DirectoryLock holderOf: self.dir) equals: {#held, "{round}-{winner}"}
+      OS run: "kill -9 {PeerNode osPidOf: (peers at: winner)}"
+      peers := peers
+        collect: [:peer | peer =:= (peers at: winner) ifTrue: [self startPeer] ifFalse: [peer]]
+    ]
+
+  testNoTwoProcessesHaveADirectoryAtOnce -> Nil =>
+    peers := self startPeers: 4
+    marker := self.dir ++ "/marker"
+    outcomes := self on: peers call: #class_race:marker:times: args: [:_ | #(self.dir, marker, 150)]
+    outcomes do: [:outcome :: Tuple |
+      {won :: Integer, clashes} := outcome
+      self assert: won > 0
+      self assert: clashes equals: 0
+    ]
+    self assert: (DirectoryLock holderOf: self.dir) equals: nil
+
+  startPeer -> Pid =>
+    peer := PeerNode start
+    (Ets named: self.table) at: System uniqueId put: peer
+    peer
+
+  startPeers: count :: Integer -> List(Pid) =>
+    Parallel all: ((1 to: count) asList collect: [:_ | [self startPeer]])
+      |> collect: [:started | started unwrap]
+
+  /// What each peer answers. They all do it at the same time. `block` answers the
+  /// arguments for a peer's number.
+  on: peers :: List(Pid)
+      call: selector :: Symbol
+      args: block :: Block(Integer, List) -> List(Dynamic) =>
+    calls := (1 to: peers size) asList collect: [:n |
+      [PeerNode on: (peers at: n) run: {#'bt@peer_locks', selector, #(nil) ++ (block value: n)}]
+    ]
+    (Parallel all: calls timeout: 60000) collect: [:done | done unwrap]
+
+  // === After the end of a holder ===
+  testTheNextOneGetsItAtOnce -> Nil =>
+    (1 to: 20) do: [:n |
+      lock := self start: "engine {n}"
+      self assert: (DirectoryLock holderOf: self.dir) equals: {#held, "engine {n}"}
+      self assert: self names equals: #(n printString)
+      n isEven ifTrue: [lock kill] ifFalse: [lock stop]
+    ]
+    self assert: (DirectoryLock holderOf: self.dir) equals: nil
+
+  testWhatIsNoLockDoesNotMatter -> Nil =>
+    lockDir := self.dir ++ "/lock"
+    (File mkdirAll: lockDir) unwrap
+    #("7", "x.new", "007", "notes")
+      do: [:name | (File writeAll: "{lockDir}/{name}" contents: "rubbish") unwrap]
+    self start: "first"
+    self assert: self.dir isHeldBy: "first"
+    self assert: self names equals: #("007", "8", "notes")
+
+  // A link to nowhere is listed, and yet there is no such file.
+  testANumberThatIsNoFile -> Nil =>
+    path := self.dir ++ "/lock/5"
+    (File mkdirAll: self.dir ++ "/lock") unwrap
+    ((Erlang file) make_symlink: "nowhere" with: path) unwrap
+    refusal :: Object := self refusalOf: [self start: "first"]
+    self assert: (refusal printString includesSubstring: "Failed to connect to {path}: ")
+
+  // They belong to engines that are starting. None of them says anything.
+  testWhatOthersListenOnIsKept -> Nil =>
+    (File mkdirAll: self.dir ++ "/lock") unwrap
+    names := (1 to: 8) asList collect: [:n | "{n}.new"]
+    sockets := names collect: [:name | DirectoryLock listenAt: name in: self.dir]
+    self start: "first"
+    left := self names
+    sockets do: [:socket | (Erlang socket) close: socket]
+    self assert: left equals: #("1") ++ names
+
+  // === A holder that is slow ===
+  testConnectionsDoNotPileUp -> Nil =>
+    self start: "first"
+    (1 to: 400) do: [:_ | self assert: (DirectoryLock holderOf: self.dir) equals: {#held, "first"}]
+
+  testAHolderThatDoesNotAnswerStillHolds -> Nil =>
+    lock := self start: "first"
+    (Erlang erlang) suspend_process: lock pid
+    held := DirectoryLock holderOf: self.dir
+    refusal :: Object := self refusalOf: [self start: "intruder"]
+    (Erlang erlang) resume_process: lock pid
+    self assert: held equals: {#held, nil}
+    self assert: (refusal printString includesSubstring: "another engine, which does not answer")
+    self assert: self.dir isHeldBy: "first"
+
+  // Anybody who may write to the directory can have sent it.
+  testWhatAHolderSaysIsChecked -> Nil =>
+    long := "x" repeat: 5000
+    #(
+      {"engine é", "engine é"},
+      {"line\nanother", nil},
+      {(Binary fromBytes: #(27)) asStringUnchecked ++ "[31mred", nil},
+      {"", nil},
+      {long, long take: DirectoryLock longestHolder}
+    )
+      do: [:each |
+        {sent, shown} := each
+        lock := self start: sent
+        self assert: (DirectoryLock holderOf: self.dir) equals: {#held, shown}
+        lock stop
+      ]
+    self assert: (DirectoryLock holderFrom: (Binary fromBytes: #(255, 254))) equals: nil
+
+  // Linux says that it is busy. macOS refuses, as if nobody listened.
+  testAHolderWithAFullQueueStillHolds -> Nil =>
+    lock := self start: "first"
+    {_, system} := (Erlang os) type
+    (Erlang erlang) suspend_process: lock pid
+    (1 to: 200) do: [:_ | DirectoryLock isDead: "1" in: self.dir]
+    held := DirectoryLock holderOf: self.dir
+    (Erlang erlang) resume_process: lock pid
+    self assert: held equals: (system =:= #darwin ifTrue: [nil] ifFalse: [{#held, nil}])
+    self assert: self.dir isHeldBy: "first"
+
+  testAHolderAcceptsAgainAfterAFailure -> Nil =>
+    lock := DeafDirectoryLock spawnWith: #{#dataDir => self.dir, #holder => "deaf"}
+    (Ets named: self.table) at: System uniqueId put: lock
+    self assert: self.dir isHeldBy: "deaf"
+
+  // === Failures ===
+  testADirectoryThatCannotHaveALock -> Nil =>
+    (File mkdirAll: self.dir) unwrap
+    (File writeAll: self.dir ++ "/lock" contents: "") unwrap
+    refusal :: Object := self refusalOf: [self start: "first"]
+    self assert: (refusal printString includesSubstring: "Failed to list {self.dir}/lock: ")
+    self assert: (refusal printString includesSubstring: "enotdir")
+
+  testNoPathIsShortEnough -> Nil =>
+    name := "n" repeat: 100
+    reason := ScratchStore
+      reasonFrom: [DirectoryLock withAddressOf: name in: self.dir do: [:_ | nil]]
+    self assert: reason equals: {#io, "{self.dir}/lock/{name}", #enametoolong}
+
+  testAFailureLeavesNothingInTheTemporaryDirectory -> Nil =>
+    part := "directory-with-a-long-name-"
+    long := "{self.dir}/{part}{part}{part}/{part}{part}{part}"
+    before := self linksInTemp
+    failed := Result
+      tryDo: [DirectoryLock withAddressOf: "1" in: long do: [:_ | self error: "a failure"]]
+    self assert: failed isError
+    self assert: self linksInTemp equals: before
+
+  // === Reloads ===
+  testAReloadDoesNotGiveItUp -> Nil =>
+    lock := self start: "first"
+    #(DirectoryLock, DurableFile, EventStoreError) do: [:class |
+      Reloader reload: class times: 2 every: 0
+      self assert: lock isAlive
+      self assert: self.dir isHeldBy: "first"
+      self assert: self names equals: #("1")
+    ]
+    Reloader restore: DirectoryLock
+    Reloader restore: DurableFile
+    Reloader restore: EventStoreError
+    lock stop
+    self start: "second"
+    self assert: self.dir isHeldBy: "second"

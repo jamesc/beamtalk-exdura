@@ -28,6 +28,10 @@ type CoreOptions = #{
 /// The executions stop before anything they depend on. They go on from their
 /// histories when the engine runs again, however it stopped.
 ///
+/// One engine at a time can use a data directory, on this node or any other of
+/// this machine. `DirectoryLock` says how, and what it does not cover: engines on
+/// other machines that share a network file system, and Windows.
+///
 /// While the engine does not run, a request raises an `EventStoreError` with
 /// reason `{#engineNotRunning}` if it did nothing, or `{#outcomeUnknown,
 /// workflowId}` if it may have been carried out.
@@ -47,7 +51,7 @@ typed Supervisor subclass: ExduraCore
   /// time in milliseconds between two writes of one attempt's heartbeat details, 5000 if it is not
   /// given (SPEC.md §4.3). `#name` is the prefix of the registered names; give each engine on a
   /// node its own. Raises an `EventStoreError` if the data directory is not one of v0.3.0 (SPEC.md
-  /// §9).
+  /// §9), and one with reason `{#directoryInUse, dataDir, holder}` if another engine uses it.
   ///
   ///   ExduraCore start: #{#dataDir => "data"}
   class start: options :: CoreOptions -> ExduraCore =>
@@ -57,22 +61,49 @@ typed Supervisor subclass: ExduraCore
     interval := options at: #heartbeatWriteInterval ifAbsent: [5000]
     ((interval isKindOf: Integer) and: [interval >= 0])
       ifFalse: [self error: "#heartbeatWriteInterval must be an Integer, 0 or more"]
-    self spawnWith: #{
+    dataDir := options at: #dataDir
+    // The lock creates the files, once no other engine can.
+    HistoryStore check: dataDir
+    arguments := #{
       #heartbeatWriteInterval => interval,
-      #store => (HistoryStore openAt: (options at: #dataDir)),
+      #store => (HistoryStore dataDir: dataDir),
       #limit => limit,
       #name => (options at: #name ifAbsent: [#exduraCore])
     }
+    [self spawnWith: arguments] on: Error do: [:e | self startFailed: e dataDir: dataDir]
+
+  /// Raise the error of the part that did not start, if it is one of the store.
+  class startFailed: problem :: Error dataDir: dataDir :: String -> Never =>
+    (problem details at: #cause ifAbsent: [nil]) match: [
+      cause :: EventStoreError -> cause signal;
+      _ -> nil
+    ]
+    // One with the same name fails for that name first.
+    (DirectoryLock holderOf: dataDir) match: [
+      {#held, holder} -> EventStoreError directoryInUse: dataDir by: holder;
+      _ -> problem signal
+    ]
 
   strategy -> Symbol => #oneForAll
 
   childSpecs -> List(SupervisionSpec) =>
     self awaitPredecessor
+    store :: HistoryStore := self args at: #store
+    process := "OS process {System pid} on host {System hostname}"
+    lock := DirectoryLock supervisionSpec
+      withName: (self nameOf: "Lock")
+      withRestart: #permanent
+      withArgs: #{
+        #dataDir => store dataDir,
+        #holder => "engine {self args at: #name}, {process}",
+        #executions => (self nameOf: "Executions"),
+        #tasks => (self nameOf: "Tasks")
+      }
     registry := ExecutionRegistry supervisionSpec
       withName: (self nameOf: "Registry")
       withRestart: #permanent
       withArgs: #{
-        #store => (self args at: #store),
+        #store => store,
         #registry => (self nameOf: "Registry"),
         #pool => (self nameOf: "Pool"),
         #executions => (self nameOf: "Executions"),
@@ -92,8 +123,9 @@ typed Supervisor subclass: ExduraCore
         #executions => (self nameOf: "Executions")
       }
     // The registry comes after the executions, because it starts them when it
-    // starts. The stopper comes last, so that it stops them first.
-    #(tasks, pool, executions, registry, stopper)
+    // starts. The stopper comes last, so that it stops them first. The lock
+    // comes before everything that uses the data directory.
+    #(lock, tasks, pool, executions, registry, stopper)
 
   /// Start an execution, and answer its id once it is stored. See
   /// `ExecutionRegistry start:id:args:`.
@@ -255,7 +287,7 @@ typed Supervisor subclass: ExduraCore
   /// all the same, and fails if a name is still taken.
   awaitPredecessor -> Nil =>
     deadline := (Time monotonic: #millisecond) + 10000
-    #("Stopper", "Registry", "Executions", "Pool", "Tasks") do: [:part |
+    #("Stopper", "Registry", "Executions", "Pool", "Tasks", "Lock") do: [:part |
       [(self isOrphan: (self nameOf: part)) and: [(Time monotonic: #millisecond) < deadline]]
         whileTrue: [Timer sleep: 2]
     ]
