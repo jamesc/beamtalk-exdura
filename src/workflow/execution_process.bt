@@ -838,6 +838,8 @@ typed Server subclass: ExecutionProcess
   closeWith: type :: Symbol payload: payload :: Dictionary asked: asked :: String -> Nil =>
     self.renewing ifTrue: [^nil]
     self.body := nil
+    // If it failed in `registerQueries:`, what it registered is all there is.
+    self.queryProgress := self.queryProgress registered
     // Inputs that no step delivered are never acted on (SPEC.md §5.2).
     self.unread do: [:event | (self isInput: event) ifFalse: [^self mismatch: event asked: asked]]
     self noteReplayed
@@ -853,7 +855,11 @@ typed Server subclass: ExecutionProcess
     self stopKept
     type =:= #WorkflowContinuedAsNew ifTrue: [^self startNextRun: closing]
     self.ended := true
-    self registryProcess closed: self.record queries: self.queries!
+    // An execution that is stopped before its queries are registered has no state
+    // to answer them from (SPEC.md §4.6).
+    self.queryProgress isRegistered
+      ifTrue: [self registryProcess closed: self.record queries: self.queries!]
+      ifFalse: [self registryProcess update: self.record!]
     self releaseChildren
     self stopWith: #normal
     nil

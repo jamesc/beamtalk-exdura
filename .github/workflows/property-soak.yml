@@ -6,6 +6,9 @@
 # a failure prints the smallest failing case and a token that replays it:
 #
 #   beamtalk test --property-replay TOKEN
+#
+# A scheduled run that fails opens an issue with that, or adds a comment to the
+# one that is open.
 
 name: Property soak
 
@@ -52,4 +55,37 @@ jobs:
         env:
           BEAMTALK_PROPERTY_SEED: ${{ inputs.seed || 'random' }}
           BEAMTALK_PROPERTY_CASES: ${{ inputs.cases || '5000' }}
-        run: beamtalk test test/property --property-timeout-cap 900
+        # bash, given by name, stops at a failure before the pipe too.
+        shell: bash
+        run: beamtalk test test/property --property-timeout-cap 2700 2>&1 | tee "soak-otp-${{ matrix.otp }}.log"
+
+      - name: Keep the log of a failure
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-otp-${{ matrix.otp }}
+          path: soak-otp-${{ matrix.otp }}.log
+          if-no-files-found: ignore
+
+  report:
+    name: Report a failed nightly run
+    needs: soak
+    # A job that runs out of time counts as cancelled, not as failed.
+    if: always() && github.event_name == 'schedule' && needs.soak.result != 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: logs
+          merge-multiple: true
+
+      - name: Open an issue, or comment on the open one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: .github/scripts/report-soak.sh logs

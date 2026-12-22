@@ -215,7 +215,7 @@ typed TestCase subclass: ExecutionSuspendedTest
       equals: {#queryStateNotAvailable, "wf-1"}
     self
       assert: (self messageOf: [core query: "wf-1" name: "status"])
-      equals: "The query state of workflow wf-1 is not available: it was closed without running its code, as when it is cancelled while it is suspended"
+      equals: "The query state of workflow wf-1 is not available: it closed before its body began, or was cancelled while it was suspended"
     self engine restart
     self
       assert: (self messageOf: [self engine core query: "wf-1" name: "status"])

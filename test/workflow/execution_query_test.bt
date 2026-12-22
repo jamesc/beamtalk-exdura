@@ -90,6 +90,26 @@ typed TestCase subclass: ExecutionQueryTest
       self assert: record error equals: "cannot register"
     ]
 
+  // A child that its parent stops then has no query state, not even the half
+  // of it that was set.
+  testAChildStoppedBeforeItsQueriesAreRegisteredHasNoState -> Nil =>
+    gate := Ets new: #gatedQueriesWorkflow type: #set
+    [
+      self engine
+        run: "wf-1"
+        steps: #({#childOf, GatedQueriesWorkflow, #run:, #(1)}, {#hold, "parent"})
+      childId := (self engine awaitChildren: 1 of: "wf-1") first
+      ScratchCore waitFor: "registerQueries:" until: [gate includesKey: #entered]
+      self engine release: "parent"
+      self assert: (self engine await: childId) error equals: "Parent workflow closed"
+      #("status", "nope") do: [:name |
+        self
+          assert: (ScratchStore reasonFrom: [self engine core query: childId name: name])
+          equals: {#queryStateNotAvailable, childId}
+      ]
+    ] ensure: [gate delete]
+    nil
+
   /// Start a `GatedQueriesWorkflow` for `block`.
   withGate: block :: Block(Ets, Object) -> Nil =>
     gate := Ets new: #gatedQueriesWorkflow type: #set
