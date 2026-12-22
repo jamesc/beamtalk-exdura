@@ -106,14 +106,30 @@ If the process crashes after step 3, the engine replays events 1-3 (skipping the
   go on after a node restart
 - **HTTP API** — start, look at, signal, query, cancel and resume workflows as JSON
 
+## What one node can do
+
+Measured on 2026-12-22 on a virtual machine with 4 CPUs and a very fast disk. A slower disk makes
+each step slower.
+
+- **Throughput:** about 500 to 600 workflows with five activities each per second, or about 1,300
+  with one. The CPU is the limit.
+- **Waiting:** 100,000 workflows that wait for a signal took about 4 GiB of memory, and one was
+  answered about 1 ms after its signal.
+- **Recovery:** after `kill -9` with 10,000 unfinished workflows, the engine answered again after
+  3.5 seconds, and all of them went on within 10 seconds. No recorded step was lost or ran again.
+
+[docs/load-test.md](docs/load-test.md) has all results, and `bench/run.sh` measures your machine.
+
 ## Limits
 
 - **Finished workflows are kept.** Nothing deletes the history of a finished workflow, so disk
-  use grows with every workflow you run, and so does memory, a little.
+  use grows with every workflow you run (about 4 KiB each in the load test), and so does memory
+  (about 1.3 KiB each).
 - **A start reads every history,** those of finished workflows too, so it takes longer the more
   there are. The same happens if an internal part of the engine crashes while the node runs. No
   workflow is lost, but until the histories are read, requests fail with `#engineNotRunning` or
-  have to wait.
+  have to wait. In the load test that took 2 seconds with 10,000 finished workflows, and 11
+  seconds with 50,000.
 - **One node.** A data directory belongs to one engine at a time.
 
 ## Activity heartbeats
@@ -333,6 +349,7 @@ src/              Library source — engine, actors, data model
 test/             BUnit test suites
 test/fixtures/    Test-only workflows and activities
 bench/            Load test, a package of its own
+docs/             Results of the load test
 SPEC.md           Full specification
 CHANGELOG.md      What changed in each version
 AGENTS.md         Agent development guide
