@@ -72,9 +72,41 @@ typed TestCase subclass: LoadedCodeTest
     Reloader reload: GatedBlocks times: 1 every: 0
     self assert: (self settle: "GatedBlocks" since: version) < 500
 
-  testSettleGivesUpWhenThereIsNoLoadToWaitFor -> Nil =>
+  testSettleDoesNotWaitForAPurgeWithoutALoad -> Nil =>
     version := LoadedCode versionOf: "GatedBlocks"
     Reloader reload: GatedBlocks times: 1 every: 0
     module :: Symbol := LoadedCode moduleOf: "GatedBlocks"
     (Erlang code) purge: module
-    self assert: (self settle: "GatedBlocks" since: version) >= 500
+    self assert: (self settle: "GatedBlocks" since: version) < 500
+
+  // The load purges the oldest version, and then has the class registered. The
+  // class is held up here, so the purge is over and the new version not current.
+  testSettleWaitsForALoadUnderWay -> Nil =>
+    table := Ets new: "loadedCode{System uniqueId}" asAtom type: #set
+    versions := Reloader versions: 2 of: GatedBlocks
+    first := LoadedCode versionOf: "GatedBlocks"
+    Reloader load: (versions take: 1) every: 0
+    second := LoadedCode versionOf: "GatedBlocks"
+    module :: Symbol := LoadedCode moduleOf: "GatedBlocks"
+    // The runtime's own modules have no types here.
+    @expect type
+    class :: Pid := (Erlang beamtalk_class_registry) whereis_class: #GatedBlocks
+    (Erlang sys) suspend: class
+    [
+      [Reloader load: versions rest every: 0] fork
+      ScratchCore waitFor: "the purge" until: [((Erlang erlang) check_old_code: module) not]
+      settler := (Erlang erlang) spawn: [
+        LoadedCode settle: "GatedBlocks" since: first
+        table at: #settled put: (LoadedCode versionOf: "GatedBlocks")
+      ]
+      ScratchCore
+        waitFor: "it to wait"
+        until: [
+          (table includesKey: #settled)
+            or: [((Erlang erlang) process_info: settler with: #status) =:= {#status, #waiting}]
+        ]
+      self deny: (table includesKey: #settled)
+    ] ensure: [(Erlang sys) resume: class]
+    ScratchCore waitFor: "the load" until: [table includesKey: #settled]
+    self deny: (table at: #settled) =:= second
+    table delete

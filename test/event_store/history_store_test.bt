@@ -166,19 +166,21 @@ typed TestCase subclass: HistoryStoreTest
     (File writeBinary: "{self.dir}/FORMAT" contents: <<255:8, 0:8>>) unwrap
     self refuses: "<<FF 00>>"
 
-  // Written by the v0.2.0 store itself, which still ships beside this one.
+  // It kept a history as bare ETF terms, and a record for each execution.
   testADirectoryV020WroteIsRefused -> Nil =>
     self.dir := ScratchStore freshDirectory: "history-store-v2"
-    old := EventStore spawnWith: #{#dataDir => self.dir}
-    execution := WorkflowExecution new: #{
-      #workflowId => "wf-1",
-      #workflowType => "OrderWorkflow",
-      #status => #completed
+    event := #{
+      #eventId => 1,
+      #eventType => #WorkflowStarted,
+      #timestamp => 1700000000001,
+      #payload => #{#workflowId => "wf-1", #workflowType => "OrderWorkflow", #args => #()}
     }
-    old createExecution: execution
-    old appendEvents: "wf-1" events: #(ScratchStore started: "wf-1")
-    old stop
-    self assert: (ScratchStore contentsUnder: self.dir) size > 1
+    execution := #{#workflowId => "wf-1", #workflowType => "OrderWorkflow", #status => #completed}
+    #({"events", event}, {"executions", execution}) do: [:each |
+      {folder, term} := each
+      (File mkdirAll: "{self.dir}/{folder}") unwrap
+      (File writeBinary: "{self.dir}/{folder}/wf-1.etf" contents: (Binary serialize: term)) unwrap
+    ]
     self refuses: nil
     // Either kind of file is enough.
     (File deleteAll: "{self.dir}/events") unwrap

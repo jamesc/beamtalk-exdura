@@ -1,4 +1,4 @@
-/// Test activities for ActivityWorkerPool tests (BT-1495).
+/// Test activities.
 ///
 /// Provides activities that succeed, crash, or block for testing
 /// worker pool behavior including crash recovery and timeout enforcement.

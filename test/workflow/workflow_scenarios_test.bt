@@ -1,0 +1,82 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Workflows as a user of the package writes them, run through `ExduraClient`.
+/// The tests of the engine use `ScriptedWorkflow` instead.
+typed TestCase subclass: WorkflowScenariosTest
+  field: client :: ExduraClient | Nil = nil
+
+  setUp -> Self =>
+    self.client := ExduraClient connect: #{
+      #dataDir => (ScratchStore freshDirectory: "workflow-scenarios")
+    }
+    self
+
+  tearDown -> Nil => self connected destroy
+
+  connected -> ExduraClient =>
+    client :: ExduraClient := self.client
+    client
+
+  /// Run a workflow to its end, and answer its result.
+  run: workflowClass :: Workflow class id: id :: String with: input :: Object -> Object =>
+    (self connected start: workflowClass id: id args: #(input) taskQueue: "default" options: #{}
+    ) result
+
+  typesOf: id :: String -> List(Symbol) =>
+    (self connected eventStore readEvents: id fromSeq: 1) collect: [:e | e eventType]
+
+  // Children run beside each other, and their results come back in order.
+  testABatchFansOutAndIn -> Nil =>
+    self assert: (self run: BatchProcessor id: "batch" with: #(3, 5, 7)) equals: #(6, 10, 14)
+    started := (self typesOf: "batch") select: [:type | type =:= #ChildWorkflowStarted]
+    self assert: started size equals: 3
+    // The records are the same after a restart.
+    before := self connected list: #{}
+    self assert: before size equals: 4
+    dataDir := self connected eventStore dataDir
+    self connected destroy
+    again := ExduraClient connect: #{#dataDir => dataDir}
+    after := again list: #{}
+    again destroy
+    self assert: after equals: before
+
+  testAnOrderAnswersItsQueries -> Nil =>
+    order := #{#orderId => "order-1", #status => "completed"}
+    self assert: (self run: OrderWorkflow id: "order-1" with: "order-1") equals: order
+    self assert: (self connected query: "order-1" name: "getStatus") equals: "completed"
+    self assert: (self connected query: "order-1" name: "getOrder") equals: order
+
+  testAWorkflowSleepsBetweenActivities -> Nil =>
+    counter := Ets new: #scenarioCalls type: #set
+    counter at: #callCount put: 0
+    [
+      self
+        run: SleepWorkflow
+        id: "sleep"
+        with: #{#input => "a", #counterTableName => #scenarioCalls}
+      self
+        assert: (self typesOf: "sleep")
+        equals: #(
+          #WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #TimerStarted, #TimerFired,
+          #ActivityScheduled, #ActivityCompleted, #WorkflowCompleted
+        )
+      self
+        assert: (counter at: #callCount)
+        equals: 2
+    ] ensure: [counter delete]
+
+  testAVersionPointChoosesTheBranch -> Nil =>
+    self assert: (self run: VersionedWorkflowV1 id: "v1" with: "x") equals: "v1-result"
+    self assert: (self run: VersionedWorkflowV2 id: "v2" with: "x") equals: "v2-result"
+    self assert: (self run: MultiVersionWorkflow id: "both" with: "x") equals: "pay-v1:notify-v2"
+
+  testTheClassesAUserBuildsOn -> Nil =>
+    #({Activity, Object}, {ContinueAsNewRequest, Value}, {CancellationError, Error}) do: [:each |
+      {aClass :: Class, parent} := each
+      above :: Class | Nil := aClass superclass
+      self assert: above equals: parent
+    ]
+    self assert: (TestActivities addNumbers: #(#{#a => 5, #b => 9})) equals: 14
+    caught := [CancellationError signal: "stop"] on: Error do: [:e | e message]
+    self assert: caught equals: "stop"

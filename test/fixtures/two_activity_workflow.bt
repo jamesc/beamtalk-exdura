@@ -1,6 +1,6 @@
 /// Test workflow that runs two activities (BT-1492).
 ///
-/// Used by WorkflowEngineTest to verify activity dispatch, event recording,
+/// Used by several tests to verify activity dispatch, event recording,
 /// and replay behavior.
 ///
 /// ## Examples

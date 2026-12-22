@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Test-only helpers for tests of the v0.3.0 event store.
+/// Test-only helpers for tests of the event store.
 ///
 /// ## Examples
 /// ```beamtalk

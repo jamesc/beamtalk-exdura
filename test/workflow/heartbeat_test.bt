@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Activity heartbeats on the v0.3.0 engine (SPEC.md §4.3).
+/// Activity heartbeats (SPEC.md §4.3).
 ///
 /// The engine here writes heartbeat details at most once a minute, so that
 /// which events a history holds does not depend on timing. The tests of the

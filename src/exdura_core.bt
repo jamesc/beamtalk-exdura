@@ -9,7 +9,7 @@ type CoreOptions = #{
   ?#name => Symbol
 }
 
-/// The v0.3.0 engine: one process per execution, with activities in worker
+/// The engine: one process per execution, with activities in worker
 /// processes (SPEC.md §7).
 ///
 /// It is a supervision tree of its own. `ExduraClient connect:` starts it under
@@ -315,24 +315,26 @@ typed Supervisor subclass: ExduraCore
   awaitPredecessor -> Nil =>
     deadline := (Time monotonic: #millisecond) + 10000
     #("Stopper", "Registry", "Executions", "Pool", "Tasks", "Lock") do: [:part |
-      [(self isOrphan: (self nameOf: part)) and: [(Time monotonic: #millisecond) < deadline]]
-        whileTrue: [Timer sleep: 2]
+      (self orphanNamed: (self nameOf: part)) ifNotNil: [:orphan |
+        left :: Integer := deadline - (Time monotonic: #millisecond) max: 0
+        PredecessorWatch await: orphan within: left
+      ]
     ]
     nil
 
-  /// Whether a process has this name, and its supervisor is dead.
-  isOrphan: name :: Symbol -> Boolean =>
+  /// The process that has this name, if its supervisor is dead.
+  orphanNamed: name :: Symbol -> Pid | Nil =>
     found :: Object := (Erlang erlang) whereis: name
     found match: [
       pid :: Pid -> [
         info :: Object := (Erlang erlang) process_info: pid with: #parent
         info match: [
-          {#parent, parent :: Pid} -> parent isAlive not;
+          {#parent, parent :: Pid} -> parent isAlive ifTrue: [nil] ifFalse: [pid];
           // It has died just now.
-          _ -> false
+          _ -> nil
         ]
       ] value;
-      _ -> false
+      _ -> nil
     ]
 
   /// Ask the registry something that changes nothing.

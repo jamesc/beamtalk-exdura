@@ -1,632 +1,247 @@
-/// Provides activity dispatch, replay, signal handling, and workflow variable
-/// storage for workflow execution.
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The `ctx` a workflow body uses for its steps (SPEC.md §4).
 ///
-/// WorkflowContext is an Actor that manages the replay cursor and event
-/// history. It dispatches activities to the engine during normal execution
-/// and returns cached results during replay. At each safe point (after
-/// runActivity: or sleep: returns), it drains buffered signals from the
-/// engine and makes them available for processing.
+/// It holds no state: each step is a call to the execution process, which
+/// answers when the step's outcome is known, however long that takes. The
+/// methods run in the body's process.
 ///
-/// Signal handlers are registered via onSignal:do: and fire when matching
-/// signals are drained. Workflow variables (setVar:to: / getVar:) provide
-/// mutable state accessible to signal handlers and condition blocks.
+/// Once the execution is asked to cancel, the step the body is in, or enters
+/// next, raises a `CancellationError`. Steps after that run as usual, so that
+/// the body can clean up (SPEC.md §4.8).
 ///
 /// ## Examples
 /// ```beamtalk
-/// ctx := WorkflowContext spawn
-/// ctx initWith: engine workflowId: "wf-1" history: events
-/// result := ctx runActivity: MyActivities method: #doWork: with: #(args)
+/// Workflow subclass: OrderWorkflow
+///   class run: order :: Object ctx: ctx :: WorkflowContext -> Object =>
+///     ctx runActivity: OrderActivities method: #reserveInventory: with: #(order)
 /// ```
-typed Actor subclass: WorkflowContext
-  state: engine :: WorkflowEngine
-  state: workflowId :: String = ""
-  state: replayCursor :: Integer = 0
-  state: eventHistory :: List(ExduraEvent) = #()
-  state: isReplaying :: Boolean = false
-  state: deliveredSignals :: List(Signal) = #()
-  state: signalHandlers :: Dictionary(String, Block) = #{}
-  state: workflowVars :: Dictionary(Symbol, Object) = #{}
-  state: receivedSignals :: List(Signal) = #()
-  state: snapshotInterval :: Integer = 100
-  state: eventsSinceSnapshot :: Integer = 0
-  state: queryHandlers :: Dictionary(String, Block) = #{}
-  state: workflowState :: Dictionary(Symbol, Object) = #{}
+typed Value subclass: WorkflowContext
+  field: execution :: ExecutionProcess
 
-  // ═══════════════════════════════════════════════════════════════════
-  // Class helpers — safe from the self-send state snapshot gotcha
-  // because class methods run in the class object's process.
-  // ═══════════════════════════════════════════════════════════════════
+  // === Activities ===
 
-  /// Peek at the next event pair in the history, skipping StateSnapshot/
-  /// SignalReceived metadata events. Returns a List:
-  ///   #(firstType, secondType, firstIdx, secondIdx)
-  /// If no event exists at a position, its type is #none and idx is 0.
+  /// Run an activity once and answer its result. Raises an `Error` with the
+  /// reason if it fails.
   ///
-  /// ## Examples
-  /// ```beamtalk
-  /// #[ft, st, fi, si] := WorkflowContext peekEventPair: 1 history: events
-  /// ```
-  class peekEventPair: cursor :: Integer history: eventHistory :: List(ExduraEvent) -> List =>
-    skippable := self countSkippableEventsFrom: cursor + 1 history: eventHistory
-    firstIdx := cursor + skippable + 1
-    firstIdx > eventHistory size ifTrue: [^#(#none, #none, 0, 0)]
-    firstType := (eventHistory at: firstIdx) eventType
-    secondIdx := firstIdx + 1
-    secondIdx > eventHistory size ifTrue: [^#(firstType, #none, firstIdx, 0)]
-    secondType := (eventHistory at: secondIdx) eventType
-    #(firstType, secondType, firstIdx, secondIdx)
-
-  /// Collect consecutive SignalReceived events from a history starting at fromIdx.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// WorkflowContext collectReplaySignalsFrom: 4 history: events
-  /// ```
-  class collectReplaySignalsFrom: fromIdx :: Integer
-      history: eventHistory :: List(ExduraEvent) -> List(Signal) =>
-    signals := #()
-    idx := fromIdx
-    scanning := true
-    [scanning and: [idx <= eventHistory size]] whileTrue: [
-      event := eventHistory at: idx
-      eventType := event eventType
-      eventType =:= #SignalReceived
-        ifTrue: [
-          sigPayload := event payload
-          signals := signals add: (Signal new: #{
-            #name => (sigPayload at: #signalName),
-            #payload => (sigPayload at: #payload)
-          }
-          )
-        ]
-        ifFalse: [scanning := eventType =:= #StateSnapshot]
-      idx := idx + 1
-    ]
-    signals
-
-  /// Count consecutive non-command events (StateSnapshot, SignalReceived)
-  /// starting from a given index.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// WorkflowContext countSkippableEventsFrom: 5 history: events
-  /// ```
-  class countSkippableEventsFrom: fromIdx :: Integer
-      history: eventHistory :: List(ExduraEvent) -> Integer =>
-    idx := fromIdx
-    skippable := #(#StateSnapshot, #SignalReceived)
-    [idx <= eventHistory size and: [skippable includes: (eventHistory at: idx) eventType]]
-      whileTrue: [idx := idx + 1]
-    idx - fromIdx
-
-  /// Find a signal by name in a list. Returns a SignalSearchResult.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// WorkflowContext findSignal: "approve" in: signals
-  /// ```
-  class findSignal: name :: String in: signals :: List(Signal) -> SignalSearchResult =>
-    self findSignal: name in: signals idx: 1
-
-  /// Recursive helper to find a signal by name.
-  class findSignal: name :: String
-      in: signals :: List(Signal)
-      idx: idx :: Integer -> SignalSearchResult =>
-    idx > signals size ifTrue: [^SignalSearchResult new: #{#found => false}]
-    sig := signals at: idx
-    sig name =:= name ifTrue: [
-      before := idx > 1 ifTrue: [signals from: 1 to: idx - 1] ifFalse: [#()]
-      after := idx < signals size ifTrue: [signals from: idx + 1 to: signals size] ifFalse: [#()]
-      ^SignalSearchResult new: #{#found => true, #signal => sig, #remaining => before ++ after}
-    ]
-    self findSignal: name in: signals idx: idx + 1
-
-  // ═══════════════════════════════════════════════════════════════════
-  // Initialization
-  // ═══════════════════════════════════════════════════════════════════
-
-  /// Initialize with engine, workflow ID, and event history.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// ctx initWith: engine workflowId: "wf-1" history: events
-  /// ```
-  initWith: anEngine :: WorkflowEngine
-      workflowId: anId :: String
-      history: aHistory :: List(ExduraEvent) -> Nil =>
-    self.engine := anEngine
-    self.workflowId := anId
-    self.eventHistory := aHistory
-    self.replayCursor := 1
-    self.isReplaying := aHistory size > 1
-    nil
-
-  /// Initialize from a snapshot for optimized replay.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// ctx initWithSnapshot: snapData engine: engine workflowId: "wf-1" history: fullHistory
-  /// ```
-  initWithSnapshot: snapshot :: ReplaySnapshot
-      engine: anEngine :: WorkflowEngine
-      workflowId: anId :: String
-      history: aHistory :: List(ExduraEvent) -> Nil =>
-    self.engine := anEngine
-    self.workflowId := anId
-    self.eventHistory := aHistory
-    self.replayCursor := 1
-    self.deliveredSignals := snapshot deliveredSignals
-    self.eventsSinceSnapshot := 0
-    self.isReplaying := aHistory size > 1
-    nil
-
-  /// Set the snapshot interval (number of events between snapshots).
-  setSnapshotInterval: interval :: Integer -> Nil =>
-    self.snapshotInterval := interval
-    nil
-
-  /// Get the engine reference (for testing).
-  getEngine -> WorkflowEngine => self.engine
-
-  // ═══════════════════════════════════════════════════════════════════
-  // Workflow variables and handlers
-  // ═══════════════════════════════════════════════════════════════════
-
-  /// Set a workflow variable.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// ctx setVar: #approved to: false
-  /// ```
-  setVar: name :: Symbol to: value :: Object -> Nil =>
-    self.workflowVars := self.workflowVars at: name put: value
-    nil
-
-  /// Get a workflow variable value.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// ctx getVar: #approved   // => false
-  /// ```
-  getVar: name :: Symbol -> Object | Nil =>
-    self.workflowVars at: name ifAbsent: [nil]
-
-  /// Return all workflow variables (for testing).
-  getVars -> Dictionary(Symbol, Object) => self.workflowVars
-
-  /// Register a signal handler block.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// ctx onSignal: "approve" do: [:payload :vars | vars at: #approved put: true]
-  /// ```
-  onSignal: name :: String
-      do: block :: Block(Object, Dictionary(Symbol, Object), Dictionary(Symbol, Object)) -> Nil =>
-    self.signalHandlers := self.signalHandlers at: name put: block
-    nil
-
-  /// Register a query handler block.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// ctx onQuery: "getStatus" do: [:snap | snap status]
-  /// ```
-  onQuery: queryName :: String do: handlerBlock :: Block(ActorSnapshot, Object) -> Nil =>
-    self.queryHandlers := self.queryHandlers at: queryName put: handlerBlock
-    nil
-
-  /// Return all registered query handlers.
-  queryHandlers -> Dictionary(String, Block) => self.queryHandlers
-
-  /// Set a workflow state field visible in query snapshots.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// ctx setState: #status to: "processing"
-  /// ```
-  setState: fieldName :: Symbol to: value :: Object -> Nil =>
-    self.workflowState := self.workflowState at: fieldName put: value
-    nil
-
-  /// Return the current workflow state as a Dictionary.
-  workflowState -> Dictionary(Symbol, Object) => self.workflowState
-
-  // ═══════════════════════════════════════════════════════════════════
-  // Command dispatch — runActivity, sleep, startChildWorkflow, version
-  //
-  // All replay logic is inlined to avoid the self-send state snapshot
-  // gotcha. peekEventPair: (class method) handles bounds checking and
-  // skippable-event counting, so the dispatch methods focus on the
-  // event type matching and state transitions.
-  // ═══════════════════════════════════════════════════════════════════
-
-  /// Execute an activity or return its cached result during replay.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// result := ctx runActivity: TestActivities method: #doubleIt: with: #(5)
-  /// ```
-  runActivity: activityClass :: Activity class
-      method: selector :: Symbol
-      with: args :: List(Object) -> Object =>
+  ///   ctx runActivity: OrderActivities method: #chargePayment: with: #(order)
+  runActivity: activityClass :: Class method: selector :: Symbol with: args :: List -> Dynamic =>
     self runActivity: activityClass method: selector with: args options: #{}
 
-  /// Execute an activity with options, or return cached result during replay.
+  /// Run an activity with a timeout or a retry policy, and answer its
+  /// result. Raises an `Error` with the reason if its last attempt fails or
+  /// times out, or, before anything is recorded, if an option is not valid.
   ///
-  /// ## Examples
-  /// ```beamtalk
-  /// result := ctx runActivity: TestActivities method: #doubleIt:
-  ///   with: #(5) options: #{#retryPolicy => #{#maximumAttempts => 3}}
-  /// ```
-  runActivity: activityClass :: Activity class
+  ///   ctx
+  ///     runActivity: OrderActivities
+  ///     method: #chargePayment:
+  ///     with: #(order)
+  ///     options: #{#retryPolicy => #{#maximumAttempts => 3}}
+  runActivity: activityClass :: Class
       method: selector :: Symbol
-      with: args :: List(Object)
-      options: options :: Dictionary(Symbol, Object) -> Object =>
-    // ── Replay path ──
-    self.isReplaying ifTrue: [
-      #[firstType, secondType, _firstIdx, secondIdx] := WorkflowContext
-        peekEventPair: self.replayCursor
-        history: self.eventHistory
-      (firstType =:= #ActivityScheduled and: [secondType =:= #ActivityCompleted]) ifTrue: [
-        completedEvent := self.eventHistory at: secondIdx
-        self.replayCursor := secondIdx
-        replaySignals := WorkflowContext
-          collectReplaySignalsFrom: secondIdx + 1
-          history: self.eventHistory
-        skipCount := WorkflowContext
-          countSkippableEventsFrom: secondIdx + 1
-          history: self.eventHistory
-        self.replayCursor := secondIdx + skipCount
-        self.deliveredSignals := self.deliveredSignals ++ replaySignals
-        self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
-        ^completedEvent payload at: #result
+      with: args :: List
+      options: options :: Dictionary -> Dynamic =>
+    ActivityOptions fromDictionary: options
+    outcome :: ActivityOutcome := self
+      call: #runActivity:selector:args:options:
+      with: #(activityClass name asString, selector, args, options)
+    outcome isCompleted ifTrue: [^outcome result]
+    outcome isTimedOut ifTrue: [
+      outcome error match: [
+        nil -> self error: "Activity timed out";
+        reason -> self error: "Activity timed out: {reason}"
       ]
     ]
-    // ── Live execution ──
-    self.isReplaying := false
-    result := self.engine
-      scheduleActivity: activityClass
-      selector: selector
-      args: args
-      workflowId: self.workflowId
-      options: options
-    self.replayCursor := self.replayCursor + 2
-    // Safe point: drain signals, snapshot, check cancellation
-    self.engine isAlive ifFalse: [^result]
-    signals := self.engine drainSignals: self.workflowId
-    signals size > 0 ifTrue: [self.deliveredSignals := self.deliveredSignals ++ signals]
-    self.eventsSinceSnapshot := self.eventsSinceSnapshot + 2
-    self.eventsSinceSnapshot >= self.snapshotInterval ifTrue: [
-      self.engine
-        saveSnapshot: self.workflowId
-        state: (ReplaySnapshot new: #{
-          #replayCursor => self.replayCursor,
-          #deliveredSignals => self.deliveredSignals
-        }
-        )
-        eventId: self.replayCursor
-      self.eventsSinceSnapshot := 0
-    ]
-    self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
-    (self.engine isCancelled: self.workflowId)
-      ifTrue: [CancellationError signal: "Workflow cancelled"]
-    result
+    self error: "Activity failed: {outcome error}"
 
-  /// Sleep for the given duration (milliseconds), recording timer events.
-  ///
-  /// During replay: TimerStarted+TimerFired → skip immediately.
-  /// TimerStarted only → reconstruct timer (sleep for remainder).
-  /// No match → live execution (record events, sleep in context process).
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// ctx sleep: 5000
-  /// ```
-  sleep: duration :: Integer -> Nil =>
-    // ── Replay path ──
-    self.isReplaying ifTrue: [
-      #[firstType, secondType, firstIdx, secondIdx] := WorkflowContext
-        peekEventPair: self.replayCursor
-        history: self.eventHistory
-      // Full replay: both TimerStarted + TimerFired present — skip immediately
-      (firstType =:= #TimerStarted and: [secondType =:= #TimerFired]) ifTrue: [
-        self.replayCursor := secondIdx
-        replaySignals := WorkflowContext
-          collectReplaySignalsFrom: secondIdx + 1
-          history: self.eventHistory
-        skipCount := WorkflowContext
-          countSkippableEventsFrom: secondIdx + 1
-          history: self.eventHistory
-        self.replayCursor := secondIdx + skipCount
-        self.deliveredSignals := self.deliveredSignals ++ replaySignals
-        self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
-        ^nil
-      ]
-      // Partial replay: TimerStarted but no TimerFired — reconstruct pending timer
-      firstType =:= #TimerStarted ifTrue: [
-        startedEvent := self.eventHistory at: firstIdx
-        payload := startedEvent payload
-        fireAtDefault := startedEvent timestamp + duration
-        fireAt := (payload at: #fireAt ifAbsent: [fireAtDefault]) match: [
-          f :: Integer -> f;
-          _ -> fireAtDefault
-        ]
-        storedDuration := (payload at: #duration ifAbsent: [duration]) match: [
-          d :: Integer -> d;
-          _ -> duration
-        ]
-        self.isReplaying := false
-        remaining := self.engine
-          reconstructTimer: storedDuration
-          fireAt: fireAt
-          workflowId: self.workflowId
-        remaining > 0 ifTrue: [Timer sleep: remaining]
-        self.engine isAlive ifFalse: [^nil]
-        self.engine recordTimerFired: storedDuration workflowId: self.workflowId
-        self.replayCursor := firstIdx + 1
-        signals := self.engine drainSignals: self.workflowId
-        signals size > 0 ifTrue: [self.deliveredSignals := self.deliveredSignals ++ signals]
-        self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
-        ^nil
-      ]
-    ]
-    // ── Live execution ──
-    self.isReplaying := false
-    self.engine scheduleTimer: duration workflowId: self.workflowId
-    Timer sleep: duration
-    // After waking, the engine may have been stopped by tearDown — bail if dead
-    self.engine isAlive ifFalse: [^nil]
-    self.engine recordTimerFired: duration workflowId: self.workflowId
-    self.replayCursor := self.replayCursor + 2
-    // Safe point: drain signals, snapshot, check cancellation
-    signals := self.engine drainSignals: self.workflowId
-    signals size > 0 ifTrue: [self.deliveredSignals := self.deliveredSignals ++ signals]
-    self.eventsSinceSnapshot := self.eventsSinceSnapshot + 2
-    self.eventsSinceSnapshot >= self.snapshotInterval ifTrue: [
-      self.engine
-        saveSnapshot: self.workflowId
-        state: (ReplaySnapshot new: #{
-          #replayCursor => self.replayCursor,
-          #deliveredSignals => self.deliveredSignals
-        }
-        )
-        eventId: self.replayCursor
-      self.eventsSinceSnapshot := 0
-    ]
-    self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
-    (self.engine isCancelled: self.workflowId)
-      ifTrue: [CancellationError signal: "Workflow cancelled"]
-    nil
+  // === Timers ===
 
-  /// Start a child workflow and return a ChildWorkflowHandle.
+  /// Wait for `duration` milliseconds. The time it ends is recorded, so a
+  /// restart does not make it longer (SPEC.md §4.4). Answers nil.
   ///
-  /// ## Examples
-  /// ```beamtalk
-  /// handle := ctx startChildWorkflow: ProcessItem method: #run: with: #("data")
-  /// ```
-  startChildWorkflow: workflowClass :: Workflow class
+  ///   ctx sleep: 60000
+  sleep: duration :: Integer -> Dynamic =>
+    self call: #sleep: with: #((self checkDelay: duration))
+
+  // === Signals and variables ===
+
+  /// Set a workflow variable. Answers nil.
+  ///
+  ///   ctx setVar: #approved to: false
+  setVar: name :: Symbol to: value :: Object -> Dynamic =>
+    self call: #setVar:to: with: #(name, value)
+
+  /// The value of a workflow variable, or nil if it was never set.
+  ///
+  ///   ctx getVar: #approved   // => false
+  getVar: name :: Symbol -> Dynamic => self call: #getVar: with: #(name)
+
+  /// Run a block for each signal of this name that is delivered from now on.
+  /// The block gets the payload and the variables, and answers the new
+  /// variables. An error it raises is raised by the step the workflow is in.
+  /// Answers nil.
+  ///
+  ///   ctx onSignal: "approve" do: [:payload :vars | vars at: #approved put: true]
+  onSignal: name :: String do: block :: SignalHandler -> Dynamic =>
+    self call: #onSignal:do: with: #(name, block)
+
+  /// Wait for a signal, and answer its payload: that of the oldest one of
+  /// this name that no earlier wait took. `timeout` is in milliseconds, or
+  /// `#infinity`. Raises a `WaitTimeoutError` if it passes first.
+  ///
+  ///   ctx waitForSignal: "approve" timeout: #infinity
+  waitForSignal: name :: String timeout: timeout :: Timeout -> Dynamic =>
+    self call: #waitForSignal:timeout: with: #(name, (self checkTimeout: timeout))
+
+  /// Wait until a block answers true for the workflow variables. `timeout`
+  /// is in milliseconds, or `#infinity`. Raises a `WaitTimeoutError` if it
+  /// passes first.
+  ///
+  ///   ctx waitForCondition: [:vars | vars at: #approved] timeout: 86400000
+  waitForCondition: condition :: Block(Dictionary(Symbol, Dynamic), Object)
+      timeout: timeout :: Timeout -> Dynamic =>
+    self call: #waitForCondition:timeout: with: #(condition, (self checkTimeout: timeout))
+
+  // === Child workflows ===
+
+  /// Start another workflow as a child of this one, and answer its handle
+  /// without waiting for it. See `startChildWorkflow:method:with:options:`.
+  ///
+  ///   handle := ctx startChildWorkflow: ProcessItem method: #run: with: #(item)
+  ///   handle result
+  startChildWorkflow: workflowClass :: Class
       method: selector :: Symbol
-      with: args :: List(Object) -> ChildWorkflowHandle =>
+      with: args :: List -> ChildWorkflowHandle =>
     self startChildWorkflow: workflowClass method: selector with: args options: #{}
 
-  /// Start a child workflow with options, or return cached result during replay.
+  /// Start a child workflow with options (SPEC.md §4.7).
   ///
-  /// ## Examples
-  /// ```beamtalk
-  /// handle := ctx startChildWorkflow: ProcessItem method: #run: with: #("data")
-  ///   options: #{#parentClosePolicy => #abandon}
-  /// ```
-  startChildWorkflow: workflowClass :: Workflow class
-      method: _selector :: Symbol
-      with: args :: List(Object)
-      options: options :: Dictionary(Symbol, Object) -> ChildWorkflowHandle =>
-    // ── Replay path ──
-    self.isReplaying ifTrue: [
-      #[firstType, secondType, firstIdx, secondIdx] := WorkflowContext
-        peekEventPair: self.replayCursor
-        history: self.eventHistory
-      (firstType =:= #ChildWorkflowStarted and: [secondType =:= #ChildWorkflowCompleted]) ifTrue: [
-        startedEvent := self.eventHistory at: firstIdx
-        completedEvent := self.eventHistory at: secondIdx
-        self.replayCursor := secondIdx
-        replaySignals := WorkflowContext
-          collectReplaySignalsFrom: secondIdx + 1
-          history: self.eventHistory
-        skipCount := WorkflowContext
-          countSkippableEventsFrom: secondIdx + 1
-          history: self.eventHistory
-        self.replayCursor := secondIdx + skipCount
-        self.deliveredSignals := self.deliveredSignals ++ replaySignals
-        self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
-        childId := (startedEvent payload at: #childWorkflowId) match: [
-          c :: String -> c;
-          _ -> self error: "childWorkflowId payload is not a String"
-        ]
-        cachedResult := completedEvent payload at: #result
-        ^ChildWorkflowHandle forReplay: childId result: cachedResult
-      ]
+  /// `#parentClosePolicy` says what happens to the child if it still runs when
+  /// this run closes. `#terminate`, the default, stops it without cleanup.
+  /// `#requestCancel` asks it to cancel. `#abandon` leaves it running.
+  ///
+  /// The method is always `#run:`. Raises, and records nothing, for another
+  /// method, an unknown option, or another policy.
+  ///
+  ///   ctx
+  ///     startChildWorkflow: ProcessItem
+  ///     method: #run:
+  ///     with: #(item)
+  ///     options: #{#parentClosePolicy => #abandon}
+  startChildWorkflow: workflowClass :: Class
+      method: selector :: Symbol
+      with: args :: List
+      options: options :: Dictionary -> ChildWorkflowHandle =>
+    selector =:= #run: ifFalse: [
+      self error: "The method of a child workflow must be #run:, not {selector printString}"
     ]
-    // ── Live execution ──
-    self.isReplaying := false
-    childId := "{self.workflowId}-child-{self.replayCursor + 1}"
-    handle := self.engine
-      startChildWorkflow: workflowClass
-      id: childId
-      args: args
-      parentWorkflowId: self.workflowId
-      options: options
-    self.replayCursor := self.replayCursor + 1
-    // Safe point: drain signals, snapshot, check cancellation
-    self.engine isAlive ifFalse: [^handle]
-    signals := self.engine drainSignals: self.workflowId
-    signals size > 0 ifTrue: [self.deliveredSignals := self.deliveredSignals ++ signals]
-    self.engine captureSnapshot: self.workflowState forWorkflow: self.workflowId
-    (self.engine isCancelled: self.workflowId)
-      ifTrue: [CancellationError signal: "Workflow cancelled"]
-    handle
+    options keys do: [:key |
+      key =:= #parentClosePolicy
+        ifFalse: [self error: "Unknown child workflow option {key printString}"]
+    ]
+    policy := options at: #parentClosePolicy ifAbsent: [#terminate]
+    (#(#terminate, #requestCancel, #abandon) includes: policy) ifFalse: [
+      self error: "#parentClosePolicy must be #terminate, #requestCancel or #abandon, not {policy printString}"
+    ]
+    childId :: String := self
+      call: #startChild:args:policy:
+      with: #(workflowClass name asString, (self checkArgs: args), policy)
+    ChildWorkflowHandle childWorkflowId: childId ctx: self
 
-  /// Return the version to use for a named code change.
+  /// Wait for a child to close, for `ChildWorkflowHandle result:`.
   ///
-  /// During replay, returns the recorded version. During first execution,
-  /// records the default version. Enables safe code changes for in-flight
-  /// workflows per SPEC §6.4. A recorded marker whose version is not an
-  /// Integer raises an error rather than being returned.
+  ///   ctx resultOfChild: handle childWorkflowId timeout: 30000
+  resultOfChild: childId :: String timeout: timeout :: Timeout -> Dynamic =>
+    self call: #waitForChild:timeout: with: #(childId, (self checkTimeout: timeout))
+
+  // === Continue-as-new ===
+
+  /// A request to go on as a new run, with these start arguments and an empty
+  /// history. It does nothing until the body answers it, as its last act
+  /// (SPEC.md §4.9). Raises if the arguments are not a List.
   ///
-  /// ## Examples
-  /// ```beamtalk
-  /// v := ctx version: "payment-flow" defaultVersion: 1 maxVersion: 2
-  /// ```
+  /// Children of this run that still run are handled as at any other close.
+  /// Variables, and signals that no wait took, are not carried over.
+  ///
+  ///   nextCursor isNil ifTrue: ["done"] ifFalse: [ctx continueAsNew: #(nextCursor)]
+  continueAsNew: args :: List -> ContinueAsNewRequest =>
+    ContinueAsNewRequest args: (self checkArgs: args)
+
+  // === Time and randomness ===
+
+  /// The current time in milliseconds since the epoch. It is recorded, so a
+  /// replay answers the same (SPEC.md §4.11).
+  ///
+  ///   ctx now   // => 1710000005000
+  now -> Dynamic => self call: #now with: #()
+
+  /// A random Float in [0, 1). It is recorded, so a replay answers the same.
+  ///
+  ///   ctx random   // => 0.4181
+  random -> Dynamic => self call: #random with: #()
+
+  // === Versions ===
+
+  /// Mark a place where the code changed, and answer the version to run
+  /// (SPEC.md §4.10).
+  ///
+  /// A new execution records `defaultVersion` here and answers it. A replay
+  /// answers the recorded version, or `0` if the history was written before
+  /// the version point was in the code. If the recorded version is above
+  /// `maxVersion`, newer code wrote it, and the execution is suspended.
+  ///
+  /// Signals and a cancel request that wait are not delivered here, but at
+  /// the next step.
+  ///
+  /// Raises, and records nothing, unless `1 <= defaultVersion <= maxVersion`.
+  ///
+  ///   v := ctx version: "payment-flow" defaultVersion: 2 maxVersion: 2
   version: name :: String
-      defaultVersion: defaultVer :: Integer
-      maxVersion: _maxVer :: Integer -> Integer =>
-    // ── Replay path ──
-    self.isReplaying ifTrue: [
-      #[firstType, _secondType, firstIdx, _secondIdx] := WorkflowContext
-        peekEventPair: self.replayCursor
-        history: self.eventHistory
-      firstType =:= #VersionMarker ifTrue: [
-        markerEvent := self.eventHistory at: firstIdx
-        // The payload is a JsonValue read back from persisted history;
-        // narrow it so a corrupt marker fails loudly instead of leaking
-        // a non-Integer to the workflow's branching logic.
-        recorded := (markerEvent payload at: #version) match: [
-          v :: Integer -> v;
-          _ -> self error: "VersionMarker version payload is not an Integer"
-        ]
-        self.replayCursor := firstIdx
-        ^recorded
-      ]
+      defaultVersion: defaultVersion :: Integer
+      maxVersion: maxVersion :: Integer -> Dynamic =>
+    defaultVersion < 1 ifTrue: [
+      self
+        error: "The default version of {name printString} must be at least 1, not {defaultVersion}"
     ]
-    // ── Live execution ──
-    self.isReplaying := false
-    self.engine recordVersionMarker: name version: defaultVer workflowId: self.workflowId
-    self.replayCursor := self.replayCursor + 1
-    defaultVer
+    defaultVersion > maxVersion ifTrue: [
+      self error: "The default version of {name printString}, {defaultVersion}, is above its maximum, {maxVersion}"
+    ]
+    self call: #version:default:max: with: #(name, defaultVersion, maxVersion)
 
-  // ═══════════════════════════════════════════════════════════════════
-  // Signal handling — waitForSignal, waitForCondition
-  // ═══════════════════════════════════════════════════════════════════
+  // === Queries ===
 
-  /// Block until a signal with the given name arrives or timeout expires.
+  /// Set a field of the query state. Answers nil.
   ///
-  /// ## Examples
-  /// ```beamtalk
-  /// payload := ctx waitForSignal: "approve" timeout: 60000
-  /// ```
-  waitForSignal: name :: String timeout: ms :: Integer -> Object | Nil =>
-    deadline := (Time nowMs) + ms
-    found := WorkflowContext findSignal: name in: self.deliveredSignals
-    found found ifTrue: [
-      self.deliveredSignals := found remaining
-      sig := found signal match: [
-        s :: Signal -> s;
-        _ -> self error: "findSignal:in: reported a match without a signal"
-      ]
-      self.receivedSignals := self.receivedSignals ++ #(sig)
-      ^sig payload
-    ]
-    [true] whileTrue: [
-      (Time nowMs) >= deadline ifTrue: [self error: "waitForSignal timed out after {ms}ms"]
-      newSignals := self.isReplaying
-        ifTrue: [
-          WorkflowContext collectReplaySignalsFrom: self.replayCursor + 1 history: self.eventHistory
-        ]
-        ifFalse: [self.engine drainSignals: self.workflowId]
-      cursorAdvance := self.isReplaying ifTrue: [newSignals size] ifFalse: [0]
-      self.replayCursor := self.replayCursor + cursorAdvance
-      self.deliveredSignals := self.deliveredSignals ++ newSignals
-      self.workflowVars := self.deliveredSignals
-        inject: self.workflowVars
-        into: [:vars :sig |
-          (self.signalHandlers at: sig name ifAbsent: [nil]) match: [
-            nil -> vars;
-            h -> h value: sig payload value: vars
-          ]
-        ]
-      found2 := WorkflowContext findSignal: name in: self.deliveredSignals
-      found2 found ifTrue: [
-        self.deliveredSignals := found2 remaining
-        sig2 := found2 signal match: [
-          s :: Signal -> s;
-          _ -> self error: "findSignal:in: reported a match without a signal"
-        ]
-        self.receivedSignals := self.receivedSignals ++ #(sig2)
-        ^sig2 payload
-      ]
-      (self.engine isCancelled: self.workflowId)
-        ifTrue: [CancellationError signal: "Workflow cancelled"]
-      self.deliveredSignals := #()
-      Timer sleep: 50
-    ]
+  ///   ctx setState: #status to: "pending"
+  setState: name :: Symbol to: value :: Object -> Dynamic =>
+    self call: #setState:to: with: #(name, value)
 
-  /// Block until the condition block evaluates to true or timeout expires.
+  /// Register the handler of a query. The block gets a snapshot that answers
+  /// each field of the query state by name, and must be pure
+  /// (SPEC.md §4.6). Answers nil.
   ///
-  /// ## Examples
-  /// ```beamtalk
-  /// ctx waitForCondition: [:vars | vars at: #approved] timeout: 86400000
-  /// ```
-  waitForCondition: block :: Block(Dictionary(Symbol, Object), Object)
-      timeout: ms :: Integer -> Nil =>
-    deadline := (Time nowMs) + ms
-    ((block value: self.workflowVars) =:= true) ifTrue: [^nil]
-    [true] whileTrue: [
-      (Time nowMs) >= deadline ifTrue: [self error: "waitForCondition timed out after {ms}ms"]
-      newSignals := self.isReplaying
-        ifTrue: [
-          WorkflowContext collectReplaySignalsFrom: self.replayCursor + 1 history: self.eventHistory
-        ]
-        ifFalse: [self.engine drainSignals: self.workflowId]
-      cursorAdvance := self.isReplaying ifTrue: [newSignals size] ifFalse: [0]
-      self.replayCursor := self.replayCursor + cursorAdvance
-      self.deliveredSignals := self.deliveredSignals ++ newSignals
-      self.workflowVars := self.deliveredSignals
-        inject: self.workflowVars
-        into: [:vars :sig |
-          (self.signalHandlers at: sig name ifAbsent: [nil]) match: [
-            nil -> vars;
-            h -> h value: sig payload value: vars
-          ]
-        ]
-      self.receivedSignals := self.receivedSignals ++ self.deliveredSignals
-      self.deliveredSignals := #()
-      ((block value: self.workflowVars) =:= true) ifTrue: [^nil]
-      (self.engine isCancelled: self.workflowId)
-        ifTrue: [CancellationError signal: "Workflow cancelled"]
-      Timer sleep: 50
+  ///   ctx onQuery: "getStatus" do: [:snap | snap status]
+  onQuery: name :: String do: block :: QueryHandler -> Dynamic =>
+    self call: #onQuery:do: with: #(name, block)
+
+  // --- Private ---
+  call: selector :: Symbol with: args :: List -> Dynamic =>
+    self.execution perform: selector withArguments: args timeout: #infinity
+
+  checkTimeout: timeout :: Timeout -> Timeout =>
+    timeout =:= #infinity ifTrue: [timeout] ifFalse: [self checkDelay: timeout]
+
+  // Checked here, in the body, so that nothing is recorded for a bad value.
+  checkArgs: args :: Object -> List =>
+    args match: [
+      list :: List -> list;
+      _ -> self error: "Start arguments must be a List, not {args printString}"
     ]
 
-  // ═══════════════════════════════════════════════════════════════════
-  // Signal accessors
-  // ═══════════════════════════════════════════════════════════════════
-
-  /// Return the list of signals delivered at safe points.
-  deliveredSignals -> List(Signal) => self.deliveredSignals
-
-  /// Return all signals that have been received and processed.
-  receivedSignals -> List(Signal) => self.receivedSignals
-
-  /// Drain and return all delivered signals, clearing the internal list.
-  drainAndClearSignals -> List(Signal) =>
-    signals := self.deliveredSignals
-    self.deliveredSignals := #()
-    signals
-
-  /// Actively drain signals from the engine (live) and return them.
-  pollSignals -> List(Signal) =>
-    self.isReplaying ifTrue: [^self drainAndClearSignals]
-    signals := self.engine drainSignals: self.workflowId
-    signals size > 0 ifTrue: [self.deliveredSignals := self.deliveredSignals ++ signals]
-    self drainAndClearSignals
-
-  /// Request continue-as-new: record the event and return a ContinueAsNewRequest.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// ctx continueAsNew: #("nextCursor")
-  /// ```
-  continueAsNew: args :: List(Object) -> ContinueAsNewRequest =>
-    self.engine recordContinueAsNew: self.workflowId args: args
-    ContinueAsNewRequest new: #{#args => args}
-
-  /// Return the current replay cursor position (for testing/inspection).
-  getReplayCursor -> Integer => self.replayCursor
+  checkDelay: delay :: Object -> Integer =>
+    delay match: [
+      ms :: Integer when: [ms >= 0] -> ms;
+      _ ->
+        self error: "A time must be an Integer of milliseconds, 0 or more, not {delay printString}"
+    ]

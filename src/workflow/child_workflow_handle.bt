@@ -1,96 +1,30 @@
-/// Handle to a child workflow execution, returned by ctx startChildWorkflow:.
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A child workflow, as its parent's body sees it (SPEC.md §4.7).
 ///
-/// Provides a `result` method that blocks until the child workflow completes
-/// and returns its result. The handle polls the engine's EventStore for
-/// completion status.
-///
-/// Unlike WorkflowHandle (which uses ExduraClient), ChildWorkflowHandle
-/// works directly with the WorkflowEngine and EventStore, since child
-/// workflows are managed within the engine process.
+/// `ctx startChildWorkflow:method:with:` answers one. It belongs to the body
+/// that got it, and must not be put in a history.
 ///
 /// ## Examples
 /// ```beamtalk
-/// handle := ChildWorkflowHandle
-///   for: "child-wf-1" engine: engine eventStore: store
-/// result := handle result          // blocks until child completes
-/// result := handle result: 5000    // blocks with 5s timeout
+/// handle := ctx startChildWorkflow: ProcessItem method: #run: with: #(item)
+/// handle result
 /// ```
 typed Value subclass: ChildWorkflowHandle
-  field: childWorkflowId :: String = ""
-  field: engine :: WorkflowEngine | Nil = nil
-  field: eventStore :: EventStore | Nil = nil
-  field: cachedResult :: Object | Nil = nil
-  field: hasCachedResult :: Boolean = false
+  field: childWorkflowId :: String
+  field: ctx :: WorkflowContext
 
-  /// Create a new ChildWorkflowHandle for the given child workflow.
+  /// Wait until the child closes, and answer its result. Raises an `Error`
+  /// with the reason if it failed or was cancelled. A second call answers
+  /// the same. A child that is suspended has not closed.
   ///
-  /// ## Examples
-  /// ```beamtalk
-  /// ChildWorkflowHandle for: "child-1" engine: eng eventStore: store
-  /// ```
-  class for: childWorkflowId :: String
-      engine: anEngine :: WorkflowEngine
-      eventStore: aStore :: EventStore -> ChildWorkflowHandle =>
-    self new: #{#childWorkflowId => childWorkflowId, #engine => anEngine, #eventStore => aStore}
+  ///   handle result
+  result -> Dynamic => self result: #infinity
 
-  /// Create a handle with a pre-cached result (used during replay).
+  /// Like `result`, but raises a `WaitTimeoutError` if `timeout`,
+  /// milliseconds or `#infinity`, passes first.
   ///
-  /// ## Examples
-  /// ```beamtalk
-  /// ChildWorkflowHandle forReplay: "child-1" result: 42
-  /// ```
-  class forReplay: childWorkflowId :: String result: aResult :: Object -> ChildWorkflowHandle =>
-    self new: #{
-      #childWorkflowId => childWorkflowId,
-      #cachedResult => aResult,
-      #hasCachedResult => true
-    }
-
-  /// Block until the child workflow completes and return the result.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// result := handle result
-  /// ```
-  result -> Object =>
-    self hasCachedResult ifTrue: [^self cachedResult]
-
-    [true] whileTrue: [
-      exec := self eventStore getExecution: self childWorkflowId
-      exec isNil ifFalse: [
-        exec status matchExhaustive: [
-          #running -> nil;
-          #completed -> [^exec result] value;
-          #failed -> self error: "Child workflow failed: {exec result}";
-          #cancelled -> self error: "Child workflow cancelled: {self childWorkflowId}";
-          #continued_as_new -> nil
-        ]
-      ]
-      Timer sleep: 100
-    ]
-
-  /// Block until the child workflow completes or the timeout (ms) expires.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// result := handle result: 5000
-  /// ```
-  result: timeout :: Integer -> Object =>
-    self hasCachedResult ifTrue: [^self cachedResult]
-    deadline := (Time nowMs) + timeout
-
-    [true] whileTrue: [
-      exec := self eventStore getExecution: self childWorkflowId
-      exec isNil ifFalse: [
-        exec status matchExhaustive: [
-          #running -> nil;
-          #completed -> [^exec result] value;
-          #failed -> self error: "Child workflow failed: {exec result}";
-          #cancelled -> self error: "Child workflow cancelled: {self childWorkflowId}";
-          #continued_as_new -> nil
-        ]
-      ]
-      (Time nowMs) >= deadline
-        ifTrue: [self error: "Child workflow result timed out after {timeout}ms"]
-      Timer sleep: 100
-    ]
+  ///   handle result: 30000
+  result: timeout :: Timeout -> Dynamic =>
+    self.ctx resultOfChild: self.childWorkflowId timeout: timeout

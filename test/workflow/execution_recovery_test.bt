@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// What the v0.3.0 engine does with the executions on disk when it starts
+/// What the engine does with the executions on disk when it starts
 /// (SPEC.md §6.2).
 ///
 /// Each test stops the supervision tree, or writes the files that a crash at

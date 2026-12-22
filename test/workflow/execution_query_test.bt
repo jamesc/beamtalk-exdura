@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Queries on the v0.3.0 engine (SPEC.md §4.6).
+/// Queries (SPEC.md §4.6).
 typed TestCase subclass: ExecutionQueryTest
   field: bench :: EngineBench | Nil = nil
 

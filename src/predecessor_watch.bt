@@ -1,0 +1,40 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Waits until another process has ended.
+///
+/// The standard library can monitor a process (`Pid monitor`), but only a server
+/// can receive what that sends. `ExduraCore` uses this before its parts start, to
+/// wait for the parts of an engine that was killed.
+///
+/// ## Examples
+/// ```beamtalk
+/// PredecessorWatch await: aPid within: 10000   // => true
+/// ```
+typed Server subclass: PredecessorWatch
+  late state: caller :: ReplyTo
+
+  /// Wait until `process` has ended, but no longer than `limit` milliseconds.
+  /// Answers whether it has. One that had ended before counts. A name that the
+  /// process had is free then.
+  ///
+  ///   PredecessorWatch await: aPid within: 10000   // => true
+  class await: process :: Pid within: limit :: Integer -> Boolean =>
+    watch := self spawn
+    [(Result tryDo: [watch perform: #untilEnded: withArguments: #(process) timeout: limit]) isOk]
+      ensure: [watch stop]
+
+  /// Answer once `process` has ended.
+  ///
+  ///   watch untilEnded: aPid   // => true
+  untilEnded: process :: Pid -> Boolean =>
+    self.caller := self deferReply
+    process monitor
+    true
+
+  handleInfo: message :: Object -> Nil =>
+    message match: [
+      {#DOWN, _, #process, _, _} -> (self hasField: #caller) ifTrue: [self.caller reply: true];
+      _ -> nil
+    ]
+    nil

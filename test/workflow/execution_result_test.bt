@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Waiting for the result of an execution on the v0.3.0 engine (SPEC.md §8).
+/// Waiting for the result of an execution (SPEC.md §8).
 typed TestCase subclass: ExecutionResultTest
   field: bench :: EngineBench | Nil = nil
 

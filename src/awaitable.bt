@@ -1,7 +1,7 @@
 /// Contract for objects that block until a result is available.
 ///
-/// Implementors provide polling-based waiting for an asynchronous result,
-/// with an optional timeout. Both WorkflowHandle and ChildWorkflowHandle
+/// Implementors park the caller until a message brings the result, with an
+/// optional timeout. Both WorkflowHandle and ChildWorkflowHandle
 /// conform to this protocol.
 ///
 /// ## Examples

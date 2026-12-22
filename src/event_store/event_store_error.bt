@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Raised by the v0.3.0 event store (`HistoryStore`) when a file operation
+/// Raised by the event store (`HistoryStore`) when a file operation
 /// fails, a history is damaged, or a data directory or workflow id is refused.
 ///
 /// `reason` is a tuple whose first element says which:

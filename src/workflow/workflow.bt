@@ -95,7 +95,7 @@ typed Object subclass: Workflow
 
   /// Subclass hook — register query handlers via the context.
   ///
-  /// Called by the WorkflowRunner before run:ctx:. Override to register
+  /// Called before run:ctx:, and again when the workflow is replayed. Override to register
   /// query handlers. The default implementation does nothing.
   ///
   /// ## Examples

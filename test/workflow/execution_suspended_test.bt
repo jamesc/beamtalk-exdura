@@ -1,8 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Resuming, cancelling and listing suspended executions on the v0.3.0 engine
-/// (SPEC.md §6.3).
+/// Resuming, cancelling and listing suspended executions (SPEC.md §6.3).
 typed TestCase subclass: ExecutionSuspendedTest
   field: bench :: EngineBench | Nil = nil
 
@@ -535,6 +534,37 @@ typed TestCase subclass: ExecutionSuspendedTest
       equals: #(childId, {#raised, #Error, "Child workflow failed: Child workflow cancelled"})
 
   // Whoever comes first, the execution ends as cancelled, and once.
+  // The first closes it. The others ask the process that does so, or come after it.
+  testManyCallersCancelOneSuspendedExecution -> Nil =>
+    ids := (1 to: 10) asList collect: [:n | "wf-{n}"]
+    ids do: [:id | self given: id steps: #({#signal, "go", #infinity}) after: #(self timerStarted)]
+    self engine restart
+    ids do: [:id | self assert: (self engine await: id) suspended notNil]
+    core := self engine core
+    table := self table
+    callers :: List(Tuple) := ids flatMap: [:id | (1 to: 5) asList collect: [:n | {#caller, id, n}]]
+    callers do: [:caller |
+      {_, id, _} := caller
+      (Erlang erlang) spawn: [table at: caller put: {ScratchStore reasonFrom: [core cancel: id]}]
+    ]
+    ScratchCore
+      waitFor: "all callers"
+      until: [callers allSatisfy: [:each | table includesKey: each]]
+    ids do: [:id |
+      self
+        assert: (self record: id) status
+        equals: #cancelled
+      self
+        assert: (self engine typesOf: id)
+        equals: #(#WorkflowStarted, #TimerStarted, #CancelRequested, #WorkflowCancelled)
+      reasons := (1 to: 5) asList collect: [:n |
+        {reason} := table at: {#caller, id, n}
+        reason
+      ]
+      self assert: (reasons includes: nil)
+      self assert: (reasons allSatisfy: [:each | each isNil or: [each =:= {#notRunning, id}]])
+    ]
+
   testCancelRacesWithResume -> Nil =>
     ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
     bytes := ids collect: [:id |

@@ -47,32 +47,35 @@ typed Object subclass: LoadedCode
 
   /// Something in the class `className`, started when `versionOf:` it was
   /// `version`, was lost. If the class is just being loaded, wait until the new
-  /// version is there, but no longer than half a second.
+  /// version is there.
   ///
   /// The oldest version is purged first. The new one becomes current only when
   /// it has registered its class. What starts again in between runs the version
   /// that the next load purges. After this it lives through the next load.
   ///
   /// It blocks the caller, so an execution handles nothing else meanwhile. That
-  /// is as long as a class takes to register, mostly a few milliseconds. The
-  /// whole half second passes only if someone else purged the old version.
+  /// is as long as a class takes to register, mostly a few milliseconds.
   ///
-  /// The standard library has nothing for this. The code server purges while it
-  /// handles a call, so once it answers, a purge has ended. From then until the
-  /// new version is current, there is no old version.
+  /// The standard library has nothing for this, and `ClassLoaded` is announced
+  /// before the new version is current. `code:ensure_loaded/1` does not wait if
+  /// there is an older version. So this sends the code server the request that
+  /// function is made of, which it answers after a load of that module. It
+  /// purges and begins a load in one step, so it cannot answer in between. The
+  /// request is internal to Erlang/OTP; `LoadedCodeTest` fails if it changes.
   ///
   ///   LoadedCode settle: "OrderActivities" since: version
   class settle: className :: String | Nil since: version :: Object | Nil -> Nil =>
     current := self versionOf: className
     (version isNil or: [current isNil or: [current =:= version]]) ifTrue: [^nil]
     module := (self moduleOf: className) ifNil: [^nil]
-    (Erlang code) get_path
-    deadline := (Time monotonic: #millisecond) + 500
-    [
-      ((Erlang erlang) check_old_code: module) =:= false
-        and: [(Time monotonic: #millisecond) < deadline]
+    answer :: Object := (Erlang code_server) call: {#get_object_code_for_loading, module}
+    answer match: [
+      // The module was deleted just now. The code server expects this caller to
+      // load it, and holds up other loads of it until told otherwise.
+      {_binary, _file, request :: Reference} ->
+        (Erlang code_server) call: {#load_error, module, request};
+      _ -> nil
     ]
-      whileTrue: [Timer sleep: 1]
     nil
 
   /// A value that differs between the versions of a class, or nil if there is no

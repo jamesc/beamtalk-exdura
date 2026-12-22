@@ -18,6 +18,11 @@ typed TestCase subclass: ActivityOptionsTest
     self assert: (options retriesAfter: 100000 errorClass: "Error")
     self assert: (options retriesAfter: 100000 errorClass: nil)
 
+  testZeroMaximumAttemptsMeansWithoutLimit -> Nil =>
+    options := self policy: #{#maximumAttempts => 0}
+    self assert: (options retriesAfter: 1 errorClass: "Error")
+    self assert: (options retriesAfter: 100000 errorClass: "Error")
+
   testMaximumAttemptsCountsTheFirstAttempt -> Nil =>
     options := self policy: #{#maximumAttempts => 3}
     self assert: (options retriesAfter: 2 errorClass: "Error")

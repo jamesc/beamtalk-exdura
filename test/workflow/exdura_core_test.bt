@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Running workflows and activities on the v0.3.0 engine (SPEC.md §4, §7).
+/// Running workflows and activities (SPEC.md §4, §7).
 typed TestCase subclass: ExduraCoreTest
   field: core :: ExduraCore | Nil = nil
   field: table :: Symbol = #none

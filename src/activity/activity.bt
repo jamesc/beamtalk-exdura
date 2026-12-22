@@ -2,7 +2,7 @@
 ///
 /// Activities represent side-effecting operations (HTTP calls, DB writes, etc.)
 /// that execute outside the deterministic workflow context. Subclasses define
-/// class methods that the WorkflowEngine dispatches.
+/// class methods that the engine dispatches.
 ///
 /// Activities are stateless — all methods are class methods. The engine calls
 /// them directly (no instance is created).
@@ -56,7 +56,7 @@
 ///
 /// These messages are for the process that runs the activity. In any other
 /// process, one that the activity starts included, they raise an
-/// `ActivityContextError`. So they do in an activity of the v0.2.0 engine.
+/// `ActivityContextError`.
 ///
 /// ## Reloading
 ///

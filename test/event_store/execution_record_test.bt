@@ -106,3 +106,63 @@ typed TestCase subclass: ExecutionRecordTest
     self
       assert: (self.store recordFor: "wf-1")
       equals: (ExecutionRecord new: #{#workflowId => "wf-1", #status => #cancelled})
+
+  // === The value ===
+  testDefaults -> Nil =>
+    record := ExecutionRecord new
+    self assert: record workflowId equals: ""
+    self assert: record workflowType equals: nil
+    self assert: record args equals: nil
+    self assert: record status equals: #running
+    self assert: record result equals: nil
+    self assert: record error equals: nil
+    self assert: record suspended equals: nil
+    self assert: record parentWorkflowId equals: nil
+    self assert: record startedAt equals: nil
+    self assert: record closedAt equals: nil
+
+  testRecordsAreValues -> Nil =>
+    record := ExecutionRecord new: #{#workflowId => "wf-1", #args => #("a", 2), #startedAt => 7}
+    self
+      assert: record workflowId
+      equals: "wf-1"
+    self
+      assert: record args
+      equals: #("a", 2)
+    self
+      assert: record startedAt
+      equals: 7
+    self
+      assert: record
+      equals: (ExecutionRecord new: #{#workflowId => "wf-1", #args => #("a", 2), #startedAt => 7})
+    closed := record withStatus: #completed
+    self assert: record status equals: #running
+    self assert: closed status equals: #completed
+
+  // What the HTTP API answers.
+  testTheJsonOfARecord -> Nil =>
+    empty := (Json parse: (Json generate: (ExecutionRecord new: #{#workflowId => "wf-1"}))) unwrap
+    self
+      assert: empty
+      equals: #{
+        "workflowId" => "wf-1",
+        "workflowType" => nil,
+        "status" => "running",
+        "suspended" => nil,
+        "result" => nil,
+        "error" => nil,
+        "parentWorkflowId" => nil,
+        "startedAt" => nil,
+        "closedAt" => nil
+      }
+    full := ExecutionRecord new: #{
+      #workflowId => "wf-1",
+      #workflowType => "T",
+      #status => #completed,
+      #result => 5,
+      #startedAt => 7,
+      #closedAt => 9
+    }
+    self
+      assert: (Json generate: full)
+      equals: "\{""closedAt"":9,""error"":null,""parentWorkflowId"":null,""result"":5,""startedAt"":7,""status"":""completed"",""suspended"":null,""workflowId"":""wf-1"",""workflowType"":""T""}"

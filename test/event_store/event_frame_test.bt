@@ -49,6 +49,20 @@ typed TestCase subclass: EventFrameTest
     self assert: scan ending equals: #complete
     self assert: scan goodBytes equals: (EventFrame encode: self events) size
 
+  testPayloadsOfEveryKindRoundTrip -> Nil =>
+    payload :: Dictionary := #{
+      #dict => #{#nested => "value"},
+      #list => #(1, "two", #three),
+      #zero => 0,
+      #negative => -42,
+      #large => 999999999999,
+      #float => 1.5,
+      #nothing => nil,
+      #tuple => {#a, true}
+    }
+    event := ExduraEvent new: #{#eventId => 1, #eventType => #TimerFired, #payload => payload}
+    self assert: (EventFrame decode: (EventFrame encode: #(event))) events equals: #(event)
+
   testNoBytesAreAnEmptyHistory -> Nil =>
     scan := EventFrame decode: Binary empty
     self assert: scan events isEmpty

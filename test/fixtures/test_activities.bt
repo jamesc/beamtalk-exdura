@@ -1,4 +1,4 @@
-/// Test activity used by WorkflowEngineTest (BT-1492).
+/// Test activity.
 ///
 /// Provides simple class methods for testing activity dispatch and replay.
 ///
