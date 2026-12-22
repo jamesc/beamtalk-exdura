@@ -82,6 +82,12 @@ typed Server subclass: ExecutionRegistry
   /// The supervisor of the executions stops them before the engine is started
   /// again. If it was killed itself, they still handle what is in their
   /// mailboxes, and would write beside the processes that take their place.
+  ///
+  /// Nothing does this if the registry is killed at the same moment as that
+  /// supervisor. An old process can then still append what is in its mailbox to
+  /// the history that a new one has taken over, or lose it if it writes just
+  /// before that. Its sender was told that it is recorded. An event that is
+  /// repeated in this way suspends the execution when it is next replayed.
   terminate: _reason :: Object -> Nil =>
     supervised := (ExecutionSupervisor named: self.executions) match: [
       Result ok: supervisor -> supervisor isAlive;
