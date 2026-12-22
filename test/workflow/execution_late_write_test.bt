@@ -66,12 +66,7 @@ typed TestCase subclass: ExecutionLateWriteTest
   holdWithSignal: process :: ExecutionProcess -> Nil =>
     (Erlang erlang) suspend_process: process pid
     (Erlang erlang) spawn: [Result tryDo: [process signal: "go" payload: #stale]]
-    ScratchCore
-      waitFor: "the signal to be in the mailbox"
-      until: [
-        {_, length} := (Erlang erlang) process_info: process pid with: #message_queue_len
-        length >= 1
-      ]
+    ScratchCore waitFor: #signal:payload: inMailboxOf: process pid
 
   /// Wait until the body has got as far as its history. A query is answered
   /// only after the history is read.

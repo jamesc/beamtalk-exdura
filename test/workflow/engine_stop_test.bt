@@ -210,24 +210,23 @@ typed TestCase subclass: EngineStopTest
     self engine core stop
     self requestsFail
 
-  /// The reason that a request fails with if the registry dies before it has
-  /// handled it.
-  reasonAfterDeath: request :: Block(Object) -> Object =>
+  /// The reason that a request fails with if a part of the engine dies before
+  /// it has handled the call of `selector` that the request makes.
+  reasonOf: request :: Block(Object)
+      afterDeathOf: part :: String
+      in: selector :: Symbol -> Object =>
     registry := self registryPid
-    (Erlang erlang) suspend_process: registry
+    handler :: Pid := self pidOf: part
+    (Erlang erlang) suspend_process: handler
     table := self engine table
     (Erlang erlang) spawn: [(Ets named: table) at: #reason put: (ScratchStore reasonFrom: request)]
-    ScratchCore
-      waitFor: "the request"
-      until: [
-        {_, count :: Integer} := (Erlang erlang) process_info: registry with: #message_queue_len
-        count > 0
-      ]
-    registry kill
+    ScratchCore waitFor: selector inMailboxOf: handler
+    core := self holdCore
+    handler kill
     ScratchCore waitFor: "the answer" until: [(Ets named: table) includesKey: #reason]
     reason := (Ets named: table) at: #reason
     (Ets named: table) removeKey: #reason
-    self awaitEngineAfter: registry
+    self letGo: core since: registry
     reason
 
   // Nobody can tell whether it did what it was asked to.
@@ -235,14 +234,115 @@ typed TestCase subclass: EngineStopTest
     self engine run: "wf-1" steps: #({#signal, "go", #infinity})
     core := self engine core
     self
-      assert: (self reasonAfterDeath: [core start: ScriptedWorkflow id: "wf-2" args: #()])
+      assert: (self
+        reasonOf: [core start: ScriptedWorkflow id: "wf-2" args: #()]
+        afterDeathOf: "Registry"
+        in: #start:id:args:
+      )
       equals: {#outcomeUnknown, "wf-2"}
     self
-      assert: (self reasonAfterDeath: [core resume: "wf-1"])
+      assert: (self reasonOf: [core resume: "wf-1"] afterDeathOf: "Registry" in: #resume:)
       equals: {#outcomeUnknown, "wf-1"}
     self
-      assert: (self reasonAfterDeath: [core getExecution: "wf-1"])
+      assert: (self
+        reasonOf: [core getExecution: "wf-1"]
+        afterDeathOf: "Registry"
+        in: #getExecution:
+      )
       equals: {#engineNotRunning}
+
+  // The registry had found it, but its name was gone when the call was made.
+  testARegistryThatDiesJustBeforeARequest -> Nil =>
+    core := self engine core
+    registry := core registry
+    self
+      without: "Registry"
+      do: [
+        self
+          assert: [
+            core
+              call: registry
+              selector: #getExecution:
+              withArguments: #("wf-1")
+              ifDead: [self fail: "It received the request"]
+          ]
+          fails: {#engineNotRunning}
+      ]
+
+  // The registry asks it to start the process, and cannot tell if it did.
+  testAnExecutionSupervisorThatDiesInAStart -> Nil =>
+    core := self engine core
+    self
+      assert: (self
+        reasonOf: [core start: ScriptedWorkflow id: "wf-1" args: #()]
+        afterDeathOf: "Executions"
+        in: #start_child
+      )
+      equals: {#outcomeUnknown, "wf-1"}
+
+  // === A process that cannot tell the registry of its trouble ===
+  historyPath -> String =>
+    "{(ScratchCore storeOf: self engine name) dataDir}/events/wf-1.etf"
+
+  /// Take `step`, which fails to be recorded, while there is no registry to
+  /// hear of it. The body must not see an error: its process dies, and takes
+  /// the step again once the engine runs.
+  retaken: step :: Tuple -> Object =>
+    self engine run: "wf-1" steps: #({#hold, "a"}, step, {#hold, "b"})
+    self engine awaitHold: "a"
+    process := self engine processOf: "wf-1"
+    self
+      without: "Registry"
+      do: [
+        BlockableStore fill: self historyPath
+        self engine release: "a"
+        self waitToDie: process
+        self deny: ((Ets named: self engine table) includesKey: {#holding, "b"})
+        BlockableStore empty: self historyPath
+      ]
+    self engine release: "b"
+    answers :: List := (self engine await: "wf-1") result
+    answers at: 2
+
+  testAVersionThatCannotBeRecorded -> Nil =>
+    self assert: (self retaken: {#version, "v", 1, 1}) equals: 1
+
+  testAStepThatCannotBeRecorded -> Nil =>
+    self assert: (self retaken: {#sleep, 1}) isNil
+
+  testASignalThatCannotBeRecorded -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    process := self engine processOf: "wf-1"
+    self
+      without: "Registry"
+      do: [
+        BlockableStore fill: self historyPath
+        outcome := Result tryDo: [process signal: "go" payload: 1]
+        self assert: outcome error kind equals: #actor_dead
+        self waitToDie: process
+        BlockableStore empty: self historyPath
+      ]
+    self engine core signal: "wf-1" name: "go" payload: 2
+    self assert: (self engine await: "wf-1") result equals: #(2)
+
+  // The history goes on with something else than the wait, which suspends the
+  // execution. A wait without a deadline finds that out as it begins.
+  testAWaitThatDoesNotMatchTheHistory -> Nil =>
+    self engine
+      begin: "wf-1"
+      steps: #({#hold, "a"}, {#signal, "go", #infinity}, {#hold, "b"})
+      after: #((ScratchStore event: #TimerStarted payload: #{#duration => 1, #fireAt => 1}))
+    self engine awaitHold: "a"
+    process := self engine processOf: "wf-1"
+    self
+      without: "Registry"
+      do: [
+        self engine release: "a"
+        self waitToDie: process
+        self deny: ((Ets named: self engine table) includesKey: {#holding, "b"})
+      ]
+    reason := (self engine await: "wf-1") suspended ifNil: [""]
+    self assert: (reason includesSubstring: "NonDeterminismError")
 
   // === The order of a stop ===
 

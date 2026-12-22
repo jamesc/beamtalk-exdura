@@ -1,0 +1,26 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The supervisor of an application that has an `ExduraCore` in its tree.
+///
+/// ## Examples
+/// ```beamtalk
+/// app := OuterSupervisor spawnWith: #{#name => #myTest, #store => store}
+/// app stop
+/// ```
+typed Supervisor subclass: OuterSupervisor
+
+  maxRestarts -> Integer => 10
+
+  restartWindow -> Integer => 60
+
+  childSpecs -> List(SupervisionSpec) =>
+    #(
+      ExduraCore supervisionSpec withRestart: #permanent
+        |> withArgs: #{
+          #store => (self args at: #store),
+          #limit => 10,
+          #heartbeatWriteInterval => 5000,
+          #name => (self args at: #name)
+        }
+    )

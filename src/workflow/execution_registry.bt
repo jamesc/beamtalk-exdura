@@ -86,16 +86,11 @@ typed Server subclass: ExecutionRegistry
   /// The engine stops, so no execution may start from now on. What would start
   /// one raises an `EventStoreError` with reason `{#engineNotRunning}`.
   ///
-  ///   registry stopping
-  stopping -> Nil =>
-    self.stopping := true
-    nil
-
-  /// Make sure that no process of this engine outlives it.
-  ///
-  /// The supervisor of the executions stops them before the engine is started
+  /// It also makes sure that no process of this engine outlives it. The
+  /// supervisor of the executions stops them before the engine is started
   /// again. If it was killed itself, they still handle what is in their
-  /// mailboxes, and would write beside the processes that take their place.
+  /// mailboxes, and would write beside the processes that take their place. So
+  /// they are killed here.
   ///
   /// Nothing does this if the registry is killed at almost the same moment as
   /// that supervisor. An old process then finds out at its next append that the
@@ -103,7 +98,15 @@ typed Server subclass: ExecutionRegistry
   /// acknowledged is in the new file. Only a continue-as-new or a `.cancelled`
   /// marker of the old process can still take effect: the first is renamed an
   /// instant after its check, and the second has none.
-  terminate: _reason :: Object -> Nil =>
+  ///
+  /// This is no `terminate:`, because a process that has one outlives the death
+  /// of its supervisor until it is idle. The registry may then be waiting for
+  /// the supervisor of the executions, which waits for processes that wait for
+  /// the registry.
+  ///
+  ///   registry stopping
+  stopping -> Nil =>
+    self.stopping := true
     supervised := (ExecutionSupervisor named: self.executions) match: [
       Result ok: supervisor -> supervisor isAlive;
       Result error: _ -> false
@@ -474,7 +477,7 @@ typed Server subclass: ExecutionRegistry
       Result ok: found -> found;
       Result error: _ -> EventStoreError engineNotRunning
     ]
-    launched := supervisor startChild: #{
+    arguments := #{
       #workflowId => record workflowId,
       // Without a class to start, a history that has gone missing suspends its
       // execution, and is not begun again.
@@ -488,6 +491,8 @@ typed Server subclass: ExecutionRegistry
       #pool => self.pool,
       #heartbeatWriteInterval => self.heartbeatWriteInterval
     }
+    // If the supervisor dies meanwhile, this raises.
+    launched := [supervisor startChild: arguments] on: Exception do: [:e | Result error: e]
     launched match: [
       Result ok: process -> [
         key := WorkflowId caseKey: record workflowId
