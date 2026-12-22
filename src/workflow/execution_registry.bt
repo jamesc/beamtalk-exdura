@@ -131,8 +131,8 @@ typed Server subclass: ExecutionRegistry
   /// stable storage.
   ///
   /// Raises an `EventStoreError` if the id is not allowed or already has an
-  /// execution, running or closed (SPEC.md §4.7, §8), or if the history
-  /// cannot be written.
+  /// execution, running or closed (SPEC.md §4.7, §8), if the node has no room
+  /// for another process, or if the history cannot be written.
   ///
   ///   registry start: OrderWorkflow id: "order-123" args: #(order)
   start: workflowClass :: Workflow class id: workflowId :: String args: args :: List -> String =>
@@ -665,10 +665,17 @@ typed Server subclass: ExecutionRegistry
     ]
 
   /// The error of `start:id:args:` if the execution's process could not be
-  /// started. Nothing was written, and the id is still free.
+  /// started.
+  ///
+  /// It is certain that nothing was recorded, and the id is still free. Only a
+  /// process that has started writes a history, and the supervisor does not try
+  /// again to start one that failed.
   notStarted: workflowId :: String because: problem :: Error -> Error =>
+    (ProcessLimit isCauseOf: problem) ifFalse: [^problem]
     self errorFrom: [
-      Error signal: "Workflow {workflowId} was not started: {ProcessLimit causeOf: problem}"
+      EventStoreError
+        signal: "Workflow {workflowId} was not started: {ProcessLimit causeOf: problem}"
+        reason: {#processLimit, ProcessLimit size}
     ]
 
   /// Suspend an execution on disk whose process could not be started.

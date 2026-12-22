@@ -24,7 +24,8 @@ typed Object subclass: ProcessLimit
     limit :: Object := (Erlang erlang) system_info: #process_limit
     limit match: [
       count :: Integer -> count;
-      _ -> 0
+      // Only for the type checker: Erlang answers an integer for this item.
+      other -> self error: "Not a process limit: {other printString}"
     ]
 
   /// Whether `problem`, raised by the start of a process or answered by a

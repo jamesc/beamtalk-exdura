@@ -30,8 +30,9 @@ typed TestCase subclass: ProcessLimitTest
   limit -> String => "the node has reached its limit of 1024 processes (erl +P)"
 
   testAStartWithoutRoomSaysSoAndLeavesNothing -> Nil =>
-    {problem, onDisk, result} := self call: #class_startIn:
+    {problem, reason, onDisk, result} := self call: #class_startIn:
     self assert: problem equals: "Workflow wf-1 was not started: {self limit}"
+    self assert: reason equals: {#processLimit, 1024}
     self assert: onDisk equals: #()
     self assert: result equals: #(7)
 
