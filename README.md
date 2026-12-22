@@ -122,10 +122,9 @@ ctx
 - **Timeout.** With `#heartbeatTimeout`, an attempt that is silent for that many milliseconds
   is killed, and the retry policy applies. If it was the last attempt, `ActivityTimedOut` has
   the reason `#heartbeatTimeout` (`#timeout` is for `#startToCloseTimeout`).
-- **Writing.** While an attempt runs, its details are written at most once in 5 seconds
-  , and the last ones when it ends. Every
-  heartbeat restarts the timeout, written or not. If the node dies, the details of up to the
-  last interval can be lost.
+- **Writing.** While an attempt runs, its details are written at most once in 5 seconds,
+  and the last ones when it ends. Every heartbeat restarts the timeout, written or not. If the
+  node dies, the details of up to the last 5 seconds can be lost.
 - **Reading.** `lastHeartbeatDetails` answers what was stored last before this attempt began,
   or `nil`.
 - **Replay.** `ActivityHeartbeat` events are not steps, and a replay reads only their details.

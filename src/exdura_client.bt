@@ -42,6 +42,10 @@ typed Value subclass: ExduraClient
   /// if another engine uses the directory, `{#wrongFormat, dataDir, found}` if it
   /// is not one of v0.3.0, or `{#io, path, posix}`.
   ///
+  /// Connect once and keep the client. Each engine gets names of its own, so
+  /// that a client never reaches a later one. A node keeps those about ten
+  /// atoms for good.
+  ///
   ///   client := ExduraClient connect: #{#dataDir => "data"}
   class connect: options :: ConnectOptions -> ExduraClient =>
     self for: (ExduraSupervisor start: options)
