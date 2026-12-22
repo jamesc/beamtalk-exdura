@@ -1,0 +1,232 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Laws of a history file (SPEC.md §9), for generated histories: what is
+/// appended is read back, and a file that was cut or changed gives the events
+/// before that or an error, and never another event.
+typed TestCase subclass: HistoryPropertyTest
+  field: dir :: String = ""
+  field: store :: HistoryStore = HistoryStore new
+
+  class propertyCases -> Dictionary =>
+    #{#testWhatIsAppendedIsReadBack => 40, #testAnEventSurvivesItsFrame => 300}
+
+  // Each append and take-over waits for the disk.
+  class propertyCaseLimits -> Dictionary =>
+    #{#testWhatIsAppendedIsReadBack => 10000, #testACutFileHasTheEventsBeforeTheCut => 5000}
+
+  setUp -> Self =>
+    self.dir := ScratchStore freshDirectory: "history-property"
+    self.store := ScratchStore openIn: self.dir
+    self
+
+  path -> String => "{self.dir}/events/wf-1.etf"
+
+  /// The bytes in `<id>.etf.torn`, which are none if there is no such file.
+  torn -> Binary =>
+    (File readBinary: self path ++ ".torn") match: [
+      Result ok: bytes -> bytes;
+      Result error: _ -> Binary empty
+    ]
+
+  put: bytes :: Binary -> Nil =>
+    [File delete: self path ++ ".torn"] value
+    (File writeBinary: self path contents: bytes) unwrap
+    nil
+
+  /// The events and the file they are in, with the place where each frame starts
+  /// and, last, where the file ends.
+  filed: events :: List(ExduraEvent) -> Tuple =>
+    bytes := FileIdentity headed: (EventFrame encode: events)
+    ends := #(FileIdentity headerSize)
+    events do: [:event | ends := ends addFirst: ends first + (EventFrame encode: #(event)) size]
+    {bytes, ends reversed}
+
+  /// How many whole frames end at `offset` or before it.
+  framesIn: starts :: List(Integer) before: offset :: Integer -> Integer =>
+    whole := (starts count: [:start | start <= offset]) - 1
+    whole < 0 ifTrue: [0] ifFalse: [whole]
+
+  // === Round trips ===
+  testAnEventSurvivesItsFrame -> Nil =>
+    self
+      forAll: ExduraArbitrary history
+      check: [:events :: List(ExduraEvent) |
+        scan := EventFrame decode: (EventFrame encode: events)
+        self assert: scan events equals: events
+        self assert: scan ending equals: #complete
+      ]
+
+  /// Things that happen to a history: an append, a new owner, and an append
+  /// that a crash cut after some part of its bytes.
+  historySteps -> Arbitrary(List(Object)) =>
+    append := (Arbitrary listOf: ExduraArbitrary openEvent minSize: 1 maxSize: 3)
+      map: [:events | {#append, events}]
+    crash := (Arbitrary tuple: {ExduraArbitrary openEvent, Arbitrary integerFrom: 0 to: 99})
+      map: [:drawn :: Tuple |
+        {event, percent} := drawn
+        {#crash, event, percent}
+      ]
+    Arbitrary
+      listOf: (Arbitrary frequency: {{3, append}, {1, Arbitrary constant: {#takeOver}}, {2, crash}})
+      maxSize: 6
+
+  testWhatIsAppendedIsReadBack -> Nil =>
+    self
+      forAll: self historySteps
+      check: [:steps :: List |
+        [File delete: self path] value
+        [File delete: self path ++ ".torn"] value
+        first := self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1") to: nil
+        file := first file
+        kept := first events
+        torn := Binary empty
+        steps do: [:step :: Object |
+          step match: [
+            {#append, events :: List} -> [
+              held := self.store append: "wf-1" after: kept size events: events to: file
+              file := held file
+              given := events collect: [:event :: ExduraEvent | {event eventType, event payload}]
+              stored := held events
+                collect: [:event :: ExduraEvent | {event eventType, event payload}]
+              self assert: stored equals: given
+              kept := kept ++ held events
+            ] value;
+            {#crash, event :: ExduraEvent, percent :: Integer} -> [
+              frame := EventFrame encode: #((event withEventId: kept size + 1))
+              part := frame part: 0 size: (frame size * percent div: 100)
+              whole := (File readBinary: self path) unwrap
+              (File writeBinary: self path contents: <<whole/binary, part/binary>>) unwrap
+              self assert: (self.store read: "wf-1") equals: kept
+              file := (self.store take: "wf-1") file
+              torn := <<torn/binary, part/binary>>
+            ] value;
+            _ -> file := (self.store take: "wf-1") file
+          ]
+          self
+            assert: (self.store read: "wf-1")
+            equals: kept
+          self
+            assert: (kept collect: [:event :: ExduraEvent | event eventId])
+            equals: (1 to: kept size) asList
+          self
+            assert: self torn
+            equals: torn
+        ]
+      ]
+
+  // === Files that were cut or changed ===
+
+  /// What a read answers, or the reason of the error it raises.
+  outcomeOf: block :: Block(Object) -> Object =>
+    [block value] on: EventStoreError do: [:e | e reason]
+
+  testACutFileHasTheEventsBeforeTheCut -> Nil =>
+    self
+      forAll: ExduraArbitrary history
+      and: (Arbitrary integerFrom: 0 to: 1000)
+      check: [:events :: List(ExduraEvent) :permille :: Integer |
+        {bytes :: Binary, starts :: List} := self filed: events
+        // Not inside the header of the file, which appears whole or not at all.
+        room := bytes size - FileIdentity headerSize
+        length := bytes size - (room * permille div: 1000)
+        self put: (bytes part: 0 size: length)
+        count := self framesIn: starts before: length
+        start :: Integer := starts at: count + 1
+        self
+          assert: (self.store read: "wf-1")
+          equals: (events take: count)
+        self
+          assert: (self.store takeOver: "wf-1")
+          equals: (events take: count)
+        self
+          assert: self torn
+          equals: (bytes part: start size: length - start)
+        self
+          assert: (ScratchStore framesAt: self path)
+          equals: (EventFrame encode: (events take: count))
+      ]
+
+  /// `bytes` with the bits of `mask` changed in the byte at `offset`.
+  flip: bytes :: Binary at: offset :: Integer with: mask :: Integer -> Binary =>
+    before := bytes part: 0 size: offset
+    after := bytes part: offset + 1 size: bytes size - offset - 1
+    changed := (bytes byteAt: offset) bitXor: mask
+    <<before/binary, changed:8, after/binary>>
+
+  testAChangedByteInAFrameIsRefused -> Nil =>
+    change := Arbitrary tuple: {
+      Arbitrary integerFrom: 0 to: 100000,
+      Arbitrary integerFrom: 1 to: 255
+    }
+    self
+      forAll: ExduraArbitrary history
+      and: (Arbitrary listOf: change minSize: 1 maxSize: 3)
+      check: [:events :: List(ExduraEvent) :changes :: List |
+        {bytes :: Binary, starts :: List} := self filed: events
+        header := FileIdentity headerSize
+        masks := #{}
+        changes do: [:drawn :: Tuple |
+          {fromEnd :: Integer, mask} := drawn
+          at := bytes size - 1 - (fromEnd % (bytes size - header))
+          masks := masks at: at put: mask
+        ]
+        changed := bytes
+        masks keysAndValuesDo: [:at :: Integer :mask :: Integer |
+          changed := self flip: changed at: at with: mask
+        ]
+        self put: changed
+        firstChange :: Integer := masks keys min
+        damagedAt := starts at: (self framesIn: starts before: firstChange) + 1
+        reason := {#damaged, "wf-1", damagedAt}
+        frames := ScratchStore framesAt: self path
+        self assert: (self outcomeOf: [self.store read: "wf-1"]) equals: reason
+        self assert: (self outcomeOf: [self.store takeOver: "wf-1"]) equals: reason
+        self assert: (ScratchStore framesAt: self path) equals: frames
+        self assert: self torn isEmpty
+      ]
+
+  /// Bytes that take the place of the end of a history: any, or some of the
+  /// history's own frames, as a late write of an earlier owner would leave.
+  tailFor: events :: List(ExduraEvent) -> Arbitrary(Binary) =>
+    any := Arbitrary oneOf: {
+      Arbitrary binaryMaxSize: 40,
+      (Arbitrary listOf: (Arbitrary elements: events) maxSize: 3)
+        map: [:some :: List(ExduraEvent) | EventFrame encode: some]
+    }
+    any map: [:tail :: Binary | tail]
+
+  testAnyOtherEndGivesNoOtherEvent -> Nil =>
+    ended := ExduraArbitrary history bind: [:events :: List(ExduraEvent) |
+      (Arbitrary tuple: {Arbitrary integerFrom: 0 to: 1000, self tailFor: events})
+        map: [:drawn :: Tuple |
+          {permille, tail} := drawn
+          {events, permille, tail}
+        ]
+    ]
+    self
+      forAll: ended
+      check: [:drawn :: Tuple |
+        {events :: List, permille :: Integer, tail :: Binary} := drawn
+        {bytes :: Binary, starts :: List} := self filed: events
+        length := bytes size - (bytes size * permille div: 1000)
+        before := bytes part: 0 size: length
+        self put: <<before/binary, tail/binary>>
+        frames := ScratchStore framesAt: self path
+        (self outcomeOf: [self.store read: "wf-1"]) match: [
+          read :: List -> [
+            self assert: read equals: (events take: read size)
+            self assert: read size >= (self framesIn: starts before: length)
+            self assert: (self.store takeOver: "wf-1") equals: read
+            left := ScratchStore framesAt: self path
+            cut := self torn
+            self assert: <<left/binary, cut/binary>> equals: frames
+          ] value;
+          reason -> [
+            {kind, id, _} := reason
+            self assert: {kind, id} equals: {#damaged, "wf-1"}
+            self assert: (self outcomeOf: [self.store takeOver: "wf-1"]) equals: reason
+            self assert: (ScratchStore framesAt: self path) equals: frames
+          ] value
+        ]
+      ]

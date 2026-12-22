@@ -1,0 +1,63 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Laws of the retry policy of an activity (SPEC.md §4.2), for generated policies.
+typed TestCase subclass: RetryPolicyPropertyTest
+
+  class propertyCases -> Dictionary =>
+    #{#testTheDelayIsWhatThePolicySays => 500}
+
+  optionsFor: policy :: Dictionary -> ActivityOptions =>
+    ActivityOptions fromDictionary: #{#retryPolicy => policy}
+
+  /// The most that rounding up to a whole millisecond after each of `count`
+  /// multiplications adds. The stdlib's `RetryPolicy` does that, so its delays are
+  /// a little longer than its formula says.
+  roundedUp: coefficient :: Float times: count :: Integer -> Float =>
+    coefficient <= 1.0 ifTrue: [^1.0]
+    ((coefficient raisedTo: count) - 1.0) / (coefficient - 1.0)
+
+  // The delay is the first one times the coefficient for each failed attempt, at
+  // most the maximum, in whole milliseconds.
+  testTheDelayIsWhatThePolicySays -> Nil =>
+    self
+      forAll: ExduraArbitrary retryPolicy
+      and: (Arbitrary integerFrom: 1 to: 40)
+      check: [:policy :: Dictionary :attempt :: Integer |
+        delay := (self optionsFor: policy) backoffAfter: attempt
+        first :: Integer := policy at: #initialInterval ifAbsent: [1000]
+        coefficient :: Float := (policy at: #backoffCoefficient ifAbsent: [2.0]) asFloat
+        exact := first * (coefficient raisedTo: attempt - 1)
+        most := policy at: #maximumInterval ifAbsent: [1000 * 60 * 60 * 24 * 365 * 34]
+        self assert: delay class equals: Integer
+        // One part in a thousand million is for the rounding of the floats.
+        slack := 1 + (exact / 1000000000)
+        self assert: delay >= ((exact - slack) min: most)
+        self assert: delay <= ((exact + slack + (self roundedUp: coefficient times: attempt - 1))
+          min: most
+        )
+      ]
+
+  testThereAreAsManyAttemptsAsThePolicySays -> Nil =>
+    self
+      forAll: ExduraArbitrary retryPolicy
+      and: (Arbitrary integerFrom: 1 to: 60)
+      check: [:policy :: Dictionary :attempt :: Integer |
+        options := self optionsFor: policy
+        limit := policy at: #maximumAttempts ifAbsent: [nil]
+        within := limit match: [
+          nil -> true;
+          most :: Integer -> attempt < most
+        ]
+        named :: List(Object) := policy at: #nonRetryableErrors ifAbsent: [#()]
+        ends := named anySatisfy: [:name :: Object | #(#Boom, "Boom") includes: name]
+        self
+          assert: (options retriesAfter: attempt errorClass: "Boom")
+          equals: (within and: [ends not])
+        self
+          assert: (options retriesAfter: attempt errorClass: "Unnamed")
+          equals: within
+        self
+          assert: (options retriesAfter: attempt errorClass: nil)
+          equals: within
+      ]
