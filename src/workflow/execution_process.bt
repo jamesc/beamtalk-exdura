@@ -70,7 +70,8 @@ typed Server subclass: ExecutionProcess
   // Heartbeat details are written at most once in this many milliseconds
   // while an attempt runs (SPEC.md §4.3).
   state: heartbeatWriteInterval :: Integer = 5000
-  // The details recorded last for each activity step, by its command id.
+  // The details recorded last for each activity step that has no outcome yet,
+  // by its command id.
   state: heartbeats :: Dictionary(Integer, Object) = #{}
   late state: record :: ExecutionRecord
   state: lastEventId :: Integer = 0
@@ -618,6 +619,9 @@ typed Server subclass: ExecutionProcess
     event eventType match: [
       #CancelRequested -> self.cancelRequested := true;
       #ActivityHeartbeat -> self noteHeartbeat: event;
+      #ActivityCompleted -> self forgetHeartbeat: event;
+      #ActivityFailed -> self forgetHeartbeat: event;
+      #ActivityTimedOut -> self forgetHeartbeat: event;
       #ChildWorkflowStarted ->
         self.openChildren := self.openChildren at: (self childOf: event) put: event;
       #ChildWorkflowCompleted ->
@@ -1337,6 +1341,13 @@ typed Server subclass: ExecutionProcess
       ] value;
       _ -> #()
     ]
+
+  /// A step with an outcome is not run again, so its details are not read.
+  forgetHeartbeat: event :: ExduraEvent -> Nil =>
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    commandId :: Integer := payload at: #commandId
+    self.heartbeats := self.heartbeats removeKey: commandId
+    nil
 
   noteHeartbeat: event :: ExduraEvent -> Nil =>
     payload :: Dictionary(Dynamic, Dynamic) := event payload
