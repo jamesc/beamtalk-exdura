@@ -1,0 +1,61 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A data directory whose name is not ASCII. Erlang takes the names of files for
+/// UTF-8 or for Latin-1, as the locale says, and converts a name that is no
+/// binary. The files must be the same either way.
+typed TestCase subclass: FileNameTest
+  field: dir :: String = ""
+
+  setUp -> Self =>
+    self.dir := ScratchStore freshDirectory: "fileNameTest"
+    self
+
+  /// Run `block` with a node that is started with `flag`.
+  withNode: flag :: String do: block :: Block(Pid, Object) -> Nil =>
+    peer := PeerNode start: #(flag)
+    [block value: peer] ensure: [PeerNode stop: peer]
+    nil
+
+  append: type :: Symbol in: dir :: String on: peer :: Pid -> Object =>
+    PeerNode on: peer run: {#'bt@peer_store', #class_append:to:in:, #(nil, type, "wf-1", dir)}
+
+  testADirectoryIsTheSameInEveryLocale -> Nil =>
+    dir := self.dir ++ "/données-日本"
+    self
+      withNode: "+fnl"
+      do: [:peer |
+        encoding := PeerNode on: peer run: {#file, #native_name_encoding, #()}
+        self assert: encoding equals: #latin1
+        self assert: (self append: #WorkflowStarted in: dir on: peer) equals: #(#WorkflowStarted)
+      ]
+    self
+      withNode: "+fnu"
+      do: [:peer |
+        self
+          assert: (self append: #TimerStarted in: dir on: peer)
+          equals: #(#WorkflowStarted, #TimerStarted)
+      ]
+    self
+      withNode: "+fnl"
+      do: [:peer |
+        self
+          assert: (self append: #TimerFired in: dir on: peer)
+          equals: #(#WorkflowStarted, #TimerStarted, #TimerFired)
+      ]
+
+  // The second path is too long for a socket, so the lock goes through a link.
+  testALockLeavesNothingBehindInAnyLocale -> Nil =>
+    marker := self.dir ++ "/marker"
+    self
+      withNode: "+fnl"
+      do: [:peer |
+        #("données-日本", "é" repeat: 90) do: [:name |
+          dir := "{self.dir}/{name}"
+          raced := PeerNode
+            on: peer
+            run: {#'bt@peer_locks', #class_race:marker:times:, #(nil, dir, marker, 3)}
+          self assert: raced equals: {3, 0}
+          self assert: (DurableFile namesIn: dir ++ "/lock") equals: #("3")
+        ]
+      ]

@@ -25,6 +25,15 @@ typed Activity subclass: GateActivity
     self count: #inside in: tableName by: -1
     started
 
+  /// Like `pass:`, but in a process that does not stop when it is asked to. Only
+  /// a kill ends it before the test does.
+  ///
+  ///   GateActivity stay: #(#my_table, "a")
+  class stay: args :: List -> Integer =>
+    @expect class_method_process_resource
+    (Erlang erlang) process_flag: #trap_exit with: true
+    self pass: args
+
   /// Fail until `failures` attempts were made, then answer the attempt's
   /// number. The time of each attempt is kept under `{#at, number}`.
   ///

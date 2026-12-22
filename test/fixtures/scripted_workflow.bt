@@ -17,6 +17,7 @@
 /// - `{#state, field, value}`: set a field of the query state.
 /// - `{#query, name, field}`: register a query that answers the field.
 /// - `{#activity, key}`: run `GateActivity pass:`.
+/// - `{#stay, key}`: run `GateActivity stay:`.
 /// - `{#drive, key, options}`: run `HeartbeatActivity drive:`.
 /// - `{#onHold, name, key}`: handle a signal by holding, inside the execution
 ///   process, until the test releases `key`.
@@ -82,6 +83,7 @@ Workflow subclass: ScriptedWorkflow
       {#state, field, value} -> ctx setState: field to: value;
       {#query, name, field} -> ctx onQuery: name do: [:snap | snap perform: field];
       {#activity, key} -> ctx runActivity: GateActivity method: #pass: with: #(table, key);
+      {#stay, key} -> ctx runActivity: GateActivity method: #stay: with: #(table, key);
       {#drive, key, options} ->
         ctx runActivity: HeartbeatActivity method: #drive: with: #(table, key) options: options;
       {#onHold, name, key} -> ctx

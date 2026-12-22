@@ -306,6 +306,8 @@ typed TestCase subclass: ExecutionLateWriteTest
     registry := self engine core registry pid
     self holdWithSignal: old
     supervisor :: Pid := (Erlang erlang) whereis: #executionLateWriteTestExecutions
+    // Between the two kills, the registry could find the first one and stop it.
+    (Erlang erlang) suspend_process: registry
     supervisor kill
     registry kill
     ScratchCore

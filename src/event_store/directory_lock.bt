@@ -16,10 +16,21 @@ type LockProbe = Tuple | #dead | #gone
 ///
 /// The next engine takes `n + 1`. It listens under another name first, and then
 /// links that to `n + 1`, which fails if the name is taken. So of several that
-/// find the same dead engine, one gets the directory. Only the holder of a
-/// higher number deletes a lower one, and the highest stays when its engine
-/// ends. So whoever links a number that was used and deleted before finds a
-/// higher one, and gives way.
+/// find the same dead engine, one gets the directory. The highest number stays
+/// when its engine ends. So whoever links a number that was used and deleted
+/// before finds a higher one, and gives way.
+///
+/// It must not miss that one, though a listing of a directory need not show what
+/// was added or deleted while it was read. So three rules hold. Only the holder
+/// of a higher number deletes a number. It lists them after it has linked its
+/// own, and deletes them in ascending order. And whoever has linked `k` lists the
+/// numbers, and only then looks whether its own file is still there.
+///
+/// This is why that is enough. Let `h` be the highest number at the moment when
+/// `k` was linked, and `h > k`. A listing that starts later shows `h`, unless `h`
+/// was deleted meanwhile. Then the holder of a number above `h` did that. Its
+/// number was linked after `k`, so its list had `k`, and it deleted `k` before
+/// `h`. So the file of `k` is gone when its engine looks.
 ///
 /// The holder answers each connection with a line that says who it is.
 ///
@@ -41,14 +52,20 @@ type LockProbe = Tuple | #dead | #gone
 /// - A directory on Windows, where Erlang has no such sockets. It logs a warning.
 /// - A directory that two operating systems share on one machine, such as a Mac
 ///   and a Linux container on it. Each takes the other's engine for dead.
-/// - A directory whose `lock` somebody deletes while an engine runs.
+/// - A directory that somebody renames or replaces while an engine runs, or whose
+///   `lock` somebody deletes. The engine goes on with whatever is at the path,
+///   and so may another one. Nothing tells it of the change, so it would have to
+///   look before each write, and could still be too late.
 /// - The moment after this process alone was killed, until the engine has
 ///   stopped its other parts. An engine in another operating system process can
 ///   get the directory then. It takes the histories over, so the old executions
 ///   can no longer write, but an activity that they run may run a second time.
-/// - On macOS, an engine whose operating system process was stopped with
-///   `SIGSTOP`, once more than a hundred others have tried to start. macOS then
-///   refuses connections as if nobody listened. On Linux it keeps the directory.
+/// - On macOS, an engine that does not accept connections, once more than a
+///   hundred wait. It may be stopped with `SIGSTOP`, or have no file descriptors
+///   left. macOS then refuses connections as if nobody listened. On Linux the
+///   engine keeps the directory.
+/// - Two reloads of this class while it waits for the executions to end, after the
+///   supervisor above it was killed. They kill it, and the directory is free.
 ///
 /// On a file system without sockets or hard links, the engine does not start.
 ///
@@ -88,19 +105,33 @@ typed Server subclass: DirectoryLock
 
   /// Who holds a data directory: `{#held, holder}`, or nil if nobody does. It
   /// changes nothing. `holder` is nil if it did not answer in time, or not with
-  /// a line of text.
+  /// a line of text. Another engine may take the directory at the same time.
   ///
   ///   DirectoryLock holderOf: "data"   // => {#held, "engine a"}
   class holderOf: dataDir :: String -> Tuple | Nil =>
-    last := self lastNumberIn: dataDir
-    last =:= 0 ifTrue: [^nil]
-    (self probe: last printString in: dataDir) match: [
+    {_, found} := self lookAt: dataDir
+    found match: [
       {#held, holder} -> {#held, holder};
-      #gone -> self holderOf: dataDir;
       _ -> nil
     ]
 
   // --- Private: files and sockets ---
+
+  /// The highest number, and `{#held, holder}` or `#dead` for its engine. The
+  /// number is 0 if there is none.
+  ///
+  /// A file can go between the listing and the look at it. One that is listed a
+  /// hundred times and never there is something else, such as a link to nowhere.
+  class lookAt: dataDir :: String -> Tuple =>
+    last := 0
+    (1 to: 100) do: [:_ |
+      last := self lastNumberIn: dataDir
+      last =:= 0 ifTrue: [^{0, #dead}]
+      found := self probe: last printString in: dataDir
+      found =:= #gone ifFalse: [^{last, found}]
+    ]
+    self fail: "connect to" path: (self pathOf: last printString in: dataDir) posix: #enoent
+
   class pathOf: name :: String in: dataDir :: String -> String =>
     "{dataDir}/lock/{name}"
 
@@ -119,6 +150,23 @@ typed Server subclass: DirectoryLock
       number > highest ifTrue: [highest := number]
     ]
     highest
+
+  /// The numbers below `number` in a list of names, in ascending order.
+  class numbersBelow: number :: Integer among: names :: List(String) -> List(Integer) =>
+    numbers := names collect: [:name | self numberOf: name]
+    (numbers select: [:each | each > 0 and: [each < number]]) sort
+
+  /// What tells one file from another, or nil if there is none at `path`.
+  class fileAt: path :: String -> Tuple | Nil =>
+    ((Erlang file) read_file_info: path with: #(#raw)) match: [
+      // Its device and its inode in a `#file_info{}`.
+      Result ok: info ->
+        {(Erlang erlang) element: 10 with: info, (Erlang erlang) element: 12 with: info};
+      Result error: e -> e reason match: [
+        #enoent -> nil;
+        other -> self fail: "stat" path: path posix: other
+      ]
+    ]
 
   class listenAt: name :: String in: dataDir :: String -> Tuple =>
     path := self pathOf: name in: dataDir
@@ -143,11 +191,7 @@ typed Server subclass: DirectoryLock
     path := self pathOf: name in: dataDir
     socket :: Tuple := self check: ((Erlang socket) open: #local with: #stream) path: path
     [
-      connected := self
-        withAddressOf: name
-        in: dataDir
-        do: [:address | (Erlang socket) connect: socket with: address with: self patience]
-      connected match: [
+      (self connect: socket to: name in: dataDir) match: [
         Result ok: _ -> self greetingOn: socket;
         Result error: e -> e reason match: [
           #econnrefused -> #dead;
@@ -162,6 +206,26 @@ typed Server subclass: DirectoryLock
         ]
       ]
     ] ensure: [(Erlang socket) close: socket]
+
+  class connect: socket :: Tuple to: name :: String in: dataDir :: String -> Dynamic =>
+    self
+      withAddressOf: name
+      in: dataDir
+      do: [:address | (Erlang socket) connect: socket with: address with: self patience]
+
+  /// Whether it is certain that nobody listens on the socket `name`. This does
+  /// not wait for a greeting, and raises nothing.
+  class isDead: name :: String in: dataDir :: String -> Boolean =>
+    outcome := Result tryDo: [
+      socket :: Tuple := self check: ((Erlang socket) open: #local with: #stream) path: name
+      [
+        (self connect: socket to: name in: dataDir) match: [
+          Result ok: _ -> false;
+          Result error: e -> #(#econnrefused, #enotsock) includes: e reason
+        ]
+      ] ensure: [(Erlang socket) close: socket]
+    ]
+    outcome valueOr: false
 
   /// What a holder says, or `#closed` if it closes the connection instead.
   class greetingOn: socket :: Tuple -> Tuple | #closed =>
@@ -200,13 +264,19 @@ typed Server subclass: DirectoryLock
     target := (File absolutePath: "{dataDir}/lock") unwrap
     private := "{File tempDirectory}/exdura-{self freshName}"
     link := "{private}/l"
+    short := "{link}/{name}"
+    (Binary fromIolist: short) size > self longestPath ifTrue: [
+      EventStoreError
+        signal: "Failed to lock {path}: this path is too long for a socket, and so is that of the temporary directory {File tempDirectory}"
+        reason: {#io, path, #enametoolong}
+    ]
     // This fails if the name is taken, whoever has it.
-    self check: (File mkdir: private) path: private
+    self check: ((Erlang file) make_dir: private) path: private
     [
       // 448 is 0700.
       self check: ((Erlang file) change_mode: private with: 448) path: private
       self check: ((Erlang file) make_symlink: target with: link) path: link
-      block value: (self addressOf: "{link}/{name}")
+      block value: (self addressOf: short)
     ]
       ensure: [
         (Erlang file) delete: link
@@ -267,14 +337,16 @@ typed Server subclass: DirectoryLock
   take -> Nil =>
     lock := DirectoryLock
     taken := 0
+    tries := 0
     [taken =:= 0] whileTrue: [
-      last := lock lastNumberIn: self.dataDir
-      found := last =:= 0 ifTrue: [#dead] ifFalse: [lock probe: last printString in: self.dataDir]
+      {last :: Integer, found} := lock lookAt: self.dataDir
       found match: [
         {#held, holder} -> EventStoreError directoryInUse: self.dataDir by: holder;
-        #dead -> taken := self tryNumber: last + 1;
-        _ -> nil
+        _ -> taken := self tryNumber: last + 1
       ]
+      tries := tries + 1
+      // Each time, another engine was faster. That does not go on for ever.
+      tries > 1000 ifTrue: [lock fail: "lock" path: "{self.dataDir}/lock" posix: #eagain]
     ]
     self deleteOlderThan: taken
 
@@ -284,8 +356,9 @@ typed Server subclass: DirectoryLock
     staging := "{lock freshName}.new"
     self.socket := lock listenAt: staging in: self.dataDir
     path := lock pathOf: number printString in: self.dataDir
+    file := lock fileAt: (lock pathOf: staging in: self.dataDir)
     linked := (Erlang file) make_link: (lock pathOf: staging in: self.dataDir) with: path
-    File delete: (lock pathOf: staging in: self.dataDir)
+    (Erlang file) delete: (lock pathOf: staging in: self.dataDir)
     linked match: [
       Result error: e -> e reason match: [
         // Another engine has the number.
@@ -295,30 +368,32 @@ typed Server subclass: DirectoryLock
         other -> lock fail: "link" path: path posix: other
       ];
       _ ->
-        // The number was used before if there is a higher one.
-        (lock lastNumberIn: self.dataDir) =:= number
+        // The number was used before if there is a higher one. The order of the
+        // two looks matters, and so does it that the file is left for the holder
+        // to delete (see the class).
+        (self lastNumber =:= number and: [file notNil and: [(lock fileAt: path) =:= file]])
           ifTrue: [number]
-          ifFalse: [
-            File delete: path
-            self giveWay
-          ]
+          ifFalse: [self giveWay]
     ]
+
+  lastNumber -> Integer => DirectoryLock lastNumberIn: self.dataDir
 
   giveWay -> Integer =>
     (Erlang socket) close: self.socket
     0
 
-  /// Delete what dead engines left.
+  /// Delete what dead engines left: the lower numbers in ascending order (see the
+  /// class), and what was never linked.
   deleteOlderThan: number :: Integer -> Nil =>
     lock := DirectoryLock
-    (lock namesIn: self.dataDir) do: [:name |
-      old := (lock numberOf: name) match: [
-        // One that was just made may be refused for an instant. Its engine then
-        // makes another.
-        0 -> (name endsWith: ".new") and: [(lock probe: name in: self.dataDir) =:= #dead];
-        other -> other < number
-      ]
-      old ifTrue: [File delete: (lock pathOf: name in: self.dataDir)]
+    names := lock namesIn: self.dataDir
+    (lock numbersBelow: number among: names)
+      do: [:old | (Erlang file) delete: (lock pathOf: old printString in: self.dataDir)]
+    // One that was just made may be refused for an instant. Its engine then makes
+    // another.
+    names do: [:name |
+      ((name endsWith: ".new") and: [lock isDead: name in: self.dataDir])
+        ifTrue: [(Erlang file) delete: (lock pathOf: name in: self.dataDir)]
     ]
     nil
 
@@ -332,7 +407,7 @@ typed Server subclass: DirectoryLock
   acceptOn: socket :: Tuple -> Nil =>
     more := true
     [more] whileTrue: [
-      accepted :: Object := (Erlang socket) accept: socket with: #nowait
+      accepted := self nextConnectionOn: socket
       more := accepted match: [
         Result ok: connection -> [
           (Erlang socket) send: connection with: self.holder with: DirectoryLock patience
@@ -341,10 +416,13 @@ typed Server subclass: DirectoryLock
         ] value;
         // Such as too many open files.
         Result error: _ -> [
-          Timer send: #acceptAgain to: self after: DirectoryLock patience
+          Timer send: #acceptAgain to: self after: 100
           false
         ] value;
         _ -> false
       ]
     ]
     nil
+
+  nextConnectionOn: socket :: Tuple -> Object =>
+    (Erlang socket) accept: socket with: #nowait

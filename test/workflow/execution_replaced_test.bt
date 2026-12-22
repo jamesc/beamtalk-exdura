@@ -548,13 +548,20 @@ typed TestCase subclass: ExecutionReplacedTest
 
   // === How often ===
 
-  /// Whether the body is in a step, and its activity, if it has one, runs.
+  /// Whether the body is in a step, and its activity, if it has one, runs in
+  /// `ReloadedActivity work:`. An attempt has started before it gets there. One
+  /// that a load overtakes on that way runs the new version from the beginning.
   isSettled: process :: ExecutionProcess -> Boolean =>
     body :: Pid | Nil := process fieldAt: #body
     (body isNil or: [body isAlive not]) ifTrue: [^false]
     (process fieldAt: #step) match: [
       nil -> false;
-      step :: ActivityStep -> (step task ifNil: [false] ifNotNil: [:task | task isAlive]);
+      step :: ActivityStep -> step task
+        ifNil: [false]
+        ifNotNil: [:task |
+          worker := self table at: {#worker, "wf-1"} ifAbsent: [nil]
+          task isAlive and: [task =:= worker]
+        ];
       _ -> true
     ]
 

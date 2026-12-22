@@ -9,7 +9,9 @@
 /// monotonic times, in milliseconds, of the process's recent crashes. `ended`
 /// is the process that last closed or suspended the execution. `waiters` are
 /// parked until the execution closes. `queries` is the query state it closed
-/// with, or nil if it is open or closed before the engine started.
+/// with, or nil if it is open, closed before the engine started, or closed
+/// without running its code. `cancelAccepted` is whether a process has accepted
+/// a cancel request during a replay that has not come to its end yet.
 /// `parentCancelled` is nil until the execution's parent run closes, and then
 /// whether that run was cancelled.
 ///
@@ -22,6 +24,7 @@ typed Value subclass: RegistryEntry
   field: process :: ExecutionProcess | Nil = nil
   field: starter :: ReplyTo | Nil = nil
   field: canceller :: ReplyTo | Nil = nil
+  field: cancelAccepted :: Boolean = false
   field: crashes :: List(Integer) = #()
   field: ended :: ExecutionProcess | Nil = nil
   field: waiters :: List(ResultWaiter) = #()

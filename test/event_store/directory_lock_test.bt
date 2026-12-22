@@ -6,6 +6,9 @@ typed TestCase subclass: DirectoryLockTest
   field: dir :: String = ""
   field: table :: Symbol = #none
 
+  // A load can be noticed by every engine on the node.
+  class serial -> Boolean => true
+
   setUp -> Self =>
     self.dir := ScratchStore freshDirectory: "directoryLockTest"
     self.table := "locks_{System uniqueId}" asAtom
@@ -113,7 +116,6 @@ typed TestCase subclass: DirectoryLockTest
       winner :: DirectoryLock := table at: won first
       {_, number} := won first
       self assert: (DirectoryLock holderOf: dir) equals: {#held, "{round}-{number}"}
-      self assert: self names size equals: 1
       round isEven ifTrue: [winner kill] ifFalse: [winner stop]
     ]
 
@@ -122,7 +124,20 @@ typed TestCase subclass: DirectoryLockTest
       refusalOf: [LateDirectoryLock spawnWith: #{#dataDir => self.dir, #holder => "late"}]
     self assert: (refusal printString includesSubstring: "is in use by engine 3")
     self assert: (DirectoryLock holderOf: self.dir) equals: {#held, "engine 3"}
-    self assert: self names equals: #("3")
+    self assert: self names equals: #("1", "3")
+
+  // The listing shows neither the number of the holder nor the one before.
+  testOneWithAnOldListingGivesWay -> Nil =>
+    refusal :: Object := self
+      refusalOf: [StaleDirectoryLock spawnWith: #{#dataDir => self.dir, #holder => "stale"}]
+    self assert: (refusal printString includesSubstring: "is in use by engine 4")
+    self assert: (DirectoryLock holderOf: self.dir) equals: {#held, "engine 4"}
+    self assert: self names equals: #("4")
+
+  // The proof in the class needs this order.
+  testOldNumbersAreDeletedInAscendingOrder -> Nil =>
+    names := #("10", "x.new", "9", "12", "007", "2", "11", "notes")
+    self assert: (DirectoryLock numbersBelow: 11 among: names) equals: #(2, 9, 10)
 
   // === Many OS processes ===
 
@@ -189,6 +204,24 @@ typed TestCase subclass: DirectoryLockTest
     self assert: self.dir isHeldBy: "first"
     self assert: self names equals: #("007", "8", "notes")
 
+  // A link to nowhere is listed, and yet there is no such file.
+  testANumberThatIsNoFile -> Nil =>
+    path := self.dir ++ "/lock/5"
+    (File mkdirAll: self.dir ++ "/lock") unwrap
+    ((Erlang file) make_symlink: "nowhere" with: path) unwrap
+    refusal :: Object := self refusalOf: [self start: "first"]
+    self assert: (refusal printString includesSubstring: "Failed to connect to {path}: ")
+
+  // They belong to engines that are starting. None of them says anything.
+  testWhatOthersListenOnIsKept -> Nil =>
+    (File mkdirAll: self.dir ++ "/lock") unwrap
+    names := (1 to: 8) asList collect: [:n | "{n}.new"]
+    sockets := names collect: [:name | DirectoryLock listenAt: name in: self.dir]
+    self start: "first"
+    left := self names
+    sockets do: [:socket | (Erlang socket) close: socket]
+    self assert: left equals: #("1") ++ names
+
   // === A holder that is slow ===
   testConnectionsDoNotPileUp -> Nil =>
     self start: "first"
@@ -222,12 +255,35 @@ typed TestCase subclass: DirectoryLockTest
       ]
     self assert: (DirectoryLock holderFrom: (Binary fromBytes: #(255, 254))) equals: nil
 
+  // Linux says that it is busy. macOS refuses, as if nobody listened.
+  testAHolderWithAFullQueueStillHolds -> Nil =>
+    lock := self start: "first"
+    {_, system} := (Erlang os) type
+    (Erlang erlang) suspend_process: lock pid
+    (1 to: 200) do: [:_ | DirectoryLock isDead: "1" in: self.dir]
+    held := DirectoryLock holderOf: self.dir
+    (Erlang erlang) resume_process: lock pid
+    self assert: held equals: (system =:= #darwin ifTrue: [nil] ifFalse: [{#held, nil}])
+    self assert: self.dir isHeldBy: "first"
+
+  testAHolderAcceptsAgainAfterAFailure -> Nil =>
+    lock := DeafDirectoryLock spawnWith: #{#dataDir => self.dir, #holder => "deaf"}
+    (Ets named: self.table) at: System uniqueId put: lock
+    self assert: self.dir isHeldBy: "deaf"
+
   // === Failures ===
   testADirectoryThatCannotHaveALock -> Nil =>
     (File mkdirAll: self.dir) unwrap
     (File writeAll: self.dir ++ "/lock" contents: "") unwrap
-    refusal := self refusalOf: [self start: "first"]
-    self assert: refusal notNil
+    refusal :: Object := self refusalOf: [self start: "first"]
+    self assert: (refusal printString includesSubstring: "Failed to list {self.dir}/lock: ")
+    self assert: (refusal printString includesSubstring: "enotdir")
+
+  testNoPathIsShortEnough -> Nil =>
+    name := "n" repeat: 100
+    reason := ScratchStore
+      reasonFrom: [DirectoryLock withAddressOf: name in: self.dir do: [:_ | nil]]
+    self assert: reason equals: {#io, "{self.dir}/lock/{name}", #enametoolong}
 
   testAFailureLeavesNothingInTheTemporaryDirectory -> Nil =>
     part := "directory-with-a-long-name-"

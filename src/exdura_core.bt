@@ -164,7 +164,12 @@ typed Supervisor subclass: ExduraCore
   /// `signal:name:payload:`.
   ///
   /// A suspended execution runs no more code. It is closed `#cancelled` when
-  /// this answers, even if its history cannot be read (§6.3).
+  /// this answers, even if its history cannot be read (§6.3). One that is being
+  /// replayed, as after `resume:`, handles the request once the replay is done.
+  /// If the replay suspends it instead, it is closed in the same way. Only if
+  /// the engine itself stops or dies before that, the execution can be suspended
+  /// when the engine runs again. Its history has the request then, and another
+  /// `cancel:` closes it.
   ///
   ///   core cancel: "order-123"
   cancel: workflowId :: String -> Nil =>
@@ -206,7 +211,8 @@ typed Supervisor subclass: ExduraCore
   /// Raises an `EventStoreError` with reason `{#unknownQuery, workflowId,
   /// name}`, `{#queryFailed, workflowId, name}` if the handler raised,
   /// `{#queryStateNotAvailable, workflowId}` if the execution closed before
-  /// this engine started or before its handler's code was reloaded twice, or
+  /// this engine started, was cancelled while it was suspended, or closed before
+  /// its handler's code was reloaded twice, or
   /// `{#notRunning, workflowId}` if it is suspended.
   ///
   ///   core query: "order-123" name: "getStatus"   // => "pending"
