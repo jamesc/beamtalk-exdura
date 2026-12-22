@@ -41,6 +41,41 @@ take these as rough numbers.
 clients only make each one wait longer. In the profile, processes are mostly in file calls: fsync
 first, then open, file information and read.
 
+### What would not make it faster
+
+Measured in December 2026 on main at 5dea703, on a 4-CPU cloud machine with a fast fsync. A workflow
+with five activities makes about 13 fsyncs, 15 opens (2 of them of files that don't exist yet), 48
+file information calls and 22 reads. Two ideas to save some of these were looked at, and neither is
+in the engine.
+
+**Keeping the history file open** while a workflow is active was built and measured. It cut the opens
+from 15 to 4 and the file information calls from 48 to 29. The throughput stayed the same:
+
+| activities | at once | workflows/s before | after | CPU ms per workflow before | after |
+|---|---|---|---|---|---|
+| 5 | 10 | 522 | 502 | 7.14 | 7.34 |
+| 5 | 100 | 586 | 621 | 6.25 | 5.96 |
+| 1 | 100 | 1366 | 1341 | 2.68 | 2.69 |
+
+These are medians of six runs of 5 seconds for each version. The versions took turns, and the order
+was swapped each round. Runs of the same version differ by up to 47 %, so none of the differences
+means anything. With each fsync made 2 ms slower, two runs of each gave 1 to 4 % more, and those had
+the library loaded that favours the change (see below).
+
+- An open costs little on a local disk. The change needs a second way to append, which must repeat
+  every check of who owns the file, and a limit on how many files stay open.
+- Don't compare versions with a library loaded that counts the file calls. It makes each call
+  slower, so the version with fewer calls looks better: by 6 to 18 % here, and by more than 30 % in
+  the first runs.
+- It would be worth another look on a file system where an open is slow, which was not measured, or
+  with very many active workflows and a low limit on open files. With 3,000 active workflows and
+  `ulimit -n 1000`, at most 339 history files were seen open at once, against 731 without it.
+
+**Letting `ActivityCompleted` share the fsync of the next event** was not built. By count, it would
+save 5 of the 13 fsyncs, which are what costs on a slow disk. But a result would then count before it
+is on disk. If the node died in between, an activity that had ended would run again, and a query
+could have shown a result that is gone.
+
 ## Throughput as finished workflows add up
 
 | known at the start | workflows/s |
@@ -144,6 +179,37 @@ process of a random workflow is killed each second, and a part of the engine eac
   Erlang's own limit is about a million processes, and a waiting workflow needs two.
 - **Open files.** One start raised `suspended`. In all, 9 executions were suspended, with `emfile`
   as the reason.
+  The section below says which limit to choose.
 - **Disk.** The other 2,745 starts raised `suspended`, with `enospc` as the reason.
 
 Suspended workflows go on with `resume:` once the cause is gone.
+
+### How many open files to allow
+
+A workflow opens its history for each event and closes it again. Many can do that at the same moment,
+so too low a limit suspends workflows under load. The highest number of open files varies a lot
+between runs of the same load, so a run that went well proves little.
+
+Clients start a workflow of five activities and the next one when it ends, for 5 to 12 seconds, on
+main at 58a14cd or 5dea703:
+
+| active at once | `ulimit -n` | runs | suspended with `emfile` | hung, reason not recorded |
+|---|---|---|---|---|
+| 1000 | 120 | 5 | 2 | 2 |
+| 1000 | 250 | 6 | 2, one with 191 of 1,000 workflows | 1 |
+| 1000 | 500 | 3 | 0 | 0 |
+| 3000 | 500 | 5 | 0 | 1, with 482 files open |
+| 3000 | 1000 | 6 | 0 | 0 |
+
+A client waits for ever for a suspended workflow, so the runs that hung most likely had some too.
+Without a tight limit, 1,000 active workflows had up to 490 files open.
+
+At a node start every unfinished workflow reads and rewrites its history, also those that only wait.
+With `ulimit -n 60`, two of four starts suspended some: 210 of 1,000, and 182 of 3,000. At 120 and
+above none was suspended, in two starts for each limit.
+
+**Choose `ulimit -n` above the number of unfinished workflows, plus 100 for the node itself, plus the
+HTTP connections and whatever else your code opens.** That follows from the code: a workflow has at
+most one file open at a time. It is 1,100 for 1,000 workflows, and 3,100 for 3,000. If that is not
+possible, count only those that are active at the same moment, and check after a node start whether
+any workflow is suspended.
