@@ -18,7 +18,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 dir="${BENCH_DIR:-$PWD/_data}"
-minutes="${MINUTES:-30}"
+rows="${MINUTES:-30}"; row_seconds=60
 clients="1 10 100 1000"
 seconds=10
 windows=6
@@ -29,7 +29,7 @@ starts=3000
 
 if [ "${1:-}" = tiny ]; then
   shift
-  clients="1 10"; seconds=1; windows=2; waiting=100; unfinished=50; events=300; starts=300; minutes=1
+  clients="1 10"; seconds=1; windows=2; waiting=100; unfinished=50; events=300; starts=300; rows=3; row_seconds=10
 fi
 parts="${*:-machine throughput growth waiting recovery history mixed limits}"
 
@@ -136,10 +136,15 @@ history() {
 }
 
 mixed() {
-  header "Mixed load with kills" "minute" "histories" "Erlang MiB" "RSS MiB" "processes" \
+  header "Mixed load with kills" "seconds" "histories" "Erlang MiB" "RSS MiB" "processes" \
     "open files" "disk MiB" "CPU s"
   clean
-  load mixed "$work" "$minutes" 20
+  load mixed "$work" "$rows" "$row_seconds" 20
+}
+
+# The limit is gone. A node that ended early has not said what it acknowledged.
+after_limit() {
+  if [ -e "$work/acknowledged" ]; then load after "$work"; else echo "# nothing to compare"; fi
 }
 
 limits() {
@@ -147,11 +152,11 @@ limits() {
   echo "# at most 2,048 processes"
   clean
   ERL_FLAGS="+P 2048" load limit "$work" "$starts" || echo "# the node ended"
-  load after "$work"
+  after_limit
   echo "# at most 60 open files"
   clean
   (ulimit -n 60; load limit "$work" "$starts") || echo "# the node ended"
-  load after "$work"
+  after_limit
   clean
   mkdir -p "$work/data"
   if mount -t tmpfs -o size=1m tmpfs "$work/data" 2>/dev/null; then
@@ -159,7 +164,7 @@ limits() {
     echo "# a disk of 1 MiB"
     load limit "$work" "$starts" || echo "# the node ended"
     mount -o remount,size=1g "$work/data"
-    load after "$work"
+    after_limit
   else
     echo "# a full disk: not measured, because this user cannot mount a small one"
   fi

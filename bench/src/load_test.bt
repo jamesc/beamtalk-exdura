@@ -306,6 +306,7 @@ typed Object subclass: LoadTest
     lost := (wanted asSet difference: lines asSet) size
     again := lines size - lines asSet size
     self row: #(count, listed, resumed min, resumed max, all, lost, again)
+    lost + again > 0 ifTrue: [self error: "Steps were lost or ran again"]
     client destroy
     nil
 
@@ -431,5 +432,6 @@ typed Object subclass: LoadTest
     acknowledged := (File readAll: "{dir}/acknowledged") unwrap words
     lost := acknowledged asSet difference: ids asSet
     self row: #(acknowledged size, ids size, lost size)
+    lost isEmpty ifFalse: [self error: "Acknowledged workflows were lost"]
     client destroy
     nil
