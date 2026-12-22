@@ -287,3 +287,14 @@ typed TestCase subclass: ExduraClientTest
     self assert: (self reasonOf: [handle result]) equals: {#engineNotRunning}
     self assert: client httpServer equals: nil
     self assert: client destroy equals: nil
+
+  // A client that was kept never reaches the engine of another one.
+  testAClientDoesNotReachALaterEngine -> Nil =>
+    old := self connected
+    handle := self run: "wf-1" steps: #({#signal, "go", #infinity})
+    old destroy
+    self connect
+    self deny: self connected engineName =:= old engineName
+    #([old getExecution: "wf-1"], [old cancel: "wf-1"], [handle result: 1000])
+      do: [:request | self assert: (self reasonOf: request) equals: {#engineNotRunning}]
+    self assert: (self connected getExecution: "wf-1") status equals: #running

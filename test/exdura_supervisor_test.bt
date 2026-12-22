@@ -118,6 +118,11 @@ typed TestCase subclass: ExduraSupervisorTest
     self assert: (self post: "sup-http-1" to: http port) status equals: 202
     self assert: (WorkflowHandle for: "sup-http-1" client: client) result equals: "hello"
 
+  testWorkerKeepsTheWorkflowsInHttp -> Nil =>
+    client := self worker: #{#http => #{#port => 0, #workflows => #(PassthroughWorkflow)}}
+    http :: ExduraHttpServer := client httpServer
+    self assert: (self post: "sup-http-2" to: http port) status equals: 202
+
   // === An engine crash leaves the HTTP server up, on the same port ===
   testHttpServerSurvivesAnEngineCrash -> Nil =>
     client := self worker: #{#workflows => #(PassthroughWorkflow), #http => #{#port => 0}}

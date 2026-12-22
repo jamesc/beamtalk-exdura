@@ -59,7 +59,7 @@ Error subclass: EventStoreError
   class directoryInUse: dataDir :: String by: holder :: String | Nil -> Never =>
     who := holder ifNil: ["another engine, which does not answer"]
     self
-      signal: "Data directory {dataDir} is in use by {who}. Stop that engine, or use another directory"
+      signal: "Data directory {dataDir} is in use by {who}. Stop that engine, or use another directory. For an engine in this node, ExduraClient for: makes a client"
       reason: {#directoryInUse, dataDir, holder}
 
   /// Raise the error for a request that may or may not have been carried out,
