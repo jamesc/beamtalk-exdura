@@ -894,7 +894,9 @@ directory that is taken raises `{#directoryInUse, dataDir, holder}`, where `hold
 that says which engine has it, or `nil` if that did not answer. It changes nothing then. The
 path by which an engine gets to the directory does not matter. The lock is the first part of
 the engine to start and the last to stop, and a reload does not end it. A backup can leave
-`lock/` out. On a file system without Unix sockets or hard links, the engine does not start.
+`lock/` out. The engine does not start on a file system without Unix sockets or hard links, nor
+on one where a second hard link to a socket is not the same socket, as on some FUSE file
+systems. `connect:` then raises `{#io, path, posix}`.
 
 The lock does not protect:
 
