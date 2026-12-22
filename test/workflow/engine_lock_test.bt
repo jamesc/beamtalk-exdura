@@ -131,6 +131,26 @@ typed TestCase subclass: EngineLockTest
     second signal: "wf-1" name: "go" payload: 1
     self assert: (second resultOf: "wf-1" timeout: 10000) equals: #(1)
 
+  // Its activities may still do something, too.
+  testTheDirectoryIsHeldUntilTheOldActivitiesAreGone -> Nil =>
+    first := self start: #engineLockTestA
+    script := #{#table => self.table, #steps => #({#stay, "a"})}
+    first start: ScriptedWorkflow id: "wf-1" args: #(script)
+    table := Ets named: self.table
+    ScratchCore waitFor: "the activity" until: [table includesKey: {#started, "a"}]
+    process :: ExecutionProcess := first registry processOf: "wf-1"
+    step :: ActivityStep := process fieldAt: #step
+    task :: Pid := step task
+    (self parentOf: #engineLockTestALock) kill
+    ScratchCore waitFor: "the execution to end" until: [process isAlive not]
+    refusal := self refusalOf: #engineLockTestB in: self.dir
+    held := task isAlive
+    table at: #open put: true
+    self assert: refusal equals: nil
+    self assert: held
+    self start: #engineLockTestA
+    self deny: task isAlive
+
   parentOf: name :: Symbol -> Pid =>
     child :: Pid := (Erlang erlang) whereis: name
     {_, parent :: Pid} := (Erlang erlang) process_info: child with: #parent
