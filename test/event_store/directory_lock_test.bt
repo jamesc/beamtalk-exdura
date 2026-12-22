@@ -6,6 +6,9 @@ typed TestCase subclass: DirectoryLockTest
   field: dir :: String = ""
   field: table :: Symbol = #none
 
+  // A load can be noticed by every engine on the node.
+  class serial -> Boolean => true
+
   setUp -> Self =>
     self.dir := ScratchStore freshDirectory: "directoryLockTest"
     self.table := "locks_{System uniqueId}" asAtom
