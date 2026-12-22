@@ -38,6 +38,13 @@ typed Value subclass: ActivityOutcome
   ///   ActivityOutcome timedOut
   class timedOut -> ActivityOutcome => self new: #{#status => #timedOut}
 
+  /// Create the outcome of an attempt that missed its heartbeat. It is timed
+  /// out, and `error` says why.
+  ///
+  ///   ActivityOutcome heartbeatTimedOut isTimedOut   // => true
+  class heartbeatTimedOut -> ActivityOutcome =>
+    self new: #{#status => #timedOut, #error => "no heartbeat"}
+
   /// Create a rejected outcome (pool at capacity).
   ///
   ///   ActivityOutcome rejected

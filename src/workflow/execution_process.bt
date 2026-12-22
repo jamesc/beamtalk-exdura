@@ -73,6 +73,12 @@ typed Server subclass: ExecutionProcess
   // The registered names of the ExecutionRegistry and the ActivityPool.
   state: registry :: Symbol
   state: pool :: Symbol
+  // Heartbeat details are written at most once in this many milliseconds
+  // while an attempt runs (SPEC.md §4.3).
+  state: heartbeatWriteInterval :: Integer = 5000
+  // The details recorded last for each activity step that has no outcome yet,
+  // by its command id.
+  state: heartbeats :: Dictionary(Integer, Object) = #{}
   late state: record :: ExecutionRecord
   state: lastEventId :: Integer = 0
   // The recorded events that the body has not reached yet.
@@ -460,7 +466,7 @@ typed Server subclass: ExecutionProcess
   // Each carries the token of its attempt. One whose attempt is no longer
   // the current one is discarded.
 
-  /// An attempt began, so its timeout starts now. Sent with `!`.
+  /// An attempt began, so its timeouts start now. Sent with `!`.
   ///
   ///   execution activityStarted: token task: self pid!
   activityStarted: token :: Reference task: task :: Pid -> Nil =>
@@ -469,6 +475,11 @@ typed Server subclass: ExecutionProcess
         self.step := step withTask: task
         timeout := step options startToCloseTimeout
         timeout isNil ifFalse: [self send: {#attemptTimedOut, token} after: timeout]
+        silence := step options heartbeatTimeout
+        silence isNil ifFalse: [
+          self.step := step withTask: task |> withLastBeat: (Time monotonic: #millisecond)
+          self send: {#heartbeatDue, token} after: silence
+        ]
         nil
       ] value;
       _ -> nil
@@ -492,11 +503,38 @@ typed Server subclass: ExecutionProcess
       errorClass: errorClass :: String -> Nil =>
     (self currentStep: token) match: [
       step :: ActivityStep ->
-        (step options retriesAfter: step attempt errorClass: errorClass)
+        (self retries: step errorClass: errorClass)
           ifTrue: [self retry: step error: error]
           ifFalse: [
             self settle: #ActivityFailed payload: #{#commandId => step commandId, #error => error}
           ];
+      _ -> nil
+    ]
+
+  /// An attempt is alive, so its heartbeat timeout starts again. Sent with
+  /// `!`.
+  ///
+  ///   execution activityHeartbeat: token!
+  activityHeartbeat: token :: Reference -> Nil =>
+    (self currentStep: token) match: [
+      step :: ActivityStep -> [
+        // One that was asked to stop gets no more time.
+        step cancel isNil ifTrue: [self.step := step withLastBeat: (Time monotonic: #millisecond)]
+        nil
+      ] value;
+      _ -> nil
+    ]
+
+  /// A heartbeat with details to store. Sent with `!`.
+  ///
+  ///   execution activityHeartbeat: token details: 500!
+  activityHeartbeat: token :: Reference details: details :: Object -> Nil =>
+    self activityHeartbeat: token
+    (self currentStep: token) match: [
+      step :: ActivityStep -> [
+        self.step := step withUnwritten: #(details)
+        self writeHeartbeatWhenDue
+      ] value;
       _ -> nil
     ]
 
@@ -505,6 +543,8 @@ typed Server subclass: ExecutionProcess
     message match: [
       {#later, 0, {#attemptTimedOut, token}} -> self attemptTimedOut: token;
       {#later, 0, {#backoffOver, token}} -> self backoffOver: token;
+      {#later, 0, {#heartbeatDue, token}} -> self heartbeatDue: token;
+      {#later, 0, {#flushDue, token}} -> self flushDue: token;
       {#later, 0, {#stepDue, token}} -> self stepDue: token;
       {#later, 0, _} -> nil;
       {#later, remaining :: Integer, later} -> self send: later after: remaining;
@@ -560,7 +600,8 @@ typed Server subclass: ExecutionProcess
       Result ok: record -> self.record := record
     ]
     self.lastEventId := events last eventId
-    self.unread := events rest
+    // Heartbeats are not part of what the body does, wherever they lie.
+    self.unread := events rest reject: [:event | event eventType =:= #ActivityHeartbeat]
     events do: [:event | self note: event]
     self report
     // The last process may have died between the closing event and what
@@ -622,6 +663,10 @@ typed Server subclass: ExecutionProcess
   note: event :: ExduraEvent -> Nil =>
     event eventType match: [
       #CancelRequested -> self.cancelRequested := true;
+      #ActivityHeartbeat -> self noteHeartbeat: event;
+      #ActivityCompleted -> self forgetHeartbeat: event;
+      #ActivityFailed -> self forgetHeartbeat: event;
+      #ActivityTimedOut -> self forgetHeartbeat: event;
       #ChildWorkflowStarted ->
         self.openChildren := self.openChildren at: (self childOf: event) put: event;
       #ChildWorkflowCompleted ->
@@ -683,6 +728,7 @@ typed Server subclass: ExecutionProcess
     self.lastEventId := events last eventId
     self.unread := #()
     self.step := nil
+    self.heartbeats := #{}
     self.inbox := SignalInbox new
     self.queries := QueryState new
     self.heldQueries := #()
@@ -694,6 +740,8 @@ typed Server subclass: ExecutionProcess
   /// Close without letting the body clean up, because the parent closed
   /// (SPEC.md §4.7).
   stopForParent: cancelled :: Boolean -> Nil =>
+    self writeHeartbeat
+    self.ended ifTrue: [^nil]
     self stopWork
     (cancelled or: [self.cancelRequested])
       ifTrue: [self closeCancelled]
@@ -928,20 +976,34 @@ typed Server subclass: ExecutionProcess
       _ -> nil
     ]
 
+  // A step that waits for its activity to stop takes nothing more. What
+  // comes meanwhile is delivered by the next step, as on a replay.
   catchUp -> Nil =>
-    [self.step notNil and: [self.unread isEmpty not]] whileTrue: [self take: self nextEvent]
+    [self isTaking and: [self.unread isEmpty not]] whileTrue: [self take: self nextEvent]
     nil
+
+  isTaking -> Boolean =>
+    self.step match: [
+      nil -> false;
+      activity :: ActivityStep -> activity cancel isNil;
+      _ -> true
+    ]
 
   nextEvent -> ExduraEvent =>
     event := self.unread first
     self.unread := self.unread rest
     event
 
-  /// Record what became of the step, and act on it.
+  /// Record what became of the step, and act on it. A step whose attempt was
+  /// asked to stop raises the cancellation, whatever became of the attempt.
   settle: type :: Symbol payload: payload :: Dictionary -> Nil =>
-    event := self record: type payload: payload
-    event isNil ifFalse: [self take: event]
-    nil
+    closing := ExduraEvent new: #{#eventType => type, #payload => payload}
+    event := self recordAll: (self unwrittenHeartbeat add: closing)
+    event isNil ifTrue: [^nil]
+    self stoppingWith match: [
+      nil -> self take: event;
+      problem -> self failStep: problem
+    ]
 
   /// Act on an event that was recorded while the body was parked.
   take: event :: ExduraEvent -> Nil =>
@@ -953,7 +1015,13 @@ typed Server subclass: ExecutionProcess
   take: event :: ExduraEvent in: step :: WorkflowStep -> Nil =>
     (self isInput: event) ifTrue: [
       problem := self deliver: event
-      problem isNil ifTrue: [self checkWait] ifFalse: [self interruptStep: problem]
+      problem match: [
+        nil -> self checkWait;
+        error ->
+          event eventType =:= #CancelRequested
+            ifTrue: [self deliverCancel: error]
+            ifFalse: [self interruptStep: error]
+      ]
       ^nil
     ]
     payload :: Dictionary(Dynamic, Dynamic) := event payload
@@ -964,7 +1032,11 @@ typed Server subclass: ExecutionProcess
       #ActivityAttemptFailed -> self nextAttempt: step;
       #ActivityCompleted -> self endStep: (ActivityOutcome completed: (payload at: #result));
       #ActivityFailed -> self endStep: (ActivityOutcome failed: (payload at: #error));
-      #ActivityTimedOut -> self endStep: ActivityOutcome timedOut;
+      #ActivityTimedOut ->
+        self endStep: ((payload at: #reason ifAbsent: [#timeout]) =:= #heartbeatTimeout
+          ifTrue: [ActivityOutcome heartbeatTimedOut]
+          ifFalse: [ActivityOutcome timedOut]
+        );
       #TimerFired -> self endStep: nil;
       #WaitTimedOut ->
         self interruptStep: (self
@@ -986,7 +1058,12 @@ typed Server subclass: ExecutionProcess
 
   /// Raise an error from the parked step. What it waited for is given up.
   interruptStep: problem :: Error -> Nil =>
+    self writeHeartbeat
     self stopActivity
+    self failStep: problem
+
+  /// Answer the parked step with an error.
+  failStep: problem :: Error -> Nil =>
     self.step match: [
       nil -> nil;
       step -> [
@@ -1145,6 +1222,7 @@ typed Server subclass: ExecutionProcess
       activityClass: step activityClass
       selector: step selector
       args: step args
+      lastDetails: (self.heartbeats at: step commandId ifAbsent: [nil])
     )!
     nil
 
@@ -1157,18 +1235,169 @@ typed Server subclass: ExecutionProcess
 
   attemptTimedOut: token :: Reference -> Nil =>
     (self currentStep: token) match: [
+      step :: ActivityStep ->
+        self
+          timeOut: step
+          reason: #timeout
+          error: "Timed out after {step options startToCloseTimeout} ms";
+      _ -> nil
+    ]
+
+  /// The heartbeat timeout may have passed. A heartbeat since it was set
+  /// puts it off.
+  heartbeatDue: token :: Reference -> Nil =>
+    (self currentStep: token) match: [
       step :: ActivityStep -> [
-        self stopActivity
-        (step options retriesAfter: step attempt errorClass: nil)
-          ifTrue: [self retry: step error: "Timed out after {step options startToCloseTimeout} ms"]
-          ifFalse: [
-            self
-              settle: #ActivityTimedOut
-              payload: #{#commandId => step commandId, #reason => #timeout}
-          ]
+        silence := step options heartbeatTimeout
+        silence ifNotNil: [:limit |
+          left := step lastBeat + limit - (Time monotonic: #millisecond)
+          left > 0
+            ifTrue: [self send: {#heartbeatDue, token} after: left]
+            ifFalse: [
+              self timeOut: step reason: #heartbeatTimeout error: "No heartbeat for {limit} ms"
+            ]
+        ]
+        nil
       ] value;
       _ -> nil
     ]
+
+  /// Kill an attempt that ran out of time, and retry it or end its step.
+  timeOut: step :: ActivityStep reason: reason :: Symbol error: error :: String -> Nil =>
+    self stopActivity
+    (self retries: step errorClass: nil)
+      ifTrue: [self retry: step error: error]
+      ifFalse: [
+        self settle: #ActivityTimedOut payload: #{#commandId => step commandId, #reason => reason}
+      ]
+
+  // --- Private: heartbeats and cancellation ---
+
+  // What a cancel request does to a running activity is decided here: in
+  // `deliverCancel:`, and in `retries:errorClass:` and `settle:payload:`,
+  // which act on how an attempt that was asked to stop ended.
+
+  /// Deliver a cancel request to the parked step.
+  ///
+  /// A running attempt with a heartbeat timeout is asked to stop: its next
+  /// heartbeat raises, and the step raises once the attempt has ended, so
+  /// that cleanup never runs beside it. The timeouts still apply. Any other
+  /// step raises at once, and its attempt is killed.
+  ///
+  /// On a replay no attempt is running, so the step raises at once. An outcome
+  /// recorded after the request is that of an attempt that was asked to stop,
+  /// and it is consumed with the step. A crash while the attempt was stopping
+  /// left none. The attempt died with the process, and is not run again.
+  deliverCancel: problem :: Error -> Nil =>
+    self.step match: [
+      nil -> nil;
+      activity :: ActivityStep -> (self canStopGently: activity)
+        ifTrue: [self askToStop: activity with: problem]
+        ifFalse: [
+          self.unread := self.unread reject: [:event | self isOutcome: event of: activity]
+          self interruptStep: problem
+        ];
+      _ -> self interruptStep: problem
+    ]
+
+  canStopGently: step :: ActivityStep -> Boolean =>
+    step task notNil and: [step options heartbeatTimeout notNil]
+
+  askToStop: step :: ActivityStep with: problem :: Error -> Nil =>
+    self.step := step withCancel: problem
+    (ActivityPool named: self.pool) unwrap cancel: step token!
+    nil
+
+  isOutcome: event :: ExduraEvent of: step :: ActivityStep -> Boolean =>
+    (#(#ActivityCompleted, #ActivityFailed, #ActivityTimedOut) includes: event eventType)
+      and: [(event payload at: #commandId ifAbsent: [nil]) =:= step commandId]
+
+  /// The error that the parked step raises once its attempt has ended, if the
+  /// attempt was asked to stop.
+  stoppingWith -> Error | Nil =>
+    self.step match: [
+      nil -> nil;
+      step :: ActivityStep -> step cancel;
+      _ -> nil
+    ]
+
+  /// Whether another attempt follows. None follows a cancel request.
+  retries: step :: ActivityStep errorClass: errorClass :: String | Nil -> Boolean =>
+    step cancel isNil and: [step options retriesAfter: step attempt errorClass: errorClass]
+
+  /// Write the details that are not written yet, or set a time to, so that
+  /// no more than one is written per interval.
+  writeHeartbeatWhenDue -> Nil =>
+    self.step match: [
+      nil -> nil;
+      step :: ActivityStep -> [
+        written := step writtenAt
+        left := written isNil
+          ifTrue: [0]
+          ifFalse: [written + self.heartbeatWriteInterval - (Time monotonic: #millisecond)]
+        left <= 0
+          ifTrue: [self writeHeartbeat]
+          ifFalse: [
+            step flushDue ifFalse: [
+              self.step := step withFlushDue: true
+              self send: {#flushDue, step token} after: left
+            ]
+          ]
+        nil
+      ] value;
+      _ -> nil
+    ]
+
+  flushDue: token :: Reference -> Nil =>
+    (self currentStep: token) match: [
+      step :: ActivityStep -> [
+        self.step := step withFlushDue: false
+        step unwritten isNil ifFalse: [self writeHeartbeatWhenDue]
+        nil
+      ] value;
+      _ -> nil
+    ]
+
+  writeHeartbeat -> Nil =>
+    events := self unwrittenHeartbeat
+    events isEmpty ifFalse: [self recordAll: events]
+    nil
+
+  /// The event for the details of the parked step that are not written yet,
+  /// if there are any. The caller records it.
+  unwrittenHeartbeat -> List(ExduraEvent) =>
+    self.step match: [
+      nil -> #();
+      step :: ActivityStep -> [
+        step unwritten match: [
+          nil -> #();
+          held -> [
+            self.step := step withUnwritten: nil |> withWrittenAt: (Time monotonic: #millisecond)
+            #(
+              (ExduraEvent new: #{
+                #eventType => #ActivityHeartbeat,
+                #payload => #{#commandId => step commandId, #details => held first}
+              }
+              )
+            )
+          ] value
+        ]
+      ] value;
+      _ -> #()
+    ]
+
+  /// A step with an outcome is not run again, so its details are not read.
+  forgetHeartbeat: event :: ExduraEvent -> Nil =>
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    commandId :: Integer := payload at: #commandId
+    self.heartbeats := self.heartbeats removeKey: commandId
+    nil
+
+  noteHeartbeat: event :: ExduraEvent -> Nil =>
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    commandId :: Integer := payload at: #commandId
+    self.heartbeats := self.heartbeats at: commandId put: (payload at: #details)
+    nil
 
   /// Record a failed attempt, and wait for the next.
   retry: step :: ActivityStep error: error :: String -> Nil =>

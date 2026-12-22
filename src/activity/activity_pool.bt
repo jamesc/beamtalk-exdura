@@ -19,12 +19,30 @@ typed Server subclass: ActivityPool
   state: running :: Dictionary(Reference, Tuple) = #{}
   state: waiting :: Queue(ActivityDispatch) = Queue new
 
+  /// Make the table that holds the tokens of the running attempts that are
+  /// asked to stop. Each attempt reads it at its heartbeats, so that they
+  /// wait for no process.
+  initialize -> Nil =>
+    Ets new: self tableName type: #set
+    nil
+
   /// Run an attempt as soon as there is room for it. Send it with `!`.
   ///
   ///   pool dispatch: aDispatch!
   dispatch: job :: ActivityDispatch -> Nil =>
     self.waiting := self.waiting enqueue: job
     self admit
+
+  /// Ask a running attempt to stop. Its next heartbeat raises a
+  /// `CancellationError`. The mark goes when its task ends. Send it with `!`.
+  ///
+  ///   pool cancel: aDispatch token!
+  cancel: token :: Reference -> Nil =>
+    self.running values do: [:entry |
+      {started, _} := entry
+      started =:= token ifTrue: [(Ets named: self tableName) at: token put: true]
+    ]
+    nil
 
   /// Give up an attempt: take it out of the queue, or kill its task. An
   /// attempt that has ended is ignored. Send it with `!`.
@@ -42,13 +60,24 @@ typed Server subclass: ActivityPool
   handleInfo: message :: Object -> Nil =>
     message match: [
       {#DOWN, monitor, #process, _, _} -> [
-        self.running := self.running removeKey: monitor
+        self forget: monitor
         self admit
       ] value;
       _ -> nil
     ]
 
   // --- Private ---
+  tableName -> Symbol => "{self.tasks}Cancelled" asAtom
+
+  forget: monitor :: Reference -> Nil =>
+    ended :: Tuple | Nil := self.running at: monitor ifAbsent: [nil]
+    ended ifNotNil: [:entry |
+      {token, _} := entry
+      (Ets named: self tableName) removeKey: token
+    ]
+    self.running := self.running removeKey: monitor
+    nil
+
   kill: task :: ActivityTask -> Nil =>
     task kill
     nil
@@ -65,7 +94,8 @@ typed Server subclass: ActivityPool
   start: job :: ActivityDispatch -> Nil =>
     job owner isAlive ifFalse: [^nil]
     tasks := (ActivityTaskSupervisor named: self.tasks) unwrap
-    (tasks startChild: #{#dispatch => job}) match: [
+    child := tasks startChild: #{#dispatch => job, #cancellations => self tableName}
+    child match: [
       Result ok: task -> self.running := self.running at: task monitor put: {job token, task};
       Result error: e -> self reject: job because: e
     ]

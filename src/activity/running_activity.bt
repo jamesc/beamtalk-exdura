@@ -1,0 +1,40 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// What the process of an attempt knows about it, for the class methods of
+/// `Activity`. It is kept in that process's dictionary.
+///
+/// `cancellations` names the table in which the pool marks the attempts that
+/// are asked to stop. `lastDetails` is what was recorded for this step before
+/// the attempt began.
+///
+/// ## Examples
+/// ```beamtalk
+/// (RunningActivity current: "heartbeat") lastDetails
+/// ```
+typed Value subclass: RunningActivity
+  field: token :: Reference
+  field: owner :: ExecutionProcess
+  field: cancellations :: Symbol
+  field: lastDetails :: Object | Nil = nil
+
+  /// The key under which an attempt's process keeps this.
+  ///
+  ///   ProcessDictionary at: RunningActivity key put: attempt
+  class key -> Symbol => #exduraActivity
+
+  /// The attempt that the calling process runs. Raises an
+  /// `ActivityContextError` that names `selector` if it runs none.
+  ///
+  ///   RunningActivity current: "heartbeat"
+  class current: selector :: String -> RunningActivity =>
+    (ProcessDictionary at: self key) match: [
+      attempt :: RunningActivity -> attempt;
+      _ -> ActivityContextError signal: "Activity {selector} must be sent from a running activity"
+    ]
+
+  /// Whether this attempt is asked to stop.
+  ///
+  ///   attempt isCancelled   // => false
+  isCancelled -> Boolean =>
+    (Ets named: self.cancellations) includesKey: self.token

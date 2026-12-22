@@ -10,10 +10,12 @@
 ///
 /// ## Examples
 /// ```beamtalk
-/// tasks startChild: #{#dispatch => aDispatch}
+/// tasks startChild: #{#dispatch => aDispatch, #cancellations => #aTable}
 /// ```
 typed Actor subclass: ActivityTask
   state: dispatch :: ActivityDispatch
+  // The name of the pool's table of attempts that are asked to stop.
+  state: cancellations :: Symbol
 
   /// An attempt is never restarted by a supervisor. Its execution process
   /// decides whether there is another one.
@@ -33,6 +35,12 @@ typed Actor subclass: ActivityTask
   ///   self continueWith: #run
   run -> Nil =>
     job := self.dispatch
+    attempt := RunningActivity
+      token: job token
+      owner: job owner
+      cancellations: self.cancellations
+      lastDetails: job lastDetails
+    ProcessDictionary at: RunningActivity key put: attempt
     outcome := Result
       tryDo: [(self find: job activityClass) perform: job selector withArguments: #(job args)]
     outcome isOk

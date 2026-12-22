@@ -32,6 +32,17 @@ typed Value subclass: EngineBench
     (Ets named: table) at: #core put: (ScratchCore start: name limit: limit)
     self name: name table: table
 
+  /// Start an engine that writes heartbeat details at most once per
+  /// `interval` milliseconds.
+  ///
+  ///   EngineBench start: "my-test" heartbeatWriteInterval: 50
+  class start: name :: String heartbeatWriteInterval: interval :: Integer -> EngineBench =>
+    table := "bench_{System uniqueId}" asAtom
+    Ets new: table type: #set
+    core := ScratchCore start: name heartbeatWriteInterval: interval
+    (Ets named: table) at: #core put: core
+    self name: name table: table
+
   /// The engine. It is kept in the table, because a test may restart it.
   ///
   ///   bench core start: OrderWorkflow id: "wf-1" args: #()

@@ -24,11 +24,22 @@ typed Object subclass: ScratchCore
   ///
   ///   ScratchCore restart: "my-test" limit: 10 dataDir: dir
   class restart: name :: String limit: limit :: Integer dataDir: dataDir :: String -> ExduraCore =>
-    core := ExduraCore start: #{
-      #dataDir => dataDir,
+    self open: #{#dataDir => dataDir, #name => name asAtom, #maxConcurrentActivities => limit}
+
+  /// Start an engine on a new data directory that writes heartbeat details at
+  /// most once per `interval` milliseconds.
+  ///
+  ///   ScratchCore start: "my-test" heartbeatWriteInterval: 50
+  class start: name :: String heartbeatWriteInterval: interval :: Integer -> ExduraCore =>
+    self open: #{
+      #dataDir => (ScratchStore freshDirectory: name),
       #name => name asAtom,
-      #maxConcurrentActivities => limit
+      #heartbeatWriteInterval => interval
     }
+
+  /// Start an engine, and wait until it has read the histories on disk.
+  class open: options :: CoreOptions -> ExduraCore =>
+    core := ExduraCore start: options
     // The registry does so before it answers its first call.
     ScratchStore reasonFrom: [core getExecution: "none"]
     core

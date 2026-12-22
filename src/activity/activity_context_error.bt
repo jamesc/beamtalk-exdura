@@ -1,0 +1,14 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Raised by `Activity heartbeat`, `heartbeat:` and `lastHeartbeatDetails`
+/// when the calling process is not running an activity of `ExduraCore`.
+///
+/// A process that an activity starts itself is not running it either.
+///
+/// ## Examples
+/// ```beamtalk
+/// [Activity heartbeat] on: ActivityContextError do: [:e | e message]
+/// // => "Activity heartbeat must be sent from a running activity"
+/// ```
+typed Error subclass: ActivityContextError

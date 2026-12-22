@@ -1,0 +1,97 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// An activity that a test drives: it does what the table named `tableName`
+/// tells its attempt to, one command at a time.
+///
+/// Command `n` of an attempt is under `{#command, key, attempt, n}`, and
+/// `{#done, key, attempt}` holds the number of the last one carried out. The
+/// commands are:
+///
+/// - `#beat`: `Activity heartbeat`.
+/// - `{#beat, details}`: `Activity heartbeat: details`.
+/// - `{#burst, count}`: that many heartbeats in a row, with the details 1 to
+///   `count`.
+/// - `{#work, duration, every}`: heartbeat every `every` ms for `duration` ms.
+/// - `#untilCancelled`: heartbeat until it raises a `CancellationError`.
+/// - `#ignoreCancel`: heartbeat for ever, whatever it raises.
+/// - `{#finish, result}`: answer `result`.
+/// - `{#fail, message}`: raise.
+///
+/// ## Examples
+/// ```beamtalk
+/// HeartbeatActivity drive: #(#my_table, "a")
+/// ```
+typed Activity subclass: HeartbeatActivity
+
+  /// Note this attempt, then carry out its commands. What it read from
+  /// `lastHeartbeatDetails` is under `{#saw, key, attempt}`, and the attempt
+  /// itself under `{#attempt, key, attempt}`.
+  class drive: args :: List -> Object =>
+    #[tableName, key] := args
+    attempt := GateActivity count: {#started, key} in: tableName by: 1
+    table := Ets named: tableName
+    table at: {#saw, key, attempt} put: Activity lastHeartbeatDetails
+    table at: {#attempt, key, attempt} put: (RunningActivity current: "drive")
+    served := 0
+    [true] whileTrue: [
+      command := table at: {#command, key, attempt, served + 1} ifAbsent: [nil]
+      command isNil
+        ifTrue: [Timer sleep: 2]
+        ifFalse: [
+          command match: [
+            {#finish, result} -> ^result;
+            {#fail, message} -> self error: message;
+            _ -> self obey: command note: {#cancelled, key, attempt} in: tableName
+          ]
+          served := served + 1
+          table at: {#done, key, attempt} put: served
+        ]
+    ]
+    nil
+
+  class obey: command :: Object note: entry :: Tuple in: tableName :: Symbol -> Nil =>
+    command match: [
+      #beat -> Activity heartbeat;
+      {#beat, details} -> Activity heartbeat: details;
+      {#burst, count} -> self burst: count;
+      {#work, duration, every} -> self work: duration every: every;
+      #untilCancelled -> self untilCancelled: entry in: tableName;
+      #ignoreCancel -> self ignoreCancel: entry in: tableName
+    ]
+    nil
+
+  class burst: count :: Integer -> Nil =>
+    1 to: count do: [:number | Activity heartbeat: number]
+    nil
+
+  class work: duration :: Integer every: every :: Integer -> Nil =>
+    deadline := (Time monotonic: #millisecond) + duration
+    [(Time monotonic: #millisecond) < deadline] whileTrue: [
+      Activity heartbeat
+      Timer sleep: every
+    ]
+    nil
+
+  class untilCancelled: entry :: Tuple in: tableName :: Symbol -> Nil =>
+    [
+      [true] whileTrue: [
+        Activity heartbeat
+        Timer sleep: 2
+      ]
+    ]
+      on: CancellationError
+      do: [:e |
+        (Ets named: tableName) at: entry put: e message
+        e signal
+      ]
+    nil
+
+  class ignoreCancel: entry :: Tuple in: tableName :: Symbol -> Nil =>
+    [true] whileTrue: [
+      [Activity heartbeat]
+        on: CancellationError
+        do: [:e | (Ets named: tableName) at: entry put: e message]
+      Timer sleep: 2
+    ]
+    nil
