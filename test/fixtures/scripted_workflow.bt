@@ -17,6 +17,9 @@
 /// - `{#state, field, value}`: set a field of the query state.
 /// - `{#query, name, field}`: register a query that answers the field.
 /// - `{#activity, key}`: run `GateActivity pass:`.
+/// - `{#drive, key, options}`: run `HeartbeatActivity drive:`.
+/// - `{#onHold, name, key}`: handle a signal by holding, inside the execution
+///   process, until the test releases `key`.
 /// - `{#now}`, `{#random}`, `{#version, name, default, max}`: the `ctx` call.
 /// - `{#child, var, steps, options}`: start a child `ScriptedWorkflow` with
 ///   these steps, put its handle in `var`, and answer its workflow id.
@@ -79,6 +82,14 @@ Workflow subclass: ScriptedWorkflow
       {#state, field, value} -> ctx setState: field to: value;
       {#query, name, field} -> ctx onQuery: name do: [:snap | snap perform: field];
       {#activity, key} -> ctx runActivity: GateActivity method: #pass: with: #(table, key);
+      {#drive, key, options} ->
+        ctx runActivity: HeartbeatActivity method: #drive: with: #(table, key) options: options;
+      {#onHold, name, key} -> ctx
+        onSignal: name
+        do: [:_payload :vars |
+          self hold: key in: table
+          vars
+        ];
       {#now} -> ctx now;
       {#random} -> ctx random;
       {#version, name, default, max} -> ctx version: name defaultVersion: default maxVersion: max;

@@ -7,6 +7,11 @@
 /// `token` names the current attempt, or the wait before the next one.
 /// `task` is the attempt's process once it has started.
 ///
+/// The rest is about the attempt's heartbeats. Times are milliseconds of the
+/// monotonic clock. `unwritten` holds the details that are not recorded yet,
+/// in a List of one, because they can be nil. `cancel` is the error that the
+/// step raises once an attempt that was asked to stop has ended.
+///
 /// ## Examples
 /// ```beamtalk
 /// ActivityStep new: #{#commandId => 2, #attempt => 1, ...}
@@ -21,12 +26,23 @@ typed Value subclass: ActivityStep
   field: attempt :: Integer
   field: token :: Reference
   field: task :: Pid | Nil = nil
+  field: lastBeat :: Integer = 0
+  field: unwritten :: List | Nil = nil
+  field: writtenAt :: Integer | Nil = nil
+  field: flushDue :: Boolean = false
+  field: cancel :: Error | Nil = nil
 
   /// This step, with a new token for its attempt number `attempt`.
   ///
   ///   step forAttempt: 2
   forAttempt: attempt :: Integer -> ActivityStep =>
-    self withAttempt: attempt |> withToken: Reference new |> withTask: nil
+    self withAttempt: attempt
+      |> withToken: Reference new
+      |> withTask: nil
+      |> withUnwritten: nil
+      |> withWrittenAt: nil
+      |> withFlushDue: false
+      |> withCancel: nil
 
   /// The events that tell what became of this step.
   ///

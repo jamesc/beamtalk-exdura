@@ -47,7 +47,12 @@ typed Value subclass: ExecutionContext
       call: #runActivity:selector:args:options:
       with: #(activityClass name asString, selector, args, options)
     outcome isCompleted ifTrue: [^outcome result]
-    outcome isTimedOut ifTrue: [self error: "Activity timed out"]
+    outcome isTimedOut ifTrue: [
+      outcome error match: [
+        nil -> self error: "Activity timed out";
+        reason -> self error: "Activity timed out: {reason}"
+      ]
+    ]
     self error: "Activity failed: {outcome error}"
 
   // === Timers ===

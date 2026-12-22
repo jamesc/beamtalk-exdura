@@ -24,6 +24,7 @@ typed Server subclass: ExecutionRegistry
   state: registry :: Symbol
   state: pool :: Symbol
   state: executions :: Symbol
+  state: heartbeatWriteInterval :: Integer = 5000
   // Keyed by `WorkflowId caseKey:`, because ids are unique regardless of case.
   state: entries :: Dictionary(String, RegistryEntry) = #{}
 
@@ -312,7 +313,8 @@ typed Server subclass: ExecutionRegistry
       #parentClosePolicy => record parentClosePolicy,
       #store => self.store,
       #registry => self.registry,
-      #pool => self.pool
+      #pool => self.pool,
+      #heartbeatWriteInterval => self.heartbeatWriteInterval
     }
 
   /// Tell the parent of a closed execution, if it runs. One that does not

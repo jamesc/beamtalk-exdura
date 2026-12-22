@@ -15,18 +15,25 @@
 typed Value subclass: ActivityOptions
   field: startToCloseTimeout :: Integer | Nil = nil
   field: retryPolicy :: RetryPolicy | Nil = nil
+  field: heartbeatTimeout :: Integer | Nil = nil
 
   /// Read options from a dictionary. Raises an `Error` naming the first key
   /// or value that is not allowed, so a misspelt option is never ignored.
   ///
   ///   ActivityOptions fromDictionary: #{#retryPolicy => #{#maximumAttempts => 3}}
   class fromDictionary: options :: Dictionary -> ActivityOptions =>
-    self check: options has: #(#startToCloseTimeout, #retryPolicy) in: "activity option"
+    self
+      check: options
+      has: #(#startToCloseTimeout, #heartbeatTimeout, #retryPolicy)
+      in: "activity option"
     timeout := options at: #startToCloseTimeout ifAbsent: [nil]
     timeout isNil ifFalse: [self require: #startToCloseTimeout is: timeout atLeast: 1]
+    heartbeat := options at: #heartbeatTimeout ifAbsent: [nil]
+    heartbeat isNil ifFalse: [self require: #heartbeatTimeout is: heartbeat atLeast: 1]
     self
       startToCloseTimeout: timeout
       retryPolicy: (self policyFrom: (options at: #retryPolicy ifAbsent: [nil]))
+      heartbeatTimeout: heartbeat
 
   // --- Private ---
   class policyFrom: policy :: Object -> RetryPolicy | Nil =>

@@ -17,6 +17,7 @@
 ///   activityClass: "OrderActivities"
 ///   selector: #reserveInventory:
 ///   args: #(order)
+///   lastDetails: nil
 /// ```
 typed Value subclass: ActivityDispatch
   field: token :: Reference
@@ -24,3 +25,4 @@ typed Value subclass: ActivityDispatch
   field: activityClass :: String
   field: selector :: Symbol
   field: args :: List
+  field: lastDetails :: Object | Nil = nil
