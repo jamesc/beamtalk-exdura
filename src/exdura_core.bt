@@ -119,10 +119,37 @@ typed Supervisor subclass: ExduraCore
   /// answered (SPEC.md §4.8). Raises the same errors as
   /// `signal:name:payload:`.
   ///
+  /// A suspended execution runs no more code. It is closed `#cancelled` when
+  /// this answers, even if its history cannot be read (§6.3).
+  ///
   ///   core cancel: "order-123"
   cancel: workflowId :: String -> Nil =>
-    self request: #cancel withArguments: #() of: workflowId
+    self
+      request: #cancel
+      withArguments: #()
+      of: workflowId
+      ifNotRunning: [self cancelSuspended: workflowId]
     nil
+
+  /// Replay a suspended execution, once what stopped it is fixed (SPEC.md
+  /// §6.3). It does not wait for the replay, which suspends the execution
+  /// again if it is not fixed.
+  ///
+  /// Raises an `EventStoreError` with reason `{#notSuspended, workflowId}` if
+  /// the execution is running or closed, or `{#unknownExecution, workflowId}`.
+  ///
+  ///   core resume: "order-123"
+  resume: workflowId :: String -> Nil =>
+    self registry perform: #resume: withArguments: #(workflowId) timeout: #infinity
+    nil
+
+  /// The records of the executions that match a filter, in the order of their
+  /// ids. Both keys are optional. A suspended execution is `#running`, and its
+  /// record's `suspended` says why.
+  ///
+  ///   core list: #{#status => #running, #workflowType => "OrderWorkflow"}
+  list: filter :: ExecutionFilter -> List(ExecutionRecord) =>
+    self registry perform: #list: withArguments: #(filter) timeout: #infinity
 
   /// Query an execution. It never waits for the workflow, and changes and
   /// records nothing (SPEC.md §4.6). A closed execution answers from the
@@ -227,6 +254,15 @@ typed Supervisor subclass: ExduraCore
               reason: {#outcomeUnknown, workflowId}
           ]
       ]
+
+  cancelSuspended: workflowId :: String -> Nil =>
+    cancelled :: Boolean := self registry
+      perform: #cancelSuspended:
+      withArguments: #(workflowId)
+      timeout: #infinity
+    // It was resumed just now.
+    cancelled ifFalse: [self cancel: workflowId]
+    nil
 
   notRunning: workflowId :: String -> Never =>
     EventStoreError signal: "Workflow {workflowId} is not running" reason: {#notRunning, workflowId}

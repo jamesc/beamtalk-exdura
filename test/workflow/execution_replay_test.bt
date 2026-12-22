@@ -246,9 +246,8 @@ typed TestCase subclass: ExecutionReplayTest
   testASuspendedExecutionStartsOverWithItsCrashes -> Nil =>
     self.core start: DyingWorkflow id: "wf-1" args: #(#(self.table, 3))
     self assert: (self await: "wf-1") suspended notNil
-    ScratchCore resume: "wf-1" in: self engine named: "executionReplayTest"
-    ScratchCore waitFor: "wf-1 to complete" until: [(self.core getExecution: "wf-1") isClosed]
-    record := self.core getExecution: "wf-1"
+    self.core resume: "wf-1"
+    record := self await: "wf-1"
     self assert: record status equals: #completed
     self assert: record suspended isNil
 

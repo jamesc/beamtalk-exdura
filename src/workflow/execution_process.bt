@@ -39,6 +39,9 @@
 /// - It crashes, or the body's process dies without a report: the supervisor
 ///   starts it again and it replays.
 ///
+/// A suspended execution can be cancelled without running its body. A process
+/// started with `cancelling` only does that (§6.3).
+///
 /// ## Examples
 /// ```beamtalk
 /// executions startChild: #{
@@ -63,6 +66,9 @@ typed Server subclass: ExecutionProcess
   state: args :: List = #()
   state: parentWorkflowId :: String | Nil = nil
   state: parentClosePolicy :: ParentClosePolicy | Nil = nil
+  // What is known of the execution if this process is to cancel it without a
+  // replay, because it is suspended (SPEC.md §6.3).
+  state: cancelling :: ExecutionRecord | Nil = nil
   state: store :: HistoryStore
   // The registered names of the ExecutionRegistry and the ActivityPool.
   state: registry :: Symbol
@@ -122,13 +128,11 @@ typed Server subclass: ExecutionProcess
     ]
     // Such an execution is closed, whatever its history holds (SPEC.md §6.3).
     (self.store isMarkedCancelled: self.workflowId) ifTrue: [
-      registry update: (self.store recordFor: self.workflowId)!
-      self stopWith: #normal
-      ^nil
+      ^(self.store recordFor: self.workflowId) ifNotNil: [:marked | self closeByMarker: marked]
     ]
     (Result tryDo: [self.store repair: self.workflowId]) match: [
       Result ok: events -> events isEmpty ifTrue: [self startRun] ifFalse: [self replay: events];
-      Result error: e -> self suspend: e message
+      Result error: e -> self cannotReplay: e message
     ]
     nil
 
@@ -569,7 +573,8 @@ typed Server subclass: ExecutionProcess
 
   // --- Private: starting and closing a run ---
   startRun -> Nil =>
-    self.workflowType isNil ifTrue: [^self suspend: "It has no history"]
+    (self.workflowType isNil or: [self.cancelling notNil])
+      ifTrue: [^self cannotReplay: "It has no history"]
     // A first append that was cut short leaves an empty file.
     (Result tryDo: [self.store deleteEmpty: self.workflowId]) match: [
       Result ok: _ -> nil;
@@ -585,14 +590,13 @@ typed Server subclass: ExecutionProcess
     started := self record: #WorkflowStarted payload: self.record startOfRun payload
     started isNil ifFalse: [
       self report
-      self heedClosedParent
-      self startBody
+      self proceed
     ]
     nil
 
   replay: events :: List(ExduraEvent) -> Nil =>
     (Result tryDo: [ExecutionRecord fromHistory: self.workflowId events: events]) match: [
-      Result error: e -> ^self suspend: e message;
+      Result error: e -> ^self cannotReplay: e message;
       Result ok: record -> self.record := record
     ]
     self.lastEventId := events last eventId
@@ -602,17 +606,58 @@ typed Server subclass: ExecutionProcess
     self report
     // The last process may have died between the closing event and what
     // follows from it.
-    self.record isClosed ifTrue: [
-      self releaseChildren
-      self stopWith: #normal
-      ^nil
-    ]
+    self.record isClosed ifTrue: [^self stopClosed]
     // Or in the middle of a continue-as-new.
     last := events last
     last eventType =:= #WorkflowContinuedAsNew ifTrue: [^self startNextRun: last]
+    self proceed
+
+  /// Go on with a run that is open and reported.
+  proceed -> Nil =>
+    self.cancelling isNil ifFalse: [^self closeWithoutReplay]
     self heedClosedParent
     self reconcileChildren
     self startBody
+
+  /// Close a suspended execution, as if its body had ended after a cancel
+  /// request (SPEC.md §6.3).
+  closeWithoutReplay -> Nil =>
+    requested := self.cancelRequested
+      ifTrue: [#()]
+      ifFalse: [#(ExduraEvent new: #{#eventType => #CancelRequested, #payload => #{}})]
+    cancelled := ExduraEvent new: #{
+      #eventType => #WorkflowCancelled,
+      #payload => #{#workflowId => self.workflowId}
+    }
+    (self recordAll: (requested add: cancelled)) isNil ifTrue: [^nil]
+    self report
+    self stopClosed
+
+  /// The execution is closed and reported. Its children may not know.
+  stopClosed -> Nil =>
+    self.ended := true
+    self releaseChildren
+    self stopWith: #normal
+    nil
+
+  /// There is no history that can be read. To cancel the execution, write a
+  /// marker instead (SPEC.md §6.3).
+  cannotReplay: problem :: String -> Nil =>
+    self.cancelling match: [
+      nil -> self suspend: problem;
+      known -> (Result tryDo: [self.store markCancelled: known]) match: [
+        Result ok: record -> self closeByMarker: record;
+        Result error: e -> self suspend: e message
+      ]
+    ]
+
+  /// The history does not tell this process of any children, so the registry
+  /// tells them.
+  closeByMarker: record :: ExecutionRecord -> Nil =>
+    self.ended := true
+    self registryProcess closedByMarker: record!
+    self stopWith: #normal
+    nil
 
   /// Keep what an event of the history says about the run.
   note: event :: ExduraEvent -> Nil =>
@@ -690,8 +735,7 @@ typed Server subclass: ExecutionProcess
     self.openChildren := #{}
     self.closedChildren := #{}
     self report
-    self heedClosedParent
-    self startBody
+    self proceed
 
   /// Close without letting the body clean up, because the parent closed
   /// (SPEC.md §4.7).
@@ -803,10 +847,10 @@ typed Server subclass: ExecutionProcess
   /// execution, if that fails; the caller must then do nothing more (SPEC.md
   /// §9).
   record: type :: Symbol payload: payload :: Dictionary -> ExduraEvent | Nil =>
-    self recordAll: #((ExduraEvent new: #{#eventType => type, #payload => payload}))
+    self recordAll: #(ExduraEvent new: #{#eventType => type, #payload => payload})
 
-  /// Like `record:payload:`, for events that share one write. Answers the
-  /// last one.
+  /// Append events in one write, and answer the last one. See
+  /// `record:payload:`.
   recordAll: events :: List(ExduraEvent) -> ExduraEvent | Nil =>
     appended := Result
       tryDo: [self.store append: self.workflowId after: self.lastEventId events: events]
