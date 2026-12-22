@@ -64,12 +64,13 @@ typed Object subclass: ScratchStore
     bytes part: skipped size: bytes size - skipped
 
   /// Every file under `path`, with its contents. That is `framesAt:` for a
-  /// history.
+  /// history. The sockets of a `DirectoryLock` have none, and are left out.
   ///
   ///   ScratchStore contentsUnder: "_build/bt-test-tmp/my-test"
   class contentsUnder: path :: String -> Dictionary =>
     found := #{}
-    (File listDirectory: path) unwrap do: [:name :: String |
+    names := (File listDirectory: path) unwrap
+    (names reject: [:name | name =:= "lock"]) do: [:name |
       child := "{path}/{name}"
       found := (File isDirectory: child)
         ifTrue: [found merge: (self contentsUnder: child)]

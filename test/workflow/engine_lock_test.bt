@@ -1,0 +1,180 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Two engines on one data directory, on one node and in two OS processes.
+typed TestCase subclass: EngineLockTest
+  field: dir :: String = ""
+  field: table :: Symbol = #none
+
+  setUp -> Self =>
+    self.dir := ScratchStore freshDirectory: "engineLockTest"
+    self.table := "engines_{System uniqueId}" asAtom
+    Ets new: self.table type: #set
+    self
+
+  /// Stop every engine and node that a test has started and not stopped.
+  tearDown -> Nil =>
+    started := Ets named: self.table
+    started keys do: [:key |
+      (started at: key) match: [
+        {#engine, core :: ExduraCore} -> Result tryDo: [core stop];
+        {#peer, peer} -> Result tryDo: [(Erlang peer) stop: peer];
+        _ -> nil
+      ]
+    ]
+    started delete
+    nil
+
+  keep: started :: Tuple -> Nil =>
+    (Ets named: self.table) at: System uniqueId put: started
+
+  start: name :: Symbol in: dir :: String -> ExduraCore =>
+    core := ExduraCore start: #{#dataDir => dir, #name => name}
+    self keep: {#engine, core}
+    core
+
+  start: name :: Symbol -> ExduraCore => self start: name in: self.dir
+
+  /// The holder that a refused start names. Fails if the start succeeds, or
+  /// fails for another reason.
+  refusalOf: name :: Symbol in: dir :: String -> Object =>
+    reason := ScratchStore reasonFrom: [self start: name in: dir]
+    reason match: [
+      {#directoryInUse, used, holder} -> [
+        self assert: used equals: dir
+        holder
+      ] value;
+      other -> self error: "not refused: {other printString}"
+    ]
+
+  holderNamed: name :: String pid: pid :: Integer -> String =>
+    "engine {name}, OS process {pid} on host {System hostname}"
+
+  wait: id :: String in: core :: ExduraCore -> String =>
+    script := #{#table => self.table, #steps => #({#signal, "go", #infinity})}
+    core start: ScriptedWorkflow id: id args: #(script)
+
+  // === One node ===
+  testASecondEngineIsRefused -> Nil =>
+    first := self start: #engineLockTestA
+    self wait: "wf-1" in: first
+    process := first registry processOf: "wf-1"
+    holder := self holderNamed: "engineLockTestA" pid: System pid
+    self assert: (self refusalOf: #engineLockTestB in: self.dir) equals: holder
+    self assert: (self refusalOf: #engineLockTestA in: self.dir) equals: holder
+    absolute := (File absolutePath: self.dir) unwrap
+    self assert: (self refusalOf: #engineLockTestB in: absolute) equals: holder
+    // It has done nothing to the first one.
+    self assert: (first registry processOf: "wf-1") equals: process
+    first signal: "wf-1" name: "go" payload: 1
+    self assert: (first resultOf: "wf-1" timeout: 10000) equals: #(1)
+    first stop
+    second := self start: #engineLockTestB
+    self assert: (second getExecution: "wf-1") result equals: #(1)
+
+  testAnEngineThatCannotLockDoesNotStart -> Nil =>
+    (File mkdirAll: self.dir) unwrap
+    path := self.dir ++ "/lock"
+    (File writeAll: path contents: "") unwrap
+    reason := ScratchStore reasonFrom: [self start: #engineLockTestA]
+    // `File listDirectory:` does not say which POSIX error it was.
+    failed := reason match: [
+      {#io, name, _} -> name;
+      other -> other
+    ]
+    self assert: failed equals: path
+
+  testEnginesOnTwoDirectoriesRunSideBySide -> Nil =>
+    self start: #engineLockTestA
+    other := self start: #engineLockTestB in: self.dir ++ "/other"
+    self assert: (other list: #{}) equals: #()
+
+  // The old engine's executions may still write.
+  testTheDirectoryIsHeldUntilTheOldExecutionsAreGone -> Nil =>
+    first := self start: #engineLockTestA
+    self wait: "wf-1" in: first
+    process :: ExecutionProcess := first registry processOf: "wf-1"
+    core := self parentOf: #engineLockTestALock
+    (Erlang erlang) suspend_process: process pid
+    core kill
+    self assert: (self refusalOf: #engineLockTestB in: self.dir) equals: nil
+    self assert: process isAlive
+    (Erlang erlang) resume_process: process pid
+    // The same name waits for the old engine.
+    second := self start: #engineLockTestA
+    self deny: process isAlive
+    second signal: "wf-1" name: "go" payload: 1
+    self assert: (second resultOf: "wf-1" timeout: 10000) equals: #(1)
+
+  parentOf: name :: Symbol -> Pid =>
+    child :: Pid := (Erlang erlang) whereis: name
+    {_, parent :: Pid} := (Erlang erlang) process_info: child with: #parent
+    parent
+
+  // The engine starts all its parts again, and with them the lock.
+  testAnEngineWhoseLockDiesTakesItAgain -> Nil =>
+    first := self start: #engineLockTestA
+    self wait: "wf-1" in: first
+    process := first registry processOf: "wf-1"
+    lock :: Pid := (Erlang erlang) whereis: #engineLockTestALock
+    lock kill
+    // The old process may still answer for a moment.
+    ScratchCore
+      waitFor: "another process of wf-1"
+      until: [
+        now := Result tryDo: [first registry processOf: "wf-1"]
+        (now valueOr: process) =/= process
+      ]
+    first signal: "wf-1" name: "go" payload: 1
+    self assert: (first resultOf: "wf-1" timeout: 10000) equals: #(1)
+    self assert: first isAlive
+    self
+      assert: (self refusalOf: #engineLockTestB in: self.dir)
+      equals: (self holderNamed: "engineLockTestA" pid: System pid)
+
+  // === Two OS processes ===
+  testAnEngineInAnotherProcessIsRefused -> Nil =>
+    first := self start: #engineLockTestA
+    peer := self startPeer
+    holder := self holderNamed: "engineLockTestA" pid: System pid
+    self
+      assert: (self on: peer call: #class_refusalOf: args: #(self.dir))
+      equals: {#directoryInUse, self.dir, holder}
+    first stop
+    self assert: (self on: peer call: #class_refusalOf: args: #(self.dir)) equals: nil
+
+  testAnEngineStartsAtOnceAfterAKillOfTheOther -> Nil =>
+    (1 to: 3) do: [:n |
+      peer := self startPeer
+      id := "wf-{n}"
+      pid :: Integer := self on: peer call: #class_start:workflow: args: #(self.dir, id)
+      self
+        assert: (self refusalOf: #engineLockTestA in: self.dir)
+        equals: (self holderNamed: "peerEngine" pid: pid)
+      OS run: "kill -9 {pid}"
+      core := self start: #engineLockTestA
+      core signal: id name: "go" payload: n
+      self assert: (core resultOf: id timeout: 10000) equals: #(n)
+      core stop
+    ]
+
+  /// Start a node with exdura's modules loaded, as a booted application has them.
+  startPeer -> Pid =>
+    {_, peer :: Pid, _} := (Erlang peer) start: #{#connection => #standard_io}
+    self keep: {#peer, peer}
+    self onPeer: peer run: {#code, #add_paths, #((Erlang code) get_path)}
+    self onPeer: peer run: {#application, #ensure_all_started, #(#beamtalk_stdlib)}
+    self onPeer: peer run: {#application, #load, #(#exdura)}
+    found :: Result := (Erlang application) get_key: #exdura with: #modules
+    modules :: List(Symbol) := found unwrap
+    self
+      onPeer: peer
+      run: {#code, #ensure_modules_loaded, #((modules add: #'bt@scripted_workflow'))}
+    peer
+
+  on: peer :: Pid call: selector :: Symbol args: arguments :: List -> Dynamic =>
+    self onPeer: peer run: {#'bt@peer_engine', selector, #(nil) ++ arguments}
+
+  onPeer: peer :: Pid run: call :: Tuple -> Dynamic =>
+    {module, function, arguments} := call
+    (Erlang peer) call: peer with: module with: function with: arguments with: 30000

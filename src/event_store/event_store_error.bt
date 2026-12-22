@@ -33,6 +33,8 @@
 ///   engine started, so its query state is gone (SPEC.md §4.6).
 /// - `{#wrongFormat, dataDir, found}`: the directory was not written by
 ///   v0.3.0. `found` is the value in `FORMAT`, or nil if there is none.
+/// - `{#directoryInUse, dataDir, holder}`: another engine uses the data
+///   directory. `holder` is a text that says which, or nil if it did not answer.
 /// - `{#eventTooLarge, bytes}`: an event does not fit in a frame.
 ///
 /// ## Examples
@@ -48,6 +50,16 @@ Error subclass: EventStoreError
   ///   EventStoreError engineNotRunning
   class engineNotRunning -> Never =>
     self signal: "The engine is not running" reason: {#engineNotRunning}
+
+  /// Raise the error for an engine that is started on the data directory of
+  /// another one (see `DirectoryLock`).
+  ///
+  ///   EventStoreError directoryInUse: "data" by: "engine exduraCore, OS process 42 on host a"
+  class directoryInUse: dataDir :: String by: holder :: String | Nil -> Never =>
+    who := holder ifNil: ["another engine, which does not answer"]
+    self
+      signal: "Data directory {dataDir} is in use by {who}. Stop that engine, or use another directory"
+      reason: {#directoryInUse, dataDir, holder}
 
   /// Raise the error for a request that may or may not have been carried out,
   /// because a process died before it answered.

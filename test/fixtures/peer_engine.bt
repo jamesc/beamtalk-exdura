@@ -1,0 +1,26 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Run on a second node, that is another OS process, to have an engine there.
+/// The test kills that whole node. No method sends to `self`: the test calls the
+/// compiled class methods directly, with no class object to send to.
+typed Object subclass: PeerEngine
+
+  /// Start an engine, and an execution of `ScriptedWorkflow` that waits for the
+  /// signal "go". Answers the pid of the OS process.
+  ///
+  ///   PeerEngine start: "data" workflow: "wf-1"   // => 4711
+  class start: dataDir :: String workflow: workflowId :: String -> Integer =>
+    core := ExduraCore start: #{#dataDir => dataDir, #name => #peerEngine}
+    script := #{#table => #none, #steps => #({#signal, "go", #infinity})}
+    core start: ScriptedWorkflow id: workflowId args: #(script)
+    System pid
+
+  /// The reason why an engine does not start, or nil if it does.
+  ///
+  ///   PeerEngine refusalOf: "data"   // => {#directoryInUse, "data", "engine ..."}
+  class refusalOf: dataDir :: String -> Object | Nil =>
+    [
+      ExduraCore start: #{#dataDir => dataDir, #name => #peerEngine}
+      nil
+    ] on: EventStoreError do: [:e | e reason]

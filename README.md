@@ -255,5 +255,8 @@ which differs from this release in places:
   workflows with activities, heartbeats, timers, signals, queries, cancellation, child
   workflows and continue-as-new. When it starts, it resumes the workflows that had not closed.
   A workflow that cannot be replayed is suspended, and can be resumed or cancelled.
+  One engine at a time can use a data directory; a second one does not start, and the error
+  names the first. This does not cover engines on different machines that share a network
+  file system, nor Windows.
   `ExduraClient`, `ExduraSupervisor` and the HTTP server still use the v0.2.0 engine.
 - SPEC.md §13 lists what is not implemented, including task queues, sagas and metrics.
