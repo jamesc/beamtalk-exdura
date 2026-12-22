@@ -36,9 +36,17 @@ type LockProbe = Tuple | #dead | #gone
 /// - A directory on a network file system, from an engine on another machine.
 ///   Each takes the other for dead.
 /// - A directory on Windows, where Erlang has no such sockets. It logs a warning.
+/// - A directory that two operating systems share on one machine, such as a Mac
+///   and a Linux container on it. Each takes the other's engine for dead.
 /// - A directory whose `lock` somebody deletes while an engine runs.
+/// - On macOS, an engine whose operating system process was stopped with
+///   `SIGSTOP`, once more than a hundred others have tried to start. macOS then
+///   refuses connections as if nobody listened. On Linux it keeps the directory.
 ///
 /// On a file system without sockets or hard links, the engine does not start.
+///
+/// A backup can leave `lock` out. `tar` skips the sockets there and says so. What
+/// is left of them in a copy does not keep an engine from starting.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -66,8 +74,14 @@ typed Server subclass: DirectoryLock
   ///   DirectoryLock patience   // => 1000
   class patience -> Integer => 1000
 
+  /// The most characters of a holder's text that are used.
+  ///
+  ///   DirectoryLock longestHolder   // => 300
+  class longestHolder -> Integer => 300
+
   /// Who holds a data directory: `{#held, holder}`, or nil if nobody does. It
-  /// changes nothing. `holder` is nil if it did not answer in time.
+  /// changes nothing. `holder` is nil if it did not answer in time, or not with
+  /// a line of text.
   ///
   ///   DirectoryLock holderOf: "data"   // => {#held, "engine a"}
   class holderOf: dataDir :: String -> Tuple | Nil =>
@@ -109,7 +123,16 @@ typed Server subclass: DirectoryLock
     self check: ((Erlang socket) listen: socket with: 128) path: path
     socket
 
+  /// Look at the socket `name`. A holder that dies during that closes the
+  /// connection, so look again then. One that closes ten of them is a holder.
   class probe: name :: String in: dataDir :: String -> LockProbe =>
+    (1 to: 10) do: [:_ |
+      found := self probeOnce: name in: dataDir
+      found =:= #closed ifFalse: [^found]
+    ]
+    {#held, nil}
+
+  class probeOnce: name :: String in: dataDir :: String -> LockProbe | #closed =>
     path := self pathOf: name in: dataDir
     socket :: Tuple := self check: ((Erlang socket) open: #local with: #stream) path: path
     [
@@ -121,10 +144,10 @@ typed Server subclass: DirectoryLock
         Result ok: _ -> self greetingOn: socket;
         Result error: e -> e reason match: [
           #econnrefused -> #dead;
-          // A file that is no socket.
+          // A file that is no socket, on macOS. Linux refuses the connection.
           #enotsock -> #dead;
           #enoent -> #gone;
-          #econnreset -> #gone;
+          #econnreset -> #closed;
           // It is too busy to accept another connection.
           #eagain -> {#held, nil};
           #timeout -> {#held, nil};
@@ -133,28 +156,54 @@ typed Server subclass: DirectoryLock
       ]
     ] ensure: [(Erlang socket) close: socket]
 
-  /// What a holder says. One that dies instead closes the connection.
-  class greetingOn: socket :: Tuple -> LockProbe =>
+  /// What a holder says, or `#closed` if it closes the connection instead.
+  class greetingOn: socket :: Tuple -> Tuple | #closed =>
     ((Erlang socket) recv: socket with: 0 with: self patience) match: [
-      Result ok: text -> {#held, text asString valueOr: nil};
+      Result ok: bytes -> {#held, self holderFrom: bytes};
       Result error: e -> e reason match: [
         #timeout -> {#held, nil};
-        _ -> #gone
+        _ -> #closed
       ]
     ]
 
+  /// The text of a holder, or nil if it is not one line of printable text. It
+  /// goes into errors and logs, and anybody who may write to the directory can
+  /// have sent it.
+  class holderFrom: bytes :: Binary -> String | Nil =>
+    text := bytes asString match: [
+      Result ok: valid -> valid take: self longestHolder;
+      Result error: _ -> ""
+    ]
+    (text matchesRegex: "\\A[^\\p\{C}\\p\{Zl}\\p\{Zp}]+\\z") ifTrue: [text] ifFalse: [nil]
+
+  /// A name that nothing else has. It is short, because the path of a socket
+  /// must be.
+  class freshName -> String => (Uuid v4) asString take: 13
+
   /// Evaluate `block` with the address of a socket. A path that is too long for
-  /// one goes through a short symbolic link, which is deleted afterwards. `File
-  /// delete:` does not delete a link to a directory.
+  /// one goes through a symbolic link, in a directory that only this user can
+  /// change. Both are deleted afterwards. `File delete:` does not delete a link
+  /// to a directory.
   class withAddressOf: name :: String
       in: dataDir :: String
       do: block :: Block(Dictionary, R) -> R =>
     path := self pathOf: name in: dataDir
     path size <= self longestPath ifTrue: [^block value: (self addressOf: path)]
-    short := "{File tempDirectory}/exdura-{(Uuid v4) asString}"
-    directory := (File absolutePath: "{dataDir}/lock") unwrap
-    self check: ((Erlang file) make_symlink: directory with: short) path: short
-    [block value: (self addressOf: "{short}/{name}")] ensure: [(Erlang file) delete: short]
+    target := (File absolutePath: "{dataDir}/lock") unwrap
+    private := "{File tempDirectory}/exdura-{self freshName}"
+    link := "{private}/l"
+    // This fails if the name is taken, whoever has it.
+    self check: (File mkdir: private) path: private
+    [
+      // 448 is 0700.
+      self check: ((Erlang file) change_mode: private with: 448) path: private
+      self check: ((Erlang file) make_symlink: target with: link) path: link
+      block value: (self addressOf: "{link}/{name}")
+    ]
+      ensure: [
+        (Erlang file) delete: link
+        (Erlang file) del_dir: private
+      ]
 
   // A String inside a map reaches Erlang as it is, and `socket` wants a binary.
   class addressOf: path :: String -> Dictionary =>
@@ -221,7 +270,7 @@ typed Server subclass: DirectoryLock
   /// Listen as `number`. Answers it, or 0 if another engine was faster.
   tryNumber: number :: Integer -> Integer =>
     lock := DirectoryLock
-    staging := "{(Uuid v4) asString}.new"
+    staging := "{lock freshName}.new"
     self.socket := lock listenAt: staging in: self.dataDir
     path := lock pathOf: number printString in: self.dataDir
     linked := (Erlang file) make_link: (lock pathOf: staging in: self.dataDir) with: path
