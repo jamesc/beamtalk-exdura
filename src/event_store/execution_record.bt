@@ -15,8 +15,9 @@ type ExecutionStatus = #running | #completed | #failed | #cancelled
 /// is why `workflowType`, `args`, `runToken` and `startedAt` are nilable.
 ///
 /// `suspended` is the reason the execution is suspended (§6.3), or nil. No
-/// history says it, so the engine sets it. Times are milliseconds since the
-/// epoch.
+/// history says it, so the engine sets it. The same holds for `delayed`: why
+/// the activity that the execution waits for cannot start (§4.2), or nil. Times
+/// are milliseconds since the epoch.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -31,6 +32,7 @@ typed Value subclass: ExecutionRecord
   field: runToken :: String | Nil = nil
   field: status :: ExecutionStatus = #running
   field: suspended :: String | Nil = nil
+  field: delayed :: String | Nil = nil
   field: result :: Object | Nil = nil
   field: error :: String | Nil = nil
   field: parentWorkflowId :: String | Nil = nil
@@ -48,6 +50,7 @@ typed Value subclass: ExecutionRecord
       |> mapField: #workflowType
       |> mapField: #status to: "status" using: [:value :: Symbol | value asString]
       |> mapField: #suspended
+      |> mapField: #delayed
       |> mapField: #result
       |> mapField: #error
       |> mapField: #parentWorkflowId
@@ -123,8 +126,8 @@ typed Value subclass: ExecutionRecord
     self withArgs: args |> startOfRun
 
   /// The fields as a plain dictionary, the form a `.cancelled` marker holds.
-  /// It lists every field but `suspended`, which a closed execution does not
-  /// have.
+  /// It lists every field but `suspended` and `delayed`, which a closed
+  /// execution does not have.
   ///
   ///   record asMarker   // => #{#workflowId => "wf-1", ...}
   asMarker -> Dictionary =>

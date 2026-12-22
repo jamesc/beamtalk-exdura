@@ -55,15 +55,124 @@ typed Object subclass: CrowdedNode
     core signal: "wf-1" name: "go" payload: 7
     {first suspended, second suspended, core resultOf: "wf-1" timeout: 10000}
 
-  /// Run a workflow of one activity when there is room for the workflow only.
-  /// Answers its error.
+  /// Let two workflows come to an activity when there is no room for a process,
+  /// and only one place for activities. Then make room. Answers why each is
+  /// delayed before that, both records at the end, the types of the first one's
+  /// events, and how often its activity ran.
   ///
-  ///   CrowdedNode runActivityIn: "data"   // => "Activity failed: ..."
-  class runActivityIn: dataDir :: String -> String | Nil =>
+  ///   CrowdedNode delayIn: "data"
+  class delayIn: dataDir :: String -> Tuple =>
+    core := ScratchCore open: #{
+      #dataDir => dataDir,
+      #name => #crowdedNode,
+      #maxConcurrentActivities => 1
+    }
+    table := NodeFiller warmUp: core
+    #("wf-1", "wf-2") do: [:id |
+      script := #{#table => #crowdedGate, #steps => #({#signal, "go", #infinity}, {#activity, id})}
+      core start: ScriptedWorkflow id: id args: #(script)
+    ]
+    fillers := NodeFiller fillBut: 0 with: core
+    #("wf-1", "wf-2") do: [:id | core signal: id name: "go" payload: 0]
+    NodeFiller awaitDelayOf: "wf-1" in: core
+    // Several tries.
+    Timer sleep: 1000
+    delays := {(core getExecution: "wf-1") delayed, (core getExecution: "wf-2") delayed}
+    NodeFiller free: fillers
+    first := ScratchCore await: "wf-1" in: core
+    second := ScratchCore await: "wf-2" in: core
+    types := (core store read: "wf-1") collect: [:event | event eventType]
+    {delays, first, second, types, table at: {#started, "wf-1"}}
+
+  /// Have an activity run and another one wait for room, until the delays between
+  /// two tries are at their longest. Then let the first end, which leaves room for
+  /// one process. At once, have a third wait for room, and then make some.
+  /// Answers the milliseconds until the second had its result, and until the third
+  /// had it once there was room, and both results.
+  ///
+  ///   CrowdedNode takeTurnsIn: "data"   // => {12, 95, #(#(0, 1), #(0, 1))}
+  class takeTurnsIn: dataDir :: String -> Tuple =>
     core := ScratchCore open: #{#dataDir => dataDir, #name => #crowdedNode}
-    script := #{#table => #none, #steps => #({#uncaught, {#activity, "a"}})}
-    fillers := NodeFiller fillBut: 2 with: core
+    table := NodeFiller warmUp: core
+    table at: #open put: false
+    #("wf-1", "wf-2", "wf-3") do: [:id |
+      script := #{#table => #crowdedGate, #steps => #({#signal, "go", #infinity}, {#activity, id})}
+      core start: ScriptedWorkflow id: id args: #(script)
+    ]
+    core signal: "wf-1" name: "go" payload: 0
+    ScratchCore waitFor: "the first" until: [table includesKey: {#started, "wf-1"}]
+    fillers := NodeFiller fillBut: 0 with: core
+    core signal: "wf-2" name: "go" payload: 0
+    NodeFiller awaitDelayOf: "wf-2" in: core
+    // 100 + 200 + 400 + 800 + 1600 ms, and a little.
+    Timer sleep: 3300
+    started := Time monotonic: #millisecond
+    table at: #open put: true
+    second := core resultOf: "wf-2" timeout: 10000
+    took := (Time monotonic: #millisecond) - started
+    more := NodeFiller fillBut: 0 with: core
+    core signal: "wf-3" name: "go" payload: 0
+    NodeFiller awaitDelayOf: "wf-3" in: core
+    NodeFiller free: fillers ++ more
+    started := Time monotonic: #millisecond
+    third := core resultOf: "wf-3" timeout: 10000
+    {took, (Time monotonic: #millisecond) - started, #(second, third)}
+
+  /// Cancel a workflow whose activity cannot start. Then make room. Answers its
+  /// record, and how often the activity ran.
+  ///
+  ///   CrowdedNode cancelIn: "data"
+  class cancelIn: dataDir :: String -> Tuple =>
+    core := ScratchCore open: #{#dataDir => dataDir, #name => #crowdedNode}
+    table := NodeFiller warmUp: core
+    script := #{
+      #table => #crowdedGate,
+      #steps => #({#signal, "go", #infinity}, {#uncaught, {#activity, "a"}})
+    }
     core start: ScriptedWorkflow id: "wf-1" args: #(script)
+    fillers := NodeFiller fillBut: 0 with: core
+    core signal: "wf-1" name: "go" payload: 0
+    NodeFiller awaitDelayOf: "wf-1" in: core
+    core cancel: "wf-1"
     record := ScratchCore await: "wf-1" in: core
     NodeFiller free: fillers
-    record error
+    // Longer than the longest delay between two tries.
+    Timer sleep: ActivityPool longestDelay + 200
+    {record, table at: {#started, "a"} ifAbsent: [0]}
+
+  /// Destroy a client while the activity of its workflow cannot start. Then make
+  /// room, and connect again. Answers the milliseconds that the destroy took, and
+  /// the result of the workflow.
+  ///
+  ///   CrowdedNode destroyIn: "data"   // => {40, #(0, 1)}
+  class destroyIn: dataDir :: String -> Tuple =>
+    client := ExduraClient connect: #{#dataDir => dataDir}
+    NodeFiller warmUp: client engine
+    script := #{#table => #crowdedGate, #steps => #({#signal, "go", #infinity}, {#activity, "a"})}
+    client engine start: ScriptedWorkflow id: "wf-1" args: #(script)
+    fillers := NodeFiller fillBut: 0 with: client engine
+    client engine signal: "wf-1" name: "go" payload: 0
+    NodeFiller awaitDelayOf: "wf-1" in: client engine
+    started := Time monotonic: #millisecond
+    client destroy
+    took := (Time monotonic: #millisecond) - started
+    NodeFiller free: fillers
+    next := ExduraClient connect: #{#dataDir => dataDir}
+    {took, next engine resultOf: "wf-1" timeout: 10000}
+
+  /// Start a workflow whose activity cannot start, and make the directory `delayed`
+  /// in the data directory once that is so. Then wait for the end of the node.
+  ///
+  ///   CrowdedNode waitIn: "data"
+  class waitIn: dataDir :: String -> Nil =>
+    core := ScratchCore open: #{#dataDir => dataDir, #name => #crowdedNode}
+    NodeFiller warmUp: core
+    script := #{#table => #crowdedGate, #steps => #({#signal, "go", #infinity}, {#activity, "a"})}
+    core start: ScriptedWorkflow id: "wf-1" args: #(script)
+    fillers := NodeFiller fillBut: 0 with: core
+    core signal: "wf-1" name: "go" payload: 0
+    NodeFiller awaitDelayOf: "wf-1" in: core
+    // To open a file would take a process.
+    (File mkdir: "{dataDir}/delayed") unwrap
+    Timer sleep: 60000
+    NodeFiller free: fillers

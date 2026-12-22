@@ -147,3 +147,29 @@ typed TestCase subclass: ActivityPoolTest
     table at: {#released, "after"} put: true
     self assert: (self await: "wf-3") result equals: #(nil, {#raised, #Error, "bad payload"}, #held)
     self assert: (self attemptsOf: "c") equals: 0
+
+  // Only a node without room lets an attempt wait.
+  testAnActivityThatCannotRunFailsAtOnce -> Nil =>
+    #(
+      {
+        "class",
+        MissingClass name: #NoSuchActivity,
+        #doubleIt:,
+        "Activity class NoSuchActivity not found"
+      },
+      {"method", TestActivities, #noSuchMethod:, "noSuchMethod:"},
+      {"argument", TestActivities, #doubleIt:, "'*'"}
+    )
+      do: [:each |
+        {id, class, selector, expected :: String} := each
+        self.core
+          start: OneActivityWorkflow
+          id: id
+          args: #(#{#activity => class, #method => selector, #with => #("x")})
+        record := self await: id
+        self assert: record status equals: #failed
+        self assert: (record error includesSubstring: expected)
+        self
+          assert: (self typesOf: id)
+          equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityFailed, #WorkflowFailed)
+      ]

@@ -6,7 +6,9 @@
 /// It is linked to the execution process that dispatched it, so it dies with
 /// that process, and it reports to it by message. It reports its start from
 /// `initialize`, before it links: any later death then reaches the execution
-/// process as an exit, after the start.
+/// process as an exit, after the start. Whatever else may raise comes before the
+/// report. The pool starts a task again that found no room on the node, and the
+/// timeouts of the attempt must not run from a start that failed.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -24,10 +26,11 @@ typed Actor subclass: ActivityTask
   class supervisionPolicy -> RestartStrategy => #temporary
 
   initialize -> Nil =>
-    owner := self.dispatch owner
-    owner activityStarted: self.dispatch token task: self pid!
-    (Erlang erlang) link: owner pid
     self continueWith: #run
+    owner := self.dispatch owner
+    ownerPid := owner pid
+    owner activityStarted: self.dispatch token task: self pid!
+    (Erlang erlang) link: ownerPid
     nil
 
   /// Run the activity, report how it ended, and stop.
