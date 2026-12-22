@@ -259,11 +259,12 @@ reload has taken the body's code (§7), queries are held until the new body is a
 one was.
 
 A query on a suspended execution raises `{#notRunning, workflowId}`. A query on a closed
-execution answers from the state it closed with, for as long as the engine runs. It raises
-`{#queryStateNotAvailable, workflowId}` if there is no such state: the execution closed before
-its body began or before the engine last started, or was cancelled while it was suspended, or
-the code of the handler is gone because its class was reloaded twice since. Answering it would
-mean replaying closed histories on demand, which v0.3.0 does not do.
+execution answers from the state it closed with, for as long as the engine keeps that
+execution in memory (§5.3). It raises `{#queryStateNotAvailable, workflowId}` if there is no
+such state: the execution is no longer in memory, or closed before its body began or before the
+engine last started, or was cancelled while it was suspended, or the code of the handler is
+gone because its class was reloaded twice since. Answering it would mean replaying closed
+histories on demand, which the engine does not do.
 
 ### 4.7 Child workflows
 
@@ -291,14 +292,15 @@ process. Its record's
 `parentWorkflowId` names the parent.
 
 Starting a child is idempotent by id. The parent appends `ChildWorkflowStarted`, then has the
-registry start the child with the recorded type and arguments. The registry does so only if it
-knows no execution with that id. It knows those that it has started and, from node start (§6.2)
-on, every one on disk: each id that has a history, meaning a file with at least one complete
-frame, or a `.cancelled` marker (§6.3). A child that has a `.cancelled` marker is never started
-or resumed, whatever its history holds. A child that has a history and no marker is resumed
-from it, not started again. An existing execution with that id can only be this run's child,
-because the id contains the run token. The parent never raises "already running" for its own
-child, and never restarts a child that has a history.
+registry start the child with the recorded type and arguments. The registry does so only if there
+is no execution with that id, in memory or on disk. An id has an execution on disk if it has a
+history, meaning a file with at least one complete frame, or a `.cancelled` marker (§6.3), in
+`events/` or in `closed/` (§9). The registry knows all those in `events/` from node start (§6.2)
+on, and looks into `closed/` for an id that it does not know. A child that has a `.cancelled`
+marker is never started or resumed, whatever its history holds. A child that has a history and no
+marker is resumed from it, not started again. An existing execution with that id can only be this
+run's child, because the id contains the run token. The parent never raises "already running" for
+its own child, and never restarts a child that has a history.
 
 A child reports its close to its parent by message. That message is lost if the parent's
 process is down, so the message is never the only route to the result. When the parent starts a
@@ -336,8 +338,9 @@ before it replays, so the check runs even for a child that would be suspended (�
 compares its parent's record with the run that started it, whose token is the first part of the
 child's id. The parent run has closed in two cases: the parent's record is closed, or the
 record's `runToken` differs from that token, meaning that run ended in a continue-as-new. In
-either case the child acts as if the message had arrived. If the parent has no execution at
-all, the child goes on running. The policy is recorded in the child's `WorkflowStarted`.
+either case the child acts as if the message had arrived. A closed parent is found in `closed/`
+if it is not in memory. If the parent has no execution at all, in neither place, the child
+goes on running. The policy is recorded in the child's `WorkflowStarted`.
 
 A suspended child has no process, so it stays suspended when its parent closes. It acts on that
 close when it is resumed, or at the next node start. `cancel:` closes it at once (§6.3).
@@ -516,20 +519,31 @@ Each execution has a record: `workflowId`, `workflowType`, `args`, `runToken`, `
 `result`, `error`, `parentWorkflowId`, `parentClosePolicy`, `startedAt`, `closedAt`. Records
 are held in memory only. They are a view of the histories, never a second store. There is one
 exception to "memory only": the `.cancelled` marker (§6.3). It closes an execution whose
-history cannot be appended to, and a record built for that execution is `#cancelled`. At node
-start the event store reads every history and builds each record from it
-([BT-6648](https://linear.app/beamtalk/issue/BT-6648)), so `list:` and `getExecution:` are
-correct after a restart. The registry owns the table of records. It restarts only with the
-whole engine (§7), and then builds the table from the histories again. While a node runs, an
-execution's process updates its record after each append that changes it. A restarted execution
-process first rebuilds its own record from its history. That covers a process that crashed
-between appending its closing event and updating the record. If the history is closed, the
-restarted process reports that, which answers any waiting result handles, tells the run's
-children (§4.7), and stops. No separate record store is written. The only record on disk is the
-write-once `.cancelled` marker (§6.3).
+history cannot be appended to, and a record built for that execution is `#cancelled`. No
+separate record store is written.
 
-Start-up reads every history, so its cost grows with the number of executions kept. Nothing
-deletes a closed history in v0.3.0.
+**Open executions, suspended ones included, are always in memory.** At node start the event
+store reads every history in `events/` and builds its record. The registry owns the table of
+records. It restarts only with the whole engine (§7), and then builds the table again in the
+same way. While a node runs, an execution's process updates its record after each append that
+changes it. A restarted execution process first rebuilds its own record from its history. That
+covers a process that crashed between appending its closing event and updating the record. If
+the history is closed, the restarted process reports that, which answers any waiting result
+handles, tells the run's children (§4.7), and stops.
+
+**Closed executions are read when somebody asks.** Once an execution has closed, its files move
+to `closed/` (§9). The registry keeps the 1,000 executions that closed last in memory, with
+their query state (§4.6), and drops older ones. It drops none whose files have not moved yet.
+For an id that it does not know, `getExecution:`, `handle result`, `signal:`, `cancel:`,
+`resume:`, `query:`, the HTTP routes, and a parent or child that needs the record (§4.7) look
+into `closed/`, read that one history or marker, and build the record from it. The caller's
+process does the reading, not the registry, so a long history holds up nobody else. The answer
+is the one that memory would have given, except for `query:`, which raises
+`{#queryStateNotAvailable, workflowId}`.
+
+The cost of a start, and the memory that the engine uses, therefore depend on the number of
+open executions, and not on how many have ever run. Nothing deletes a closed history, so the
+disk use still grows.
 
 ## 6. Replay
 
@@ -575,20 +589,21 @@ execution (§4.7), the parent starts it with the recorded id, type and arguments
 has closed, the parent delivers its closing event as an input. Otherwise the parent waits for
 the child's message, and the child resumes from its own history.
 
-Node start runs in this order. First, the staging files that a crash left are deleted (§9).
-Second, every history file is read whole, one after another, and its record is built (§5.3). On
-the way, a torn tail is removed (§9), a file left with no complete frame is deleted, and a
-closed history is fsynced. A history whose last event is `WorkflowContinuedAsNew` is a
-continue-as-new whose swap (§9) did not finish. The engine finishes it, starting the new run
-from the event's `args` with a fresh run token. An execution that has a `.cancelled` marker
-gets its record from that, and its history is left alone. Third, every execution whose history
-has no closing event is resumed this way
-([BT-6647](https://linear.app/beamtalk/issue/BT-6647)). Requests wait until the records are
-built. Because all swaps are finished before anything is resumed, a child that checks its
-parent at resume (§4.7) always sees the parent's current run token, and a parent run that ended
-in a continue-as-new is seen as closed. An execution whose class cannot be found, or whose
-history cannot be read, is suspended (§6.3) and reported by workflow id. It is never dropped or
-closed silently.
+Node start runs in this order. First, the staging files that a crash left are deleted (§9). Second,
+every history file in `events/` is read whole, one after another, and its record is built (§5.3).
+`closed/` is not read or listed. On the way, a torn tail is removed (§9), and a file left with no
+complete frame is deleted. A closed history that is still in `events/` is fsynced, and moves to
+`closed/` once the engine answers requests (§9). A history whose last event is
+`WorkflowContinuedAsNew` is a continue-as-new whose swap (§9) did not finish. The engine finishes
+it, starting the new run from the event's `args` with a fresh run token. An execution that has a
+`.cancelled` marker gets its record from that, and its history is left alone. Third, every
+execution whose history has no closing event is resumed this way
+([BT-6647](https://linear.app/beamtalk/issue/BT-6647)). Requests wait until the records are built.
+Because all swaps are finished before anything is resumed, a child that checks its parent at resume
+(§4.7) always sees the parent's current run token, and a parent run that ended in a continue-as-new
+is seen as closed. A parent or child that has already moved is read from `closed/`. An execution
+whose class cannot be found, or whose history cannot be read, is suspended (§6.3) and reported by
+workflow id. It is never dropped or closed silently.
 
 ### 6.3 Matching
 
@@ -659,8 +674,9 @@ raises `{#outcomeUnknown, workflowId}` and the execution stays suspended. If the
 writes it is killed, the marker may still appear after that error, and it counts. At node
 start, an execution with that marker is `#cancelled`, with its record taken from the marker. It
 is neither resumed nor suspended. The marker wins over the history, even if the history later
-becomes readable again. To bring such an execution back, an operator deletes the marker while
-the node is down.
+becomes readable again. The marker and what is left of the history move to `closed/` like the
+files of any closed execution (§9). To bring such an execution back, an operator moves its
+history back to `events/<name>.etf` and deletes the marker while the node is down.
 
 Once the marker is durable, the engine sends the close-policy messages to the execution's
 running children, which it finds by their `parentWorkflowId`. If the execution's own
@@ -708,9 +724,10 @@ lock on the data directory (§9), the supervisor of the activity workers, the po
 supervisor of the execution processes, the registry, and a stopper. They stop in the reverse
 order. The stopper does nothing but stop the executions first, while the registry and the pool
 still answer. If one of the six crashes, all stop and start again, and the executions are
-resumed as at node start. An execution loses nothing by that. It is not a crash of the
-execution, and an activity that dies with its supervisor has not failed: it runs again under
-the same number.
+resumed as at node start. This costs as much as a node start: the engine reads the histories of
+the open executions, and none of a closed one that has moved. An execution loses nothing by
+that. It is not a crash of the execution, and an activity that dies with its supervisor has not
+failed: it runs again under the same number.
 
 If the supervisor of the whole tree is killed, its parts live on for a moment. A new engine
 with the same name waits up to 10 seconds for them to end. If a living engine has the name, the
@@ -783,6 +800,18 @@ client destroy
 - `list:` filters on `#status` and `#workflowType`; both are optional. The records come in the
   order of their ids, compared without regard to case. `#limit` is the most records to answer,
   and `#after` is an id: the answer begins with the next one. Without `#limit` it answers all.
+  `#status => #running` is answered from memory. Otherwise the caller's process first asks the
+  registry for the executions in memory, then lists the names in `closed/`, and leaves out those
+  that the registry answered. So an execution that closes meanwhile is answered once. Then it
+  reads closed histories in the order of their ids until it has `#limit` records. With
+  `#workflowType`, it also reads those of other types on the way, so a page of a rare type can
+  read every closed history.
+- `count` answers a dictionary with the number of executions that are `#running`, `#suspended`
+  (which are also counted as `#running`), `#completed`, `#failed` and `#cancelled`. It counts
+  each id once. The registry answers the open executions, and the closed ones that have not
+  moved yet. The caller's process then lists the names in `closed/`, takes all files of one
+  `<key>` as one execution with that folder's status, and leaves out the ids that the registry
+  answered, compared in lower case. It reads no file.
 
 The HTTP API, when `#http` is given, exposes the same operations as JSON:
 
@@ -806,7 +835,9 @@ start of a fragment, so it is sent as `%23`.
 The list route answers at most 100 executions unless `?limit=`, from 1 to 1,000, says otherwise.
 If there are more, the answer has `next`, the value for `?after=` with the same filters. An answer
 without `next` is the last page. A page with a `next` may have fewer executions than the limit.
-`next` is opaque: it is not an id, and its form may change.
+`next` is opaque: it is not an id, and its form may change. The route reads at most 1,000 closed
+histories for one page. If it has read so many, it answers what it has found, which may be nothing,
+with a `next` that goes on after the last history it read.
 
 Executions may start, close and change between two pages. One that exists and matches the filters
 during the whole walk is answered exactly once. Any other is answered once or not at all. Each page
@@ -825,7 +856,7 @@ An error is `{"error": "..."}` with one of these codes. The reasons are those of
 | 404 | `unknownExecution`, `unknownQuery` |
 | 409 | `executionExists`, `notRunning`, `notSuspended`, `suspended`, `queryStateNotAvailable` |
 | 503 | `engineNotRunning`. The request did nothing |
-| 500 | every other reason, `outcomeUnknown` included, because clients retry a 503 by themselves and could record a signal twice |
+| 500 | every other reason, `damaged` and `outcomeUnknown` included, the latter because clients retry a 503 by themselves and could record a signal twice |
 
 An unexpected error is a 500 that says only "internal error". Its message is in the log.
 
@@ -841,6 +872,51 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   ids are at most about 45, so every name stays under the 255-byte file name limit, even with
   the longest ending of a staging file added. The `.cancelled` marker (§6.3) is the only status
   that an execution keeps on disk outside its history.
+- **Closed executions** are in a folder of their own: `<dataDir>/closed/<status>/<xx>/<key>.etf`,
+  where `<status>` is `completed`, `failed` or `cancelled`, `<key>` is the workflow id in lower
+  case, and `<xx>` is the first two hexadecimal digits of the SHA-256 of `<key>`, which spreads
+  the files over 256 folders. The bytes of the file are those that it had in `events/`. The id as
+  the caller wrote it is in the `WorkflowStarted` event. A `.cancelled` marker and an
+  `.etf.torn` file move with their history and keep their endings. So the place of a file says
+  that the execution is closed and how, nothing has to be read to know it, and four lookups by
+  name tell whether an id is taken, in any spelling.
+- **All folders under `closed/` exist before anything moves.** The engine creates `closed/`, the
+  three status folders and the 256 in each of them before it writes `FORMAT`, and fsyncs each
+  folder that got a new entry, `<dataDir>` included. If that is cut short, there is no `exdura-4`
+  yet, and the next start does all of it again. So a move never creates a folder. If one is
+  missing later, the move fails.
+- **The move** happens after the closing event is acknowledged and fsynced, the close is
+  reported, and the execution's process has ended. It holds up no request, and no caller waits
+  for it. It has these steps:
+  1. Each file is linked into its new folder. If the name is there already, from a move that was
+     cut short, it stays as it is, because the events of a closed history never change.
+  2. The new folder is fsynced, also when every name was there already.
+  3. The names in `events/` are deleted: `.etf.torn` first, then `.etf`. If there is a
+     `.cancelled` marker, `events/` is then fsynced, and the marker is deleted last.
+
+  Until step 2 is done, everything is still in `events/`, so no crash and no power loss leaves
+  an execution in neither place. The last deletions are not fsynced. If they are lost, the files
+  are in both places, and node start finds the close and moves them again. The fsync before the
+  marker's deletion is needed, because a history that came back without its marker would look
+  open. A `.etf.torn` that came back alone is deleted at node start, if `closed/` has it.
+- **Who moves.** The registry starts the move in a process of its own, for every close that it
+  learns of while the files are in `events/`: from the execution's process, from one that was
+  started again because the first died after its closing event, from a cancel by marker, or from
+  the histories read at node start. It drops the record from memory only after that process has
+  reported success. If the move fails, as on a full disk, or its process dies, that is logged,
+  and the execution stays closed, in memory and in `events/`. The registry tries again after a
+  minute, and node start does too. While moves fail, memory grows with every close.
+- **Who looks where.** A reader looks into `events/` first and then into `closed/`. Files move
+  only in that direction, so it cannot miss one. A process that is started for an execution
+  whose files have moved, because its predecessor died after the move, reports the close and
+  stops. A continue-as-new is no close: the history stays in `events/`, and only that of the
+  last run moves.
+- **Damage in `closed/`** is found when the history is read, not at node start. The execution is
+  closed all the same, and is never suspended. A request for its record or result raises
+  `{#damaged, workflowId, offset}`, and `list:` answers a record with the id, the status from
+  the folder, and the damage as `error`. If the first event cannot be read, the id is `<key>`. A
+  parent that needs the result of such a child is suspended (§6.3). A child whose parent is
+  damaged needs only the folder, which says how the parent closed.
 - **Failure model.** An append is written and fsynced before the call that caused it answers.
   Each input is appended, with its own fsync, when it arrives (§5.2). Events that one message
   produces together share one write and one fsync. Creating or renaming a file is followed by
@@ -907,14 +983,28 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   `WorkflowContinuedAsNew`, which node start (§6.2) or the execution's next process finishes,
   or the new run's file.
 
-v0.3.0 writes `<dataDir>/FORMAT` holding `exdura-3` when it first uses a data directory, and
-before any event file exists. It is written to a temporary file, which is fsynced, renamed and
-followed by a directory fsync. A data directory that has event files or an `executions/` folder
-with records, but no `FORMAT` file, was written by v0.2.0. `connect:` then raises
-`{#wrongFormat, dataDir, found}`, and touches nothing. A `FORMAT` file that is empty or holds
-anything other than `exdura-3` raises the same error, with the value it found. v0.2.0 data is
-not read. To upgrade, let the workflows on v0.2.0 finish, then start v0.3.0 on a new data
-directory.
+`<dataDir>/FORMAT` holds `exdura-4`. The engine writes it when it first uses a data directory,
+and before any event file exists. It is written to a temporary file, which is fsynced, renamed
+and followed by a directory fsync.
+
+A directory whose `FORMAT` holds `exdura-3` was written by v0.3.0, and is upgraded in place. It
+differs only in that nothing has moved to `closed/` yet. The engine takes the lock, creates the
+folders, replaces `FORMAT`, and starts. This first start reads every history, as v0.3.0 did at
+each start, and the closed ones then move while the engine works. A crash on the way needs no
+repair, because the next start goes on with what is left in `events/`. `FORMAT` is replaced
+after the folders under `closed/` are there and before the first move. From then on v0.3.0
+refuses the directory with `{#wrongFormat, dataDir, found}`, so it can never open one from which
+closed executions seem to be missing.
+
+To go back to v0.3.0, an operator runs `HistoryStore downgrade: dataDir`. It takes the lock like
+an engine, and raises `{#directoryInUse, dataDir, holder}` if one uses the directory. It moves
+every file back to `events/` under its original name, and writes `exdura-3` last. If the first
+event cannot be read, the original name is not known, and the file is named after `<key>`.
+
+A data directory that has event files or an `executions/` folder with records, but no `FORMAT`
+file, was written by v0.2.0. `connect:` then raises `{#wrongFormat, dataDir, found}`, and
+touches nothing. A `FORMAT` file that is empty or holds any other value raises the same error,
+with the value it found. v0.2.0 data is not read.
 
 **One engine per data directory.** Two engines on one directory would run its workflows twice.
 So an engine listens on a Unix domain socket in the directory, `lock/<n>`, for as long as it
@@ -973,12 +1063,13 @@ Errors that cross the client API are structured errors, never `nil`. The `reason
 | `{#unknownQuery, workflowId, name}` | by `query:`, when there is no handler of that name |
 | `{#queryFailed, workflowId, name}` | by `query:`, when the handler raises |
 | `{#queryStateNotAvailable, workflowId}` | by `query:`, when a closed execution has no query state any more (§4.6) |
-| `{#wrongFormat, dataDir, found}` | by `connect:`, for a data directory that is not one of v0.3.0 (§9) |
+| `{#damaged, workflowId, offset}` | by a request for the record, result or history of a closed execution whose history cannot be read (§9) |
+| `{#wrongFormat, dataDir, found}` | by `connect:`, for a data directory that this version does not read (§9) |
 | `{#directoryInUse, dataDir, holder}` | by `connect:`, when another engine uses the data directory (§9) |
 | `{#io, path, posix}` | by `connect:`, when a file operation fails. By `cancel:` on a suspended execution, when its history could not be taken over: nothing was recorded, and it is still suspended (§6.3). Any other failed file operation suspends its execution (§9) |
 
-A damaged or missing history raises nothing at the client. It suspends its execution, and the
-record's `suspended` says why.
+A damaged or missing history of an open execution raises nothing at the client. It suspends
+the execution, and the record's `suspended` says why.
 
 ## 11. Observability
 
@@ -1088,9 +1179,9 @@ of the document states it. They are listed here with the alternative that was tu
 8. **Failure model** (§9). An acknowledged event survives power loss: every step's events are
    fsynced. Turned down: a plain write, which is much faster but survives only a crash of the
    BEAM.
-9. **Execution records** (§5.3). They are held in memory and built from the histories at node
-   start. Turned down: a persisted record file. It gives a faster start-up, but it is a second
-   store that can disagree with the histories after a crash.
+9. **Execution records** (§5.3). They are held in memory and built from the histories, at node
+   start or on demand (decision 17). Turned down: a persisted record file. It gives a faster
+   start-up, but it is a second store that can disagree with the histories after a crash.
 10. **v0.2.0 data** (§9). It is not read, and `connect:` refuses a v0.2.0 data directory. Drain
     the workflows before upgrading. Turned down: a reader for both formats.
 11. **Closing an unreadable history** (§6.3). A write-once `.cancelled` marker is the one status
@@ -1116,10 +1207,18 @@ of the document states it. They are listed here with the alternative that was tu
     down: a file that names the engine's OS process, which stays after a kill and may then name
     another process, and a lease, which has to be renewed and blocks the next engine until it
     runs out.
+17. **Closed histories are apart from open ones** (§5.3, §9). The folder says that an execution
+    is closed, so a start reads the open ones only. Turned down: an index file, which is a
+    second store that can disagree with the histories (decision 9), and has to be written by one
+    process and compacted. Also turned down: a marker file beside each closed history, because
+    every start would still list all names, and there would be twice as many. And reading
+    everything, but faster, which only moves the limit.
 
 Still open, not decided by this document:
 
-- **Retention.** Nothing deletes a closed history, so the disk and start-up time grow without
-  limit.
+- **Retention.** Nothing deletes a closed history, so the disk use grows without limit. An
+  option to delete those that closed long ago, off by default, needs rules of its own: the id
+  could be used again, and a parent that is still open must not lose its child's result,
+  because it would run the child a second time.
 - **Operator controls.** `cancel:` ends a suspended execution (§6.3). There is no `terminate:`
   for a running one that will not finish, and no way to delete an execution.
