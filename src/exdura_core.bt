@@ -21,10 +21,16 @@ type CoreOptions = #{
 /// the executions that have not closed (SPEC.md §6.2). `start:` does not wait
 /// for that, but every request does until the histories are read.
 ///
-/// If one of its four children crashes, all four are started again, as when
-/// the node starts: each depends on state the others hold. An execution
-/// process or an activity that crashes is not such a child, and affects
-/// only itself.
+/// If one of its children crashes, all are started again, as when the node
+/// starts: each depends on state the others hold. An execution process or an
+/// activity that crashes is not such a child, and affects only itself.
+///
+/// The executions stop before anything they depend on. They go on from their
+/// histories when the engine runs again, however it stopped.
+///
+/// While the engine does not run, a request raises an `EventStoreError` with
+/// reason `{#engineNotRunning}` if it did nothing, or `{#outcomeUnknown,
+/// workflowId}` if it may have been carried out.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -77,25 +83,28 @@ typed Supervisor subclass: ExduraCore
       withRestart: #permanent
       withArgs: #{#limit => (self args at: #limit), #tasks => (self nameOf: "Tasks")}
     executions := ExecutionSupervisor supervisionSpec withName: (self nameOf: "Executions")
-    // The registry comes last, because it starts executions when it starts.
-    #(tasks, pool, executions, registry)
+    stopper := ExecutionStopper supervisionSpec withRestart: #permanent
+      |> withArgs: #{
+        #registry => (self nameOf: "Registry"),
+        #executions => (self nameOf: "Executions")
+      }
+    // The registry comes after the executions, because it starts them when it
+    // starts. The stopper comes last, so that it stops them first.
+    #(tasks, pool, executions, registry, stopper)
 
   /// Start an execution, and answer its id once it is stored. See
   /// `ExecutionRegistry start:id:args:`.
   ///
   ///   core start: OrderWorkflow id: "order-123" args: #(order)   // => "order-123"
   start: workflowClass :: Workflow class id: workflowId :: String args: args :: List -> String =>
-    self registry
-      perform: #start:id:args:
-      withArguments: #(workflowClass, workflowId, args)
-      timeout: #infinity
+    self change: #start:id:args: withArguments: #(workflowClass, workflowId, args) of: workflowId
 
   /// The record of an execution. Raises an `EventStoreError` if there is
   /// none.
   ///
   ///   (core getExecution: "order-123") status   // => #completed
   getExecution: workflowId :: String -> ExecutionRecord =>
-    self registry perform: #getExecution: withArguments: #(workflowId) timeout: #infinity
+    self read: #getExecution: withArguments: #(workflowId)
 
   /// Send a signal to a running execution. It answers once the signal is
   /// recorded, whether or not the workflow has acted on it yet.
@@ -140,7 +149,7 @@ typed Supervisor subclass: ExduraCore
   ///
   ///   core resume: "order-123"
   resume: workflowId :: String -> Nil =>
-    self registry perform: #resume: withArguments: #(workflowId) timeout: #infinity
+    self change: #resume: withArguments: #(workflowId) of: workflowId
     nil
 
   /// The records of the executions that match a filter, in the order of their
@@ -149,7 +158,7 @@ typed Supervisor subclass: ExduraCore
   ///
   ///   core list: #{#status => #running, #workflowType => "OrderWorkflow"}
   list: filter :: ExecutionFilter -> List(ExecutionRecord) =>
-    self registry perform: #list: withArguments: #(filter) timeout: #infinity
+    self read: #list: withArguments: #(filter)
 
   /// Query an execution. It never waits for the workflow, and changes and
   /// records nothing (SPEC.md §4.6). A closed execution answers from the
@@ -167,10 +176,7 @@ typed Supervisor subclass: ExduraCore
       withArguments: #(name)
       of: workflowId
       ifNotRunning: [
-        queries :: QueryState := self registry
-          perform: #closedQueriesOf:
-          withArguments: #(workflowId)
-          timeout: #infinity
+        queries :: QueryState := self read: #closedQueriesOf: withArguments: #(workflowId)
         // Evaluated here, so that the registry runs no code of a workflow.
         queries answer: name for: workflowId
       ]
@@ -199,10 +205,9 @@ typed Supervisor subclass: ExduraCore
     valid ifFalse: [
       self error: "A timeout must be #infinity or an Integer of milliseconds, 0 or more, not {timeout printString}"
     ]
-    record :: ExecutionRecord := self registry
-      perform: #recordOnceClosed:timeout:
+    record :: ExecutionRecord := self
+      read: #recordOnceClosed:timeout:
       withArguments: #(workflowId, timeout)
-      timeout: #infinity
     record status matchExhaustive: [
       #completed -> record result;
       #failed -> self error: "Workflow failed: {record error}";
@@ -210,13 +215,33 @@ typed Supervisor subclass: ExduraCore
       #running -> self error: "Workflow {workflowId} is still running"
     ]
 
-  /// The registry of this engine.
+  /// The registry of this engine. Raises an `EventStoreError` with reason
+  /// `{#engineNotRunning}` if there is none.
   ///
   ///   core registry processOf: "order-123"
   registry -> ExecutionRegistry =>
-    (ExecutionRegistry named: (self nameOf: "Registry")) unwrap
+    // A core that has stopped does not know its name either.
+    (Result tryDo: [(ExecutionRegistry named: (self nameOf: "Registry")) unwrap]) match: [
+      Result ok: registry -> registry;
+      Result error: _ -> EventStoreError engineNotRunning
+    ]
 
   // --- Private ---
+
+  /// Ask the registry something that changes nothing.
+  read: selector :: Symbol withArguments: args :: List -> Dynamic =>
+    self ask: selector withArguments: args ifDead: [EventStoreError engineNotRunning]
+
+  /// Ask the registry to change an execution.
+  change: selector :: Symbol withArguments: args :: List of: workflowId :: String -> Dynamic =>
+    self ask: selector withArguments: args ifDead: [EventStoreError outcomeUnknown: workflowId]
+
+  /// Call the registry, and evaluate `block` if it dies before it answers.
+  ask: selector :: Symbol withArguments: args :: List ifDead: block :: Block(Dynamic) -> Dynamic =>
+    registry := self registry
+    [registry perform: selector withArguments: args timeout: #infinity]
+      on: RuntimeError
+      do: [:e | e kind =:= #actor_dead ifTrue: [block value] ifFalse: [e pass]]
 
   /// Send an input to an execution's process.
   request: selector :: Symbol withArguments: args :: List of: workflowId :: String -> Dynamic =>
@@ -233,33 +258,24 @@ typed Supervisor subclass: ExduraCore
       withArguments: args :: List
       of: workflowId :: String
       ifNotRunning: block :: Block(Dynamic) -> Dynamic =>
-    process :: ExecutionProcess | Nil := self registry
-      perform: #processOf:
-      withArguments: #(workflowId)
-      timeout: #infinity
+    process :: ExecutionProcess | Nil := self read: #processOf: withArguments: #(workflowId)
     process isNil ifTrue: [^block value]
     [process perform: selector withArguments: args timeout: #infinity]
       on: RuntimeError
       do: [:e |
         e kind =:= #actor_dead ifFalse: [e pass]
-        ended :: Boolean := self registry
-          perform: #hasEnded:process:
-          withArguments: #(workflowId, process)
-          timeout: #infinity
-        ended
+        // Nobody can tell if the registry is gone too.
+        ended := Result tryDo: [self read: #hasEnded:process: withArguments: #(workflowId, process)]
+        (ended valueOr: false)
           ifTrue: [block value]
-          ifFalse: [
-            EventStoreError
-              signal: "The process of workflow {workflowId} died before it answered, so the outcome is unknown"
-              reason: {#outcomeUnknown, workflowId}
-          ]
+          ifFalse: [EventStoreError outcomeUnknown: workflowId]
       ]
 
   cancelSuspended: workflowId :: String -> Nil =>
-    cancelled :: Boolean := self registry
-      perform: #cancelSuspended:
+    cancelled :: Boolean := self
+      change: #cancelSuspended:
       withArguments: #(workflowId)
-      timeout: #infinity
+      of: workflowId
     // It was resumed just now.
     cancelled ifFalse: [self cancel: workflowId]
     nil

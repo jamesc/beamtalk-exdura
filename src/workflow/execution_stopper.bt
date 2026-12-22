@@ -1,0 +1,42 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Stops the executions of one `ExduraCore` before the rest of the engine.
+///
+/// A supervisor stops its children in the reverse order of their start. The
+/// registry has to start after the supervisor of the executions, so it would
+/// stop first, under executions that still run. This process starts last, does
+/// nothing, and stops the executions when it is stopped itself.
+///
+/// It has the usual 5 seconds for that. Executions that are left then lose the
+/// registry while they run. That is safe, but noisier (see `ExecutionProcess`).
+///
+/// ## Examples
+/// ```beamtalk
+/// ExecutionStopper supervisionSpec withArgs: #{
+///   #registry => #exduraCoreRegistry,
+///   #executions => #exduraCoreExecutions
+/// }
+/// ```
+typed Server subclass: ExecutionStopper
+  // The registered names of the ExecutionRegistry and the ExecutionSupervisor.
+  state: registry :: Symbol
+  state: executions :: Symbol
+
+  /// Stop the executions, unless the registry is gone already.
+  terminate: _reason :: Object -> Nil =>
+    Result tryDo: [
+      // From now on it starts no more of them.
+      (ExecutionRegistry named: self.registry) unwrap stopping
+      self stopExecutions: (ExecutionSupervisor named: self.executions) unwrap
+    ]
+    nil
+
+  // One that the supervisor was just starting again is in the next list.
+  stopExecutions: supervisor :: ExecutionSupervisor -> Nil =>
+    left := supervisor children
+    [left isEmpty] whileFalse: [
+      left do: [:process | supervisor terminateChild: process]
+      left := supervisor children
+    ]
+    nil

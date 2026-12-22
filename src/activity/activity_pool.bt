@@ -44,6 +44,12 @@ typed Server subclass: ActivityPool
     ]
     nil
 
+  /// Whether the supervisor of the tasks runs. If it does not, it has died, the
+  /// tasks died with it, and the engine is about to start again.
+  ///
+  ///   pool hasTasks   // => true
+  hasTasks -> Boolean => (ActivityTaskSupervisor named: self.tasks) isOk
+
   /// Give up an attempt: take it out of the queue, or kill its task. An
   /// attempt that has ended is ignored. Send it with `!`.
   ///
@@ -91,13 +97,16 @@ typed Server subclass: ActivityPool
     nil
 
   /// Start a task. An owner that died while it was queued needs none.
+  ///
+  /// If the supervisor of the tasks has died, this raises, and the pool dies
+  /// too. That is not a failure of the activity, so its owner is not told.
   start: job :: ActivityDispatch -> Nil =>
     job owner isAlive ifFalse: [^nil]
     tasks := (ActivityTaskSupervisor named: self.tasks) unwrap
     child := tasks startChild: #{#dispatch => job, #cancellations => self tableName}
     child match: [
       Result ok: task -> self.running := self.running at: task monitor put: {job token, task};
-      Result error: e -> self reject: job because: e
+      Result error: e -> self hasTasks ifTrue: [self reject: job because: e] ifFalse: [e signal]
     ]
     nil
 
