@@ -5,6 +5,8 @@
 /// marker. The name of that file is not known before, so the test cannot take
 /// it. `block:` takes the name `<file>.new`, which this store then uses.
 ///
+/// It can also make appends fail, and hold back the rename of a marker.
+///
 /// ## Examples
 /// ```beamtalk
 /// BlockableStore block: "{dir}/events/wf-1.etf"
@@ -24,6 +26,58 @@ typed HistoryStore subclass: BlockableStore
   ///   BlockableStore unblock: "{dir}/events/wf-1.etf"
   class unblock: path :: String -> Nil => (File deleteAll: "{path}.new") unwrap
 
+  /// Have every append to the history `path` fail, as on a full disk. Needs
+  /// Linux.
+  ///
+  ///   BlockableStore fill: "{dir}/events/wf-1.etf"
+  class fill: path :: String -> Nil => (File mkdir: "{path}.full") unwrap
+
+  /// End what `fill:` began.
+  ///
+  ///   BlockableStore empty: "{dir}/events/wf-1.etf"
+  class empty: path :: String -> Nil => (File deleteAll: "{path}.full") unwrap
+
+  /// Have every append to the history `path` raise with reason `{#io, path,
+  /// posix}`.
+  ///
+  ///   BlockableStore fail: "{dir}/events/wf-1.etf" with: #eio
+  class fail: path :: String with: posix :: Symbol -> Nil =>
+    (File writeAll: "{path}.fail" contents: posix asString) unwrap
+
+  /// Stop OTP's file server as soon as the marker `path` is about to be written,
+  /// so that its rename waits. The test must let the server go on.
+  ///
+  ///   BlockableStore holdMarker: "{dir}/events/wf-1.cancelled"
+  class holdMarker: path :: String -> Nil => (File mkdir: "{path}.hold") unwrap
+
+  /// Have the append after event `eventId` to the history `path` begin 100 ms
+  /// late, as on a busy machine.
+  ///
+  ///   BlockableStore slow: "{dir}/events/wf-1.etf" after: 3
+  class slow: path :: String after: eventId :: Integer -> Nil =>
+    (File mkdir: "{path}.slow{eventId}") unwrap
+
+  append: workflowId :: String
+      after: lastEventId :: Integer
+      events: events :: List(ExduraEvent)
+      to: held :: FileIdentity | Nil -> HeldHistory =>
+    // It opens, and then refuses every write.
+    (File isDirectory: "{self historyPath: workflowId}.full")
+      ifTrue: [DurableFile append: "/dev/full" contents: <<0:8>>]
+    path := self historyPath: workflowId
+    (File readAll: "{path}.fail") match: [
+      Result ok: posix ->
+        EventStoreError signal: "Failed to sync {path}: {posix}" reason: {#io, path, posix asAtom};
+      _ -> nil
+    ]
+    (File isDirectory: "{self historyPath: workflowId}.slow{lastEventId}")
+      ifTrue: [Timer sleep: 100]
+    super append: workflowId after: lastEventId events: events to: held
+
   stagingFor: path :: String -> String =>
     blocked := "{path}.new"
-    (File isDirectory: blocked) ifTrue: [blocked] ifFalse: [super stagingFor: path]
+    held := File isDirectory: "{path}.hold"
+    staging := (File isDirectory: blocked) ifTrue: [blocked] ifFalse: [super stagingFor: path]
+    // The rename is the next thing that needs the file server.
+    held ifTrue: [(Erlang sys) suspend: #file_server_2]
+    staging

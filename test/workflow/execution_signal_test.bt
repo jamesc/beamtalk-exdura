@@ -384,13 +384,11 @@ typed TestCase subclass: ExecutionSignalTest
     self assert: recorded size equals: accepted size
     self assert: (self engine replayedOutcomeOf: "wf-1") equals: (self engine outcomeOf: "wf-1")
 
-  // /dev/full refuses every write, as a full disk does.
   testASignalThatCannotBeWrittenHasAnUnknownOutcome -> Nil =>
     System osPlatform =:= "linux" ifFalse: [^self skip: "needs Linux device files"]
     self engine run: "wf-1" steps: #({#signal, "go", #infinity})
     path := "{(ScratchCore storeOf: self engine name) dataDir}/events/wf-1.etf"
-    (File delete: path) unwrap
-    (Erlang file) make_symlink: "/dev/full" with: path
+    BlockableStore fill: path
     self
       assert: (ScratchStore reasonFrom: [self signal: "go" payload: 1])
       equals: {#outcomeUnknown, "wf-1"}
@@ -398,7 +396,6 @@ typed TestCase subclass: ExecutionSignalTest
     self
       assert: (ScratchStore reasonFrom: [self signal: "go" payload: 1])
       equals: {#notRunning, "wf-1"}
-    (File delete: path) unwrap
 
   testASignalToAProcessThatDiesHasAnUnknownOutcome -> Nil =>
     self engine run: "wf-1" steps: #({#signal, "go", #infinity})

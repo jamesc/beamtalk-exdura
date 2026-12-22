@@ -1,0 +1,67 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Which file a history is in, and how long that file is.
+///
+/// A history file starts with 21 bytes that say who owns it: `EXDU`, a random
+/// token of 16 bytes, and one byte that is 0. Every new file gets another token,
+/// so no two files are ever taken for the same one. An inode number does not do
+/// for that, because the file system uses it again.
+///
+/// A process that takes the history over first sets the last byte to 1 in the
+/// old file (`claimed`). From then on the owner of that file finds that it is no
+/// longer its own. It is one byte, so a reader sees the old value or the new one.
+///
+/// The owner remembers this value of the file it wrote last. A file of an
+/// earlier build has no such header, and so no owner. It gets one when it is
+/// taken over.
+///
+/// ## Examples
+/// ```beamtalk
+/// contents := FileIdentity headed: frames
+/// held := FileIdentity of: contents
+/// held grownBy: 30
+/// ```
+typed Value subclass: FileIdentity
+  field: header :: Binary
+  field: size :: Integer
+
+  /// The bytes in a header.
+  ///
+  ///   FileIdentity headerSize   // => 21
+  class headerSize -> Integer => 21
+
+  /// The contents of a file that begins with a new header and goes on with
+  /// `frames`.
+  ///
+  ///   (FileIdentity headed: Binary empty) size   // => 21
+  class headed: frames :: Binary -> Binary =>
+    token := (Erlang crypto) strong_rand_bytes: 16
+    <<"EXDU", token/binary, 0:8, frames/binary>>
+
+  /// The size of the header that `bytes`, the start of a file, begin with: 21,
+  /// or 0 if there is none.
+  ///
+  ///   FileIdentity headerSizeIn: frames   // => 0
+  class headerSizeIn: bytes :: Binary -> Integer =>
+    bytes match: [
+      <<"EXDU", _:128, _:8, _/binary>> -> self headerSize;
+      _ -> 0
+    ]
+
+  /// The identity of a file that holds `contents`.
+  ///
+  ///   FileIdentity of: (FileIdentity headed: frames)
+  class of: contents :: Binary -> FileIdentity =>
+    self start: contents size: contents size
+
+  /// The identity of a file of `size` bytes that begins with `bytes`.
+  ///
+  ///   FileIdentity start: bytes size: 400
+  class start: bytes :: Binary size: size :: Integer -> FileIdentity =>
+    self header: (bytes part: 0 size: (self headerSizeIn: bytes)) size: size
+
+  /// The same file with `count` bytes added at its end.
+  ///
+  ///   held grownBy: 30
+  grownBy: count :: Integer -> FileIdentity => self withSize: self.size + count

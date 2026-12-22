@@ -90,6 +90,21 @@ typed Object subclass: ScratchCore
       ]
     core getExecution: workflowId
 
+  /// Wait until a call or cast of `selector` is in the mailbox of a process that
+  /// takes no messages. Other messages there do not count.
+  ///
+  ///   ScratchCore waitFor: #resume: inMailboxOf: registryPid
+  class waitFor: selector :: Symbol inMailboxOf: pid :: Pid -> Nil =>
+    self
+      waitFor: "{selector} in the mailbox"
+      until: [
+        {_, messages :: List} := (Erlang erlang) process_info: pid with: #messages
+        // The runtime of some builds cannot print the tag of a call, which is an
+        // improper list.
+        printed := (Erlang io_lib) format: "~0p" with: #(messages)
+        (Binary fromIolist: printed) asString unwrap includesSubstring: selector asString
+      ]
+
   /// Evaluate `condition` every few milliseconds until it is true. Fails
   /// after 10 seconds.
   ///

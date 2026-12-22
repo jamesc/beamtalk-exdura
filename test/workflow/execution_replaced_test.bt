@@ -238,6 +238,24 @@ typed TestCase subclass: ExecutionReplacedTest
     self assert: (self resultOf: "wf-1") equals: {2, 1}
     self assertClean: "wf-1"
 
+  // Its death does not count as a crash, but it can leave as much.
+  testAProcessThatIsLostToAReloadLeavesNothing -> Nil =>
+    self start: "wf-1" mode: #wait
+    self reload: ReloadedParts
+    process := self process
+    leftover := "{(ScratchCore storeOf: self engine name) dataDir}/events/wf-1.etf.7.new"
+    (File writeAll: leftover contents: "x") unwrap
+    process kill
+    ScratchCore
+      waitFor: "a new process"
+      until: [
+        next := self engine processOfOrNil: "wf-1"
+        next notNil and: [next =/= process]
+      ]
+    // It is answered once the history is read.
+    self stateOf: "wf-1"
+    self deny: (File exists: leftover)
+
   testABodyThatIsKilledWithoutAReloadHasCrashed -> Nil =>
     self start: "wf-1" mode: #wait
     process := self process

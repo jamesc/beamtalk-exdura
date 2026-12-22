@@ -117,23 +117,24 @@ typed TestCase subclass: ExecutionRegistryTest
     self assert: (ScratchStore reasonFrom: [self pass: "wf-1"]) equals: {#suspended, "wf-1"}
     self assert: (self engine getExecution: "wf-1") suspended notNil
 
-  // /dev/full refuses every write, as a full disk does.
   testAnAppendThatFailsSuspendsTheExecution -> Nil =>
     System osPlatform =:= "linux" ifFalse: [^self skip: "needs Linux device files"]
     self run: "wf-1" activity: GateActivity method: #pass: with: #(self.table, "a") options: #{}
     self waitForAttempt: 1 of: "a"
     path := "{self store dataDir}/events/wf-1.etf"
-    (File delete: path) unwrap
-    (Erlang file) make_symlink: "/dev/full" with: path
+    BlockableStore fill: path
     self open
     record := self await: "wf-1"
     self assert: record status equals: #running
     self assert: (record suspended includesSubstring: "enospc")
+    self assert: (record suspended includesSubstring: "then resume the workflow")
     self assert: (self engine registry processOf: "wf-1") isNil
     // The others are not affected.
     self pass: "wf-2"
     self assert: (self await: "wf-2") status equals: #completed
-    (File delete: path) unwrap
+    BlockableStore empty: path
+    self engine resume: "wf-1"
+    self assert: (self await: "wf-1") status equals: #completed
 
   testADataDirectoryOfV020IsRefused -> Nil =>
     dir := ScratchStore freshDirectory: "executionRegistryTest-v2"

@@ -67,6 +67,7 @@ typed Supervisor subclass: ExduraCore
   strategy -> Symbol => #oneForAll
 
   childSpecs -> List(SupervisionSpec) =>
+    self awaitPredecessor
     registry := ExecutionRegistry supervisionSpec
       withName: (self nameOf: "Registry")
       withRestart: #permanent
@@ -83,8 +84,10 @@ typed Supervisor subclass: ExduraCore
       withRestart: #permanent
       withArgs: #{#limit => (self args at: #limit), #tasks => (self nameOf: "Tasks")}
     executions := ExecutionSupervisor supervisionSpec withName: (self nameOf: "Executions")
-    stopper := ExecutionStopper supervisionSpec withRestart: #permanent
-      |> withArgs: #{
+    stopper := ExecutionStopper supervisionSpec
+      withName: (self nameOf: "Stopper")
+      withRestart: #permanent
+      withArgs: #{
         #registry => (self nameOf: "Registry"),
         #executions => (self nameOf: "Executions")
       }
@@ -146,6 +149,10 @@ typed Supervisor subclass: ExduraCore
   ///
   /// Raises an `EventStoreError` with reason `{#notSuspended, workflowId}` if
   /// the execution is running or closed, or `{#unknownExecution, workflowId}`.
+  ///
+  /// A full disk suspends every execution that writes to its history while it
+  /// is full, or whose process starts then: a process first makes a new copy of
+  /// the history. Free some space and resume them; `list:` finds them.
   ///
   ///   core resume: "order-123"
   resume: workflowId :: String -> Nil =>
@@ -233,6 +240,36 @@ typed Supervisor subclass: ExduraCore
 
   // --- Private ---
 
+  /// Wait for the parts of an engine with this name whose supervisor was
+  /// killed. They end by themselves, but keep their names until then, and may
+  /// still write to a history. Without this, a supervisor above the engine
+  /// would use up its restarts in that time.
+  ///
+  /// An execution's process has 5 seconds to stop. After 10 the engine starts
+  /// all the same, and fails if a name is still taken.
+  awaitPredecessor -> Nil =>
+    deadline := (Time monotonic: #millisecond) + 10000
+    #("Stopper", "Registry", "Executions", "Pool", "Tasks") do: [:part |
+      [(self isOrphan: (self nameOf: part)) and: [(Time monotonic: #millisecond) < deadline]]
+        whileTrue: [Timer sleep: 2]
+    ]
+    nil
+
+  /// Whether a process has this name, and its supervisor is dead.
+  isOrphan: name :: Symbol -> Boolean =>
+    found :: Object := (Erlang erlang) whereis: name
+    found match: [
+      pid :: Pid -> [
+        info :: Object := (Erlang erlang) process_info: pid with: #parent
+        info match: [
+          {#parent, parent :: Pid} -> parent isAlive not;
+          // It has died just now.
+          _ -> false
+        ]
+      ] value;
+      _ -> false
+    ]
+
   /// Ask the registry something that changes nothing.
   read: selector :: Symbol withArguments: args :: List -> Dynamic =>
     self ask: selector withArguments: args ifDead: [EventStoreError engineNotRunning]
@@ -243,10 +280,24 @@ typed Supervisor subclass: ExduraCore
 
   /// Call the registry, and evaluate `block` if it dies before it answers.
   ask: selector :: Symbol withArguments: args :: List ifDead: block :: Block(Dynamic) -> Dynamic =>
-    registry := self registry
-    [registry perform: selector withArguments: args timeout: #infinity]
-      on: RuntimeError
-      do: [:e | e kind =:= #actor_dead ifTrue: [block value] ifFalse: [e pass]]
+    self call: self registry selector: selector withArguments: args ifDead: block
+
+  /// Call a process of the engine, and evaluate `block` if it dies before it
+  /// answers. Raises an `EventStoreError` with reason `{#engineNotRunning}` if
+  /// its name was gone already, because it has then received nothing.
+  call: process :: Actor
+      selector: selector :: Symbol
+      withArguments: args :: List
+      ifDead: block :: Block(Dynamic) -> Dynamic =>
+    [process perform: selector withArguments: args timeout: #infinity]
+      on: Error
+      do: [:e |
+        e kind match: [
+          #actor_dead -> block value;
+          #no_such_process -> EventStoreError engineNotRunning;
+          _ -> e pass
+        ]
+      ]
 
   /// Send an input to an execution's process.
   request: selector :: Symbol withArguments: args :: List of: workflowId :: String -> Dynamic =>
@@ -265,10 +316,11 @@ typed Supervisor subclass: ExduraCore
       ifNotRunning: block :: Block(Dynamic) -> Dynamic =>
     process :: ExecutionProcess | Nil := self read: #processOf: withArguments: #(workflowId)
     process isNil ifTrue: [^block value]
-    [process perform: selector withArguments: args timeout: #infinity]
-      on: RuntimeError
-      do: [:e |
-        e kind =:= #actor_dead ifFalse: [e pass]
+    self
+      call: process
+      selector: selector
+      withArguments: args
+      ifDead: [
         // Nobody can tell if the registry is gone too.
         ended := Result tryDo: [self read: #hasEnded:process: withArguments: #(workflowId, process)]
         (ended valueOr: false)

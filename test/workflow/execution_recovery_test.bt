@@ -346,14 +346,16 @@ typed TestCase subclass: ExecutionRecoveryTest
       "no-start" => "does not begin with WorkflowStarted",
       "other-code" => "NonDeterminismError"
     }
-    before := bad keys collect: [:id | File readBinary: (self path: "{id}.etf")]
+    before := bad keys
+      collect: [:id | Result tryDo: [ScratchStore framesAt: (self path: "{id}.etf")]]
     self engine restart
     #("a-good", "z-good") do: [:id | self assert: (self resultOf: id) equals: #(1)]
     bad keysAndValuesDo: [:id :: String :problem :: String |
       self engine await: id
       self assert: ((self suspensionOf: id) includesSubstring: problem)
     ]
-    after := bad keys collect: [:id | File readBinary: (self path: "{id}.etf")]
+    after := bad keys
+      collect: [:id | Result tryDo: [ScratchStore framesAt: (self path: "{id}.etf")]]
     self assert: after printString equals: before printString
     self assert: (self engine core getExecution: "damaged") workflowType equals: "ScriptedWorkflow"
     self assert: (self engine attemptsOf: "damaged") equals: 0
@@ -454,10 +456,10 @@ typed TestCase subclass: ExecutionRecoveryTest
     self given: "wf-1" steps: #() after: #(next)
     self given: "wf-2" steps: #({#sleep, 1}) after: #()
     BlockableStore block: (self path: "wf-1.etf")
-    before := (File readBinary: (self path: "wf-1.etf")) unwrap
+    before := (ScratchStore framesAt: (self path: "wf-1.etf"))
     self engine restart
     self assert: ((self suspensionOf: "wf-1") includesSubstring: "wf-1.etf.new")
-    self assert: (File readBinary: (self path: "wf-1.etf")) unwrap equals: before
+    self assert: (ScratchStore framesAt: (self path: "wf-1.etf")) equals: before
     self assert: (self resultOf: "wf-2") equals: #(nil)
     BlockableStore unblock: (self path: "wf-1.etf")
     self engine restart

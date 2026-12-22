@@ -1,6 +1,10 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
+/// What `admit:process:` answers. `#again` means that an earlier process of the
+/// execution died or suspended it.
+type Admission = #first | #again | #refused
+
 /// What `list:` selects by. An absent key matches every execution.
 type ExecutionFilter = #{?#status => ExecutionStatus, ?#workflowType => String}
 
@@ -85,23 +89,27 @@ typed Server subclass: ExecutionRegistry
   /// The engine stops, so no execution may start from now on. What would start
   /// one raises an `EventStoreError` with reason `{#engineNotRunning}`.
   ///
+  /// It also makes sure that no process of this engine outlives it. The
+  /// supervisor of the executions stops them before the engine is started
+  /// again. If it was killed itself, they still handle what is in their
+  /// mailboxes, and would write beside the processes that take their place. So
+  /// they are killed here.
+  ///
+  /// Nothing does this if the registry is killed at almost the same moment as
+  /// that supervisor. An old process then finds out at its next append that the
+  /// history has a new file, writes nothing to it, and dies. What it has
+  /// acknowledged is in the new file. Only a continue-as-new or a `.cancelled`
+  /// marker of the old process can still take effect: the first is renamed an
+  /// instant after its check, and the second has none.
+  ///
+  /// This is no `terminate:`, because a process that has one outlives the death
+  /// of its supervisor until it is idle. The registry may then be waiting for
+  /// the supervisor of the executions, which waits for processes that wait for
+  /// the registry.
+  ///
   ///   registry stopping
   stopping -> Nil =>
     self.stopping := true
-    nil
-
-  /// Make sure that no process of this engine outlives it.
-  ///
-  /// The supervisor of the executions stops them before the engine is started
-  /// again. If it was killed itself, they still handle what is in their
-  /// mailboxes, and would write beside the processes that take their place.
-  ///
-  /// Nothing does this if the registry is killed at the same moment as that
-  /// supervisor. An old process can then still append what is in its mailbox to
-  /// the history that a new one has taken over, or lose it if it writes just
-  /// before that. Its sender was told that it is recorded. An event that is
-  /// repeated in this way suspends the execution when it is next replayed.
-  terminate: _reason :: Object -> Nil =>
     supervised := (ExecutionSupervisor named: self.executions) match: [
       Result ok: supervisor -> supervisor isAlive;
       Result error: _ -> false
@@ -308,7 +316,7 @@ typed Server subclass: ExecutionRegistry
 
   // === From execution processes ===
 
-  /// An execution's process asks to run. False means it must stop, because
+  /// An execution's process asks to run. `#refused` means it must stop, because
   /// it has crashed too often, and its execution is then suspended; or because
   /// it is not the one that runs the execution; or because the engine stops.
   ///
@@ -324,9 +332,9 @@ typed Server subclass: ExecutionRegistry
   /// purge of its old code, or the new code may have cured the crash, so it is
   /// not counted, unless that happens too often (`ReloadLosses`, SPEC.md §7).
   ///
-  ///   registry admit: "order-123" process: self   // => true
-  admit: workflowId :: String process: process :: ExecutionProcess -> Boolean =>
-    self.stopping ifTrue: [^false]
+  ///   registry admit: "order-123" process: self   // => #first
+  admit: workflowId :: String process: process :: ExecutionProcess -> Admission =>
+    self.stopping ifTrue: [^#refused]
     key := WorkflowId caseKey: workflowId
     entry := self.entries
       at: key
@@ -336,7 +344,7 @@ typed Server subclass: ExecutionRegistry
       nil -> entry record suspended notNil;
       other -> other =/= process and: [other isAlive]
     ]
-    refused ifTrue: [^false]
+    refused ifTrue: [^#refused]
     now := Time monotonic: #millisecond
     recent := entry crashes select: [:at | now - at < self class crashWindow]
     // `launch:` entered the first process itself.
@@ -352,8 +360,9 @@ typed Server subclass: ExecutionRegistry
     self.entries := self.entries at: key put: (entry withCrashes: crashes |> withProcess: process)
     admitted ifFalse: [
       self suspended: workflowId reason: "Its process crashed {crashes size} times within a minute"
+      ^#refused
     ]
-    admitted
+    (died or: [entry ended notNil]) ifTrue: [#again] ifFalse: [#first]
 
   /// An execution's record changed. Sent with `!`, after the change is
   /// stored.
@@ -421,10 +430,26 @@ typed Server subclass: ExecutionRegistry
     self update: record
 
   /// An execution's process stops, and the execution stays open
-  /// (SPEC.md §6.3). Sent with `!`. The crashes so far no longer count, so
-  /// that it can be resumed at once.
+  /// (SPEC.md §6.3). Sent with `!`.
   ///
-  ///   registry suspended: "order-123" reason: "..."!
+  /// A process that outlived its engine may report that too, because a write
+  /// of its own failed. It is ignored unless it is the one admitted last: the
+  /// execution runs in another process, or this registry does not know it.
+  ///
+  ///   registry suspended: "order-123" reason: "..." process: self!
+  suspended: workflowId :: String
+      reason: reason :: String
+      process: process :: ExecutionProcess -> Nil =>
+    entry := self.entries at: (WorkflowId caseKey: workflowId) ifAbsent: [nil]
+    current := entry ifNil: [nil] ifNotNil: [:known :: RegistryEntry | known process]
+    current =:= process ifTrue: [^self suspended: workflowId reason: reason]
+    Logger
+      warning: "exdura: an earlier process of {workflowId} gave up: {reason}"
+      metadata: #{#workflowId => workflowId}
+    nil
+
+  /// Suspend an execution that has no process, or whose process has stopped. The
+  /// crashes so far no longer count, so that it can be resumed at once.
   suspended: workflowId :: String reason: reason :: String -> Nil =>
     key := WorkflowId caseKey: workflowId
     entry := self.entries
@@ -480,7 +505,7 @@ typed Server subclass: ExecutionRegistry
       Result ok: found -> found;
       Result error: _ -> EventStoreError engineNotRunning
     ]
-    launched := supervisor startChild: #{
+    arguments := #{
       #workflowId => record workflowId,
       // Without a class to start, a history that has gone missing suspends its
       // execution, and is not begun again.
@@ -494,6 +519,8 @@ typed Server subclass: ExecutionRegistry
       #pool => self.pool,
       #heartbeatWriteInterval => self.heartbeatWriteInterval
     }
+    // If the supervisor dies meanwhile, this raises.
+    launched := [supervisor startChild: arguments] on: Exception do: [:e | Result error: e]
     launched match: [
       Result ok: process -> [
         key := WorkflowId caseKey: record workflowId

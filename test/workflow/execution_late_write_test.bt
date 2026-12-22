@@ -61,6 +61,13 @@ typed TestCase subclass: ExecutionLateWriteTest
       ]
     self replayed
 
+  /// Suspend a process that has a signal in its mailbox. The signal is a call,
+  /// as from the engine: a cast has no caller to answer, and only crashes it.
+  holdWithSignal: process :: ExecutionProcess -> Nil =>
+    (Erlang erlang) suspend_process: process pid
+    (Erlang erlang) spawn: [Result tryDo: [process signal: "go" payload: #stale]]
+    ScratchCore waitFor: #signal:payload: inMailboxOf: process pid
+
   /// Wait until the body has got as far as its history. A query is answered
   /// only after the history is read.
   replayed -> Nil =>
@@ -209,12 +216,12 @@ typed TestCase subclass: ExecutionLateWriteTest
     self suspendsWith: "event 3 comes after event 1, where event 2 belongs"
 
   suspendsWith: problem :: String -> Nil =>
-    before := (File readBinary: self path) unwrap
+    before := ScratchStore framesAt: self path
     self restartStopped
     record := self engine await: "wf-1"
     self assert: record status equals: #running
     self assert: (record suspended includesSubstring: problem)
-    self assert: (File readBinary: self path) unwrap equals: before
+    self assert: (ScratchStore framesAt: self path) equals: before
 
   restartStopped -> Nil =>
     core := ScratchCore
@@ -227,11 +234,11 @@ typed TestCase subclass: ExecutionLateWriteTest
   // === A take-over that fails ===
   testAHistoryThatCannotBeTakenOverIsLeftAsItIs -> Nil =>
     self waitFor: 1
-    before := (File readBinary: self path) unwrap
+    before := ScratchStore framesAt: self path
     BlockableStore block: self path
     (self engine processOf: "wf-1") kill
     self assert: ((self engine await: "wf-1") suspended includesSubstring: "wf-1.etf.new")
-    self assert: (File readBinary: self path) unwrap equals: before
+    self assert: (ScratchStore framesAt: self path) equals: before
     BlockableStore unblock: self path
     self engine core resume: "wf-1"
     self go: 1
@@ -279,8 +286,7 @@ typed TestCase subclass: ExecutionLateWriteTest
     self waitFor: 2
     old := self engine processOf: "wf-1"
     registry := self engine core registry pid
-    (Erlang erlang) suspend_process: old pid
-    old signal: "go" payload: #stale!
+    self holdWithSignal: old
     supervisor :: Pid := (Erlang erlang) whereis: #executionLateWriteTestExecutions
     supervisor kill
     ScratchCore
@@ -288,6 +294,83 @@ typed TestCase subclass: ExecutionLateWriteTest
       until: [(Result tryDo: [self engine core registry pid =/= registry]) valueOr: false]
     self replayed
     self deny: old isAlive
+    self go: 1
+    self go: 2
+    self endsWithoutTheStaleWrite
+
+  /// Let the process of "wf-1" outlive its engine, with a signal that it has not
+  /// handled: the registry is killed too, so nobody stops it. Answers it once
+  /// another one has the history.
+  outlivedEngine -> ExecutionProcess =>
+    old := self engine processOf: "wf-1"
+    registry := self engine core registry pid
+    self holdWithSignal: old
+    supervisor :: Pid := (Erlang erlang) whereis: #executionLateWriteTestExecutions
+    supervisor kill
+    registry kill
+    ScratchCore
+      waitFor: "another registry"
+      until: [(Result tryDo: [self engine core registry pid =/= registry]) valueOr: false]
+    self replayed
+    self assert: old isAlive
+    old
+
+  /// Let it go on, until it finds out that the history is not its own.
+  goOn: old :: ExecutionProcess -> Nil =>
+    current := self engine processOf: "wf-1"
+    (Erlang erlang) resume_process: old pid
+    ScratchCore waitFor: "the old process to die" until: [old isAlive not]
+    self assert: (self engine core getExecution: "wf-1") suspended equals: nil
+    self assert: (self engine processOf: "wf-1") equals: current
+
+  testAProcessThatOutlivesItsEngineWritesNothing -> Nil =>
+    self waitFor: 2
+    self goOn: self outlivedEngine
+    self go: 1
+    self go: 2
+    self endsWithoutTheStaleWrite
+
+  // The third file can have the size and the inode number of the first.
+  testAProcessThatOutlivesTwoOthersWritesNothing -> Nil =>
+    self waitFor: 2
+    old := self outlivedEngine
+    self replaceProcess
+    self goOn: old
+    self go: 1
+    self go: 2
+    self endsWithoutTheStaleWrite
+
+  // Its append fails, and not because of the new owner. That is no reason to
+  // suspend the execution, which runs in another process.
+  testAnErrorOfAnOldProcessDoesNotSuspend -> Nil =>
+    self waitFor: 2
+    old := self outlivedEngine
+    BlockableStore fail: self path with: #eio
+    self goOn: old
+    (File delete: "{self path}.fail") unwrap
+    self
+      assert: (ScratchStore reasonFrom: [self engine core resume: "wf-1"])
+      equals: {#notSuspended, "wf-1"}
+    self go: 1
+    self go: 2
+    self endsWithoutTheStaleWrite
+
+  // Its first event could not be stored, and the engine that started it is gone.
+  testAnErrorOfAnUnknownExecutionLeavesNothing -> Nil =>
+    self waitFor: 1
+    process := self engine processOf: "wf-1"
+    self engine core registry suspended: "wf-2" reason: "enoent" process: process
+    {reason, "wf-3"} := ScratchStore reasonFrom: [self engine core getExecution: "wf-3"]
+    self
+      assert: (ScratchStore reasonFrom: [self engine core getExecution: "wf-2"])
+      equals: {reason, "wf-2"}
+
+  // === What a killed process leaves ===
+  testTheNextProcessDeletesTheLeftovers -> Nil =>
+    self waitFor: 2
+    (File writeAll: "{self path}.7.new" contents: "x") unwrap
+    self replaceProcess
+    self deny: (File exists: "{self path}.7.new")
     self go: 1
     self go: 2
     self endsWithoutTheStaleWrite
