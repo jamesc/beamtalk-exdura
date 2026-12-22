@@ -1,0 +1,32 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+typed TestCase subclass: KeptActivityTest
+
+  kept: token :: Reference -> KeptActivity =>
+    // Only the token matters. A ReplyTo cannot be made outside a call.
+    @expect all
+    step := ActivityStep new: #{#commandId => 2, #token => token}
+    KeptActivity step: step reports: #()
+
+  testItKnowsItsAttempt -> Nil =>
+    token := Reference new
+    self assert: ((self kept: token) isAbout: token)
+    self deny: ((self kept: token) isAbout: Reference new)
+
+  testReportsKeepTheirOrder -> Nil =>
+    token := Reference new
+    kept := (self kept: token) report: #activityHeartbeat: with: #(token)
+      |> report: #activityCompleted:result: with: #(token, 7)
+    self
+      assert: kept reports
+      equals: #({#activityHeartbeat:, #(token)}, {#activityCompleted:result:, #(token, 7)})
+
+  testAReportReplacesAnEarlierOneOfItsKind -> Nil =>
+    token := Reference new
+    kept := (self kept: token) report: #activityHeartbeat:details: with: #(token, 1)
+      |> report: #heartbeatDue: with: #(token)
+      |> report: #activityHeartbeat:details: with: #(token, 2)
+    self
+      assert: kept reports
+      equals: #({#activityHeartbeat:details:, #(token, 2)}, {#heartbeatDue:, #(token)})

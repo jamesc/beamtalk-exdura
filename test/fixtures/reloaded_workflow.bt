@@ -1,0 +1,74 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A workflow for tests that reload code while it runs. Its input is
+/// `#{#table => name, #mode => mode, #key => key}`.
+///
+/// It runs the activity `ReloadedActivity note:`, does what the mode says, and
+/// runs `note:` again. It answers `{n, what the mode answered}`, where the
+/// signal "add" adds to `n`. The query "state" answers "new", then "noted" once
+/// the first activity is done.
+///
+/// The modes: `#wait` for the signal "end"; `#condition`, until `n` is 3;
+/// `#compute`, hold in `ReloadedParts`; `#own`, hold in this class; `#sleep`;
+/// `#block`, take a block, wait for "end", and use the block; `#half`, handle
+/// the signal "half" with `ReloadedParts handlerAround:in:`, and wait for "end";
+/// `{#activity, selector, options}`, run that method of `ReloadedActivity`.
+///
+/// Each start of the body is counted under `{#runs, key}`, and waits while
+/// `{#gate, key}` is true.
+///
+/// ## Examples
+/// ```beamtalk
+/// core
+///   start: ReloadedWorkflow
+///   id: "wf-1"
+///   args: #(#{#table => #my_table, #mode => #wait, #key => "a"})
+/// ```
+Workflow subclass: ReloadedWorkflow
+
+  class registerQueries: ctx :: WorkflowContext -> Nil =>
+    ReloadedParts registerQueries: ctx
+
+  class run: input :: Object ctx: ctx :: WorkflowContext -> Object =>
+    script :: Dictionary := input
+    table :: Symbol := script at: #table
+    key :: String := script at: #key
+    GateActivity count: {#runs, key} in: table by: 1
+    gates := Ets named: table
+    [(gates at: {#gate, key} ifAbsent: [false])] whileTrue: [Timer sleep: 2]
+    ReloadedParts listen: ctx
+    ctx runActivity: ReloadedActivity method: #note: with: #(table, key)
+    ctx setState: #stage to: "noted"
+    answer := self do: (script at: #mode) key: key table: table ctx: ctx
+    ctx runActivity: ReloadedActivity method: #note: with: #(table, "{key} end")
+    {ctx getVar: #n, answer}
+
+  class do: mode :: Object
+      key: key :: String
+      table: table :: Symbol
+      ctx: ctx :: Dynamic -> Object =>
+    mode match: [
+      #wait -> ctx waitForSignal: "end" timeout: #infinity;
+      #condition -> ctx waitForCondition: (ReloadedParts reaches: 3) timeout: 600000;
+      #compute -> ReloadedParts hold: key in: table;
+      #own -> self hold: key in: table;
+      #sleep -> ctx sleep: 400;
+      #block -> [
+        double := ReloadedParts doubler
+        ctx waitForSignal: "end" timeout: #infinity
+        double value: 21
+      ] value;
+      #half -> [
+        ctx onSignal: "half" do: (ReloadedParts handlerAround: GatedBlocks doubler in: table)
+        ctx waitForSignal: "end" timeout: #infinity
+      ] value;
+      {#activity, selector, options} ->
+        ctx runActivity: ReloadedActivity method: selector with: #(table, key) options: options
+    ]
+
+  class hold: key :: String in: tableName :: Symbol -> Symbol =>
+    table := Ets named: tableName
+    GateActivity count: {#holding, key} in: tableName by: 1
+    [(table at: {#released, key} ifAbsent: [false])] whileFalse: [Timer sleep: 2]
+    #held

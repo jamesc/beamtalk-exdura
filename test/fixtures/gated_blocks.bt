@@ -1,0 +1,14 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Supplies a block that is used inside a block of `ReloadedParts`, so that a
+/// test can take the code of the inner one only.
+///
+/// ## Examples
+/// ```beamtalk
+/// GatedBlocks doubler value: 2   // => 4
+/// ```
+typed Object subclass: GatedBlocks
+
+  /// A block that doubles a number.
+  class doubler -> Block => [:number :: Integer | number * 2]

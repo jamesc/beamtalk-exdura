@@ -138,6 +138,45 @@ ctx
   meanwhile, the activity is not run again. An activity without a `#heartbeatTimeout` is
   killed at once, and so is any activity of a child that its parent terminates.
 
+## Reloading code
+
+On the new engine, you can reload any class while workflows run, as often as you like. The
+runtime keeps two versions of a class. The second reload kills the processes that still run the
+oldest one, and takes the code of its blocks. The engine notices that and goes on:
+
+- **A workflow** that loses its code is replayed from its history with the new code. This is not
+  a crash, and it writes nothing to the history. Steps that were recorded do not run again. A
+  signal that comes meanwhile is recorded as ever, and a query waits until the replay is as far
+  as the workflow was. If the new code does not fit the history, the execution is suspended, as
+  after a restart.
+- **The activity that a workflow waits for** goes on running when only the workflow is reloaded.
+- **A running activity** goes on through the first reload of its class, or of a helper that it is
+  in. The second one kills it. The attempt is then lost, as when the node dies, and has not
+  failed: it runs again from the start with the new code, under the same number, and uses no
+  retry. So an activity must be safe to run twice (it must be anyway). One that sends heartbeats
+  can go on from `Activity lastHeartbeatDetails`, which has the last details it sent. One that
+  was already asked to cancel does not run again.
+- **A query of a closed execution** raises `{#queryStateNotAvailable, workflowId}` once its
+  handler's code is gone.
+
+Limits:
+
+- A workflow or activity that catches every error also catches the `{badfun, ...}` error of a
+  block without code, and the engine does not see it.
+- The engine takes a kill for the work of a reload if a class was loaded since the attempt
+  began. An activity that something else killed after a load gets one more run.
+- A new version of a native Erlang module does not count as a load, so what it kills has failed.
+- A process that waits in `core resultOf:` is killed if `ExduraCore` itself is reloaded twice.
+  The execution goes on, and another process can ask again.
+- A REPL may refuse to reload a changed `ExecutionProcess`, the engine's largest class, with
+  "The edit was killed, most likely for using more memory than an install may". Nothing is lost,
+  and the old code goes on. Until beamtalk compiles large classes in less memory, raise its limit
+  of 512 MB and reload again:
+
+  ```beamtalk
+  (Erlang application) set_env: #beamtalk_workspace with: #install_job_max_heap_mb with: 2048
+  ```
+
 ## Try it in the REPL
 
 ```bash

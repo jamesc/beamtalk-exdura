@@ -29,5 +29,10 @@ typed Object subclass: WorkflowBody
     ]
     outcome isOk
       ifTrue: [execution bodyReturned: outcome value!]
-      ifFalse: [execution bodyFailed: outcome error message!]
+      ifFalse: [
+        e := outcome error
+        (LoadedCode isMissingFor: e)
+          ifTrue: [execution bodyLostCode: e message!]
+          ifFalse: [execution bodyFailed: e message!]
+      ]
     nil

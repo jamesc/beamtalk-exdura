@@ -1,0 +1,189 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Reloading classes while executions run (SPEC.md §7). The runtime keeps two
+/// versions of a class, so the second reload kills what still runs the first,
+/// and takes the code of the blocks it made.
+///
+/// `Reloader` says how its reloads differ from `aClass reload`.
+typed TestCase subclass: ExecutionHotReloadTest
+  field: bench :: EngineBench | Nil = nil
+
+  // A load can be noticed by every engine on the node.
+  class serial -> Boolean => true
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "executionHotReload{System uniqueId}"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  table -> Ets => Ets named: self engine table
+
+  // === Helpers ===
+
+  /// Start a `ReloadedWorkflow`, and wait until its first activity is done and
+  /// it is in the step of `mode`.
+  start: id :: String mode: mode :: Object -> Nil =>
+    self engine core
+      start: ReloadedWorkflow
+      id: id
+      args: #(#{#table => self engine table, #mode => mode, #key => id})
+    ScratchCore waitFor: "{id} to be noted" until: [(self stateOf: id) =:= "noted"]
+    held := mode match: [
+      {#activity, _, _} -> true;
+      #compute -> true;
+      #own -> true;
+      _ -> false
+    ]
+    held ifTrue: [self engine awaitEntry: {#holding, id}]
+    nil
+
+  stateOf: id :: String -> Dynamic => self engine core query: id name: "state"
+
+  signal: id :: String name: name :: String -> Nil =>
+    self engine core signal: id name: name payload: 1
+
+  count: key :: Object -> Integer =>
+    count :: Integer := self table at: key ifAbsent: [0]
+    count
+
+  resultOf: id :: String -> Object =>
+    record := self engine await: id
+    self assert: record suspended equals: nil
+    self assert: record error equals: nil
+    self assert: record status equals: #completed
+    record result
+
+  /// No step ran twice, no failure is recorded, and the history replays to
+  /// the same end.
+  assertClean: id :: String -> Nil =>
+    self assert: (self count: {#noted, id}) equals: 1
+    self assert: (self count: {#noted, "{id} end"}) equals: 1
+    types := self engine typesOf: id
+    #(#ActivityFailed, #ActivityAttemptFailed, #ActivityTimedOut, #WorkflowFailed)
+      do: [:type | self deny: (types includes: type)]
+    self assert: (self engine replayedOutcomeOf: id) equals: (self engine outcomeOf: id)
+
+  /// Every kind of thing an execution can be doing, by workflow id.
+  modes -> Dictionary =>
+    #{
+      "wait" => #wait,
+      "condition" => #condition,
+      "compute" => #compute,
+      "own" => #own,
+      "sleep" => #sleep,
+      "work" => {#activity, #work:, #{}},
+      "parts" => {#activity, #workInParts:, #{}},
+      "beat" => {#activity, #beat:, #{#heartbeatTimeout => 5000}}
+    }
+
+  /// Load `count` versions of a class 50 ms apart while an execution of every
+  /// mode runs. After each, every execution gets a signal and a query.
+  check: aClass :: Class loads: count :: Integer -> Nil =>
+    self checkAll: #(aClass) loads: count
+
+  checkAll: classes :: List loads: count :: Integer -> Nil =>
+    self check: (classes collect: [:aClass :: Class | Reloader versions: count of: aClass])
+
+  /// Load versions of some classes, given as one list for each class.
+  check: versions :: List -> Nil =>
+    modes := self modes
+    ids :: List(String) := modes keys
+    ids do: [:id | self start: id mode: (modes at: id)]
+    versions do: [:list :: List |
+      list do: [:version :: List |
+        Reloader load: #(version) every: 0
+        #("wait", "own", "work", "beat") do: [:id |
+          self signal: id name: "add"
+          self assert: (self stateOf: id) equals: "noted"
+        ]
+        Timer sleep: 50
+      ]
+    ]
+    3 timesRepeat: [self signal: "condition" name: "add"]
+    self signal: "wait" name: "end"
+    ids do: [:id | self engine release: id]
+    added := versions inject: 0 into: [:sum :: Integer :list :: List | sum + list size]
+    self assert: (self resultOf: "wait") equals: {added, 1}
+    self assert: (self resultOf: "condition") equals: {3, nil}
+    self assert: (self resultOf: "compute") equals: {0, #held}
+    self assert: (self resultOf: "own") equals: {added, #held}
+    self assert: (self resultOf: "sleep") equals: {0, nil}
+    self assert: (self resultOf: "work") equals: {added, #worked}
+    self assert: (self resultOf: "parts") equals: {0, #worked}
+    self assert: (self resultOf: "beat") equals: {added, #worked}
+    // One body is replaced at most once for each load.
+    ids do: [:id | self assert: (self count: {#runs, id}) <= (added + 1)]
+    ids do: [:id | self assertClean: id]
+    nil
+
+  // === Each class, with everything running ===
+  testTheWorkflowTwice -> Nil => self check: ReloadedWorkflow loads: 2
+
+  testTheWorkflowTenTimes -> Nil => self check: ReloadedWorkflow loads: 10
+
+  testTheActivityTwice -> Nil => self check: ReloadedActivity loads: 2
+
+  testTheActivityTenTimes -> Nil => self check: ReloadedActivity loads: 10
+
+  // It supplies the handlers and the condition, and is on the stack of a body
+  // and of an activity.
+  testAHelperTwice -> Nil => self check: ReloadedParts loads: 2
+
+  testAHelperTenTimes -> Nil => self check: ReloadedParts loads: 10
+
+  testTheClassesOfAnExecutionTwice -> Nil =>
+    self
+      checkAll: #(
+        WorkflowBody,
+        LoadedCode,
+        QueryState,
+        SignalInbox,
+        WaitStep,
+        TimerStep,
+        ActivityStep,
+        ExecutionRecord
+      )
+      loads: 2
+
+  testTheClassesOfTheEngineTwice -> Nil =>
+    self
+      checkAll: #(
+        ExduraCore,
+        ExecutionRegistry,
+        RegistryEntry,
+        ExecutionSupervisor,
+        HistoryStore,
+        DurableFile,
+        EventFrame,
+        ExduraEvent,
+        ActorSnapshot
+      )
+      loads: 2
+
+  testTheClassesOfActivitiesTwice -> Nil =>
+    self
+      checkAll: #(
+        ActivityPool,
+        ActivityTask,
+        ActivityTaskSupervisor,
+        ActivityDispatch,
+        ActivityOptions,
+        ActivityOutcome,
+        RunningActivity,
+        Activity,
+        Workflow
+      )
+      loads: 2
+
+  testTheProcessClassesTenTimes -> Nil =>
+    self check: (#(ExecutionProcess, ExecutionContext, ActivityTask)
+      collect: [:aClass :: Class | Reloader turns: 10 of: aClass]
+    )

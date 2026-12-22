@@ -36,6 +36,15 @@ typed Activity subclass: GateActivity
     attempt <= failures ifTrue: [self error: "attempt {attempt} failed"]
     attempt
 
+  /// Wait in the calling process until the test puts `{#released, key}`.
+  ///
+  ///   GateActivity hold: "a" in: #my_table
+  class hold: key :: String in: tableName :: Symbol -> Nil =>
+    table := Ets named: tableName
+    self count: {#holding, key} in: tableName by: 1
+    [(table at: {#released, key} ifAbsent: [false])] whileFalse: [Timer sleep: 2]
+    nil
+
   /// Kill the calling process, so that nothing in it can catch the error.
   ///
   ///   GateActivity die: #()

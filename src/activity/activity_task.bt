@@ -47,7 +47,10 @@ typed Actor subclass: ActivityTask
       ifTrue: [job owner activityCompleted: job token result: outcome value!]
       ifFalse: [
         e := outcome error
-        job owner activityFailed: job token error: e message errorClass: e class name asString!
+        errorClass := e class name asString
+        (LoadedCode isMissingFor: e)
+          ifTrue: [job owner activityLostCode: job token error: e message errorClass: errorClass!]
+          ifFalse: [job owner activityFailed: job token error: e message errorClass: errorClass!]
       ]
     self stopWith: #normal
     nil
