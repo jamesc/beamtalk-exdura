@@ -3,7 +3,8 @@
 /// A workflow may answer any Beamtalk value, and JSON has no form for a tuple,
 /// a block, a process or a `Binary` that is not UTF-8. `Json generate:` raises
 /// for them, wherever they stand. Here such a value, or a dictionary's key, is
-/// replaced by its `printString`, and everything around it stays as it is.
+/// replaced by its `printString`, and everything around it stays as it is. If two
+/// keys of a dictionary are then the same text, one of the two entries is lost.
 ///
 /// ## Examples
 /// ```beamtalk

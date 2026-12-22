@@ -187,7 +187,7 @@ An error is `{"error": "..."}` with one of these codes:
 | 404 | there is no such workflow or query |
 | 409 | the state does not allow it: the id is taken, the workflow is closed, suspended, or (for `resume`) not suspended, or a closed workflow has no query state any more |
 | 503 | the engine is starting again; nothing was done, so send the request again |
-| 500 | anything else, also when the engine cannot say whether a request was recorded |
+| 500 | anything else, also when the engine cannot say whether a request was recorded. An unexpected error says only "internal error"; its message is in the log |
 
 ## Reloading code
 

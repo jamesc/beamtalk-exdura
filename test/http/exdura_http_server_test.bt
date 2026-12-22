@@ -296,6 +296,16 @@ TestCase subclass: ExduraHttpServerTest
     self
       assert: (told value: [EventStoreError signal: "/data/x" reason: {#io, "/data/x", #enospc}])
       equals: "internal error"
+    // A reason that nobody has decided about.
+    self
+      assert: (told
+        value: [EventStoreError signal: "/data/x" reason: {#wrongFormat, "/data/x", nil}]
+      )
+      equals: "internal error"
+    #({#engineNotRunning}, {#outcomeUnknown, "a"}, {#notRunning, "a"}, {#unknownQuery, "a", "q"})
+      do: [:reason |
+        self assert: (told value: [EventStoreError signal: "told" reason: reason]) equals: "told"
+      ]
     self
       assert: (told value: [EventStoreError signal: "it failed" reason: {#queryFailed, "a", "q"}])
       equals: "it failed"

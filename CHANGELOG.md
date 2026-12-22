@@ -53,6 +53,7 @@ lists every difference in behaviour.
 - HTTP: an unknown `?status=` is a 400, where it listed everything.
 - HTTP: a value that JSON has no form for, such as a tuple, is written as the text that it prints
   as. It made the whole answer a 500.
+- HTTP: an unexpected error is a 500 with "internal error", and its message is in the log.
 - `ExduraWorker start:` keeps the `#workflows` that are given inside `#http`.
 - Removed: `WorkflowEngine`, `EventStore`, `WorkflowExecution`, `ActivityWorkerPool`,
   `TimerManager`, the replay snapshots, and `setSupervisor:`, `setHttpServer:`,

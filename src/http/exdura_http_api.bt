@@ -89,8 +89,8 @@ typed Value subclass: ExduraHttpApi
     )
 
   /// The answer for an error of a request. A caller is told what an
-  /// `EventStoreError` says. Any other error, and one of a file, is logged, and
-  /// the caller only learns that there was one.
+  /// `EventStoreError` says if its reason is one that a caller can act on. Any
+  /// other error is logged, and the caller only learns that there was one.
   ///
   ///   api responseFor: anEventStoreError   // => an HTTPResponse, 404
   responseFor: error :: Error -> HTTPResponse =>
@@ -104,8 +104,9 @@ typed Value subclass: ExduraHttpApi
   isForCaller: error :: Error -> Boolean =>
     error match: [
       problem :: EventStoreError -> problem reason match: [
-        {#io, _, _} -> false;
-        _ -> true
+        {#outcomeUnknown, _} -> true;
+        {#queryFailed, _, _} -> true;
+        reason -> (self statusForReason: reason) < 500 or: [reason =:= {#engineNotRunning}]
       ];
       _ -> false
     ]
