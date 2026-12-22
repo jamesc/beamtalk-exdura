@@ -14,13 +14,16 @@ Define a workflow and its activities:
 /// Activities are stateless — class methods that do real work.
 Activity subclass: OrderActivities
 
+  // The arguments arrive as a list, here with the order in it.
   class reserveInventory: args =>
+    order := args first
     // Call external inventory service...
-    #{#status => "reserved", #itemId => (args at: #itemId)}
+    #{#status => "reserved", #itemId => (order at: #itemId)}
 
   class chargePayment: args =>
+    order := args first
     // Call payment gateway...
-    #{#status => "charged", #amount => (args at: #amount)}
+    #{#status => "charged", #amount => (order at: #amount)}
 ```
 
 ```beamtalk
@@ -62,6 +65,9 @@ result := handle result: 5000
 //     #payment => #{#status => "charged", ...}}
 ```
 
+`client destroy` stops the engine and keeps the data directory. The next `connect:` on that
+directory goes on with the workflows that have not ended.
+
 The full event history is persisted automatically:
 
 ```
@@ -79,7 +85,8 @@ If the process crashes after step 3, the engine replays events 1-3 (skipping the
 
 - **Durable execution** — workflows survive crashes via event-sourced replay
 - **Activity retry** — exponential backoff with configurable retry policies
-- **Supervised worker pool** — activities run in isolated, supervised processes
+- **Activity pool** — activities run in processes of their own, 10 at once unless you set
+  `#maxConcurrentActivities`; the others wait for a place
 - **Signals** — send data to running workflows; a signal sent before the workflow waits is kept
 - **Queries** — read workflow state without affecting execution
 - **Timers** — durable sleep that reconstructs remaining time on replay
@@ -87,7 +94,9 @@ If the process crashes after step 3, the engine replays events 1-3 (skipping the
 - **Continue-as-new** — reset event history for long-running workflows
 - **Versioning** — safe code changes for in-flight workflows
 - **Cancellation** — propagates through child workflows with cleanup hooks
-- **File persistence** — append-only ETF event logs survive node restarts
+- **File persistence** — each event is on disk before the step it records counts, and workflows
+  go on after a node restart
+- **HTTP API** — start, look at, signal, query, cancel and resume workflows as JSON
 
 ## Activity heartbeats
 
@@ -136,6 +145,47 @@ ctx
   retry. `#startToCloseTimeout` still applies. If the node or the workflow's process dies
   meanwhile, the activity is not run again. An activity without a `#heartbeatTimeout` is
   killed at once, and so is any activity of a child that its parent terminates.
+
+## HTTP API
+
+Name a port and the workflows that a request may start:
+
+```beamtalk
+client := ExduraClient connect: #{
+  #dataDir => "data",
+  #http => #{#port => 4100, #workflows => #(DoubleWorkflow)}
+}
+```
+
+```bash
+curl -X POST localhost:4100/api/v1/workflows \
+  -d '{"workflowType": "DoubleWorkflow", "id": "double-1", "args": [5]}'
+curl localhost:4100/api/v1/workflows/double-1
+```
+
+| Request | Does |
+|---|---|
+| `POST /api/v1/workflows` | start |
+| `GET /api/v1/workflows` | list (`?status=`, `?workflowType=`) |
+| `GET /api/v1/workflows/:id` | status |
+| `GET /api/v1/workflows/:id/history` | event history |
+| `POST /api/v1/workflows/:id/signal/:name` | signal; the body is the payload |
+| `GET /api/v1/workflows/:id/query/:name` | query |
+| `POST /api/v1/workflows/:id/cancel` | cancel |
+| `POST /api/v1/workflows/:id/resume` | replay a suspended workflow with the current code |
+
+The arguments of a workflow that is started here are decoded JSON, so the keys of an object are
+strings, not symbols. `:id` and `:name` are percent-encoded. Send the `#` in the id of a child workflow as `%23`.
+
+An error is `{"error": "..."}` with one of these codes:
+
+| Code | Reason |
+|---|---|
+| 400 | the body, the path, the workflow id or the `?status=` is not valid |
+| 404 | there is no such workflow or query |
+| 409 | the state does not allow it: the id is taken, the workflow is closed, suspended, or (for `resume`) not suspended, or a closed workflow has no query state any more |
+| 503 | the engine is starting again; nothing was done, so send the request again |
+| 500 | anything else, also when the engine cannot say whether a request was recorded |
 
 ## Reloading code
 
@@ -193,7 +243,7 @@ beamtalk repl
 // Load the example workflows (src/ is auto-loaded)
 :load "examples/"
 
-// Boot the engine and run a workflow
+// Boot the engine and run a workflow. An id is used once, so the next one is "demo-2".
 client := ExduraClient connect: #{}
 
 handle := client
@@ -238,13 +288,14 @@ src/              Library source — engine, actors, data model
 test/             BUnit test suites
 test/fixtures/    Test-only workflows and activities
 SPEC.md           Full specification
+CHANGELOG.md      What changed in each version
 AGENTS.md         Agent development guide
 ```
 
 ## Spec
 
-[SPEC.md](SPEC.md) is the contract for v0.3.0, the engine rewrite tracked in
-[BT-6645](https://linear.app/beamtalk/issue/BT-6645).
+[SPEC.md](SPEC.md) is the contract for v0.3.0. [CHANGELOG.md](CHANGELOG.md) says what to
+change in code written for v0.2.0.
 
 - SPEC.md §12 lists every difference from v0.2.0. v0.3.0 does not read v0.2.0 data:
   `connect:` refuses the directory. Let your workflows finish on v0.2.0, then use a new
