@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Continue-as-new on the v0.3.0 engine (SPEC.md §4.9, §9).
+/// Continue-as-new (SPEC.md §4.9, §9).
 ///
 /// The tests of the swap write the files that a crash at one moment leaves,
 /// and have the engine run the execution from them.
@@ -130,7 +130,7 @@ typed TestCase subclass: ExecutionContinueTest
     self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted, #WorkflowCompleted)
 
   testArgumentsThatAreNoListRaise -> Nil =>
-    ctx := ExecutionContext execution: (self idle: "wf-2")
+    ctx := WorkflowContext execution: (self idle: "wf-2")
     self should: [ctx perform: #continueAsNew: withArguments: #("next")] raise: #user_error
     self assert: (ctx continueAsNew: #("next")) args equals: #("next")
 

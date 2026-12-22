@@ -197,6 +197,6 @@ typed TestCase subclass: ExecutionHotReloadTest
       loads: 2
 
   testTheProcessClassesTenTimes -> Nil =>
-    self check: (#(ExecutionProcess, ExecutionContext, ActivityTask)
+    self check: (#(ExecutionProcess, WorkflowContext, ActivityTask)
       collect: [:aClass :: Class | Reloader turns: 10 of: aClass]
     )

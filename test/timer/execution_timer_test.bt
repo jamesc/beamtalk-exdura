@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Durable timers on the v0.3.0 engine (SPEC.md §4.4, §6.2).
+/// Durable timers (SPEC.md §4.4, §6.2).
 typed TestCase subclass: ExecutionTimerTest
   field: bench :: EngineBench | Nil = nil
 
@@ -63,7 +63,6 @@ typed TestCase subclass: ExecutionTimerTest
       after: #(self started: 3600000 fireAt: fireAt)
     self assert: Time nowMs >= fireAt
 
-  // Replayed out of step in v0.2.0; see ReplayPinTest.
   testASignalDuringATimerReplaysCleanly -> Nil =>
     self engine run: "wf-1" steps: #({#sleep, 300}, {#activity, "a"})
     self engine await: "wf-1" event: #TimerStarted

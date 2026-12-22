@@ -47,33 +47,66 @@ typed Object subclass: LoadedCode
 
   /// Something in the class `className`, started when `versionOf:` it was
   /// `version`, was lost. If the class is just being loaded, wait until the new
-  /// version is there, but no longer than half a second.
+  /// version is there.
   ///
   /// The oldest version is purged first. The new one becomes current only when
   /// it has registered its class. What starts again in between runs the version
   /// that the next load purges. After this it lives through the next load.
   ///
   /// It blocks the caller, so an execution handles nothing else meanwhile. That
-  /// is as long as a class takes to register, mostly a few milliseconds. The
-  /// whole half second passes only if someone else purged the old version.
-  ///
-  /// The standard library has nothing for this. The code server purges while it
-  /// handles a call, so once it answers, a purge has ended. From then until the
-  /// new version is current, there is no old version.
+  /// is as long as a class takes to register, mostly a few milliseconds. After 5
+  /// seconds it logs a warning and answers all the same. At worst, the next load
+  /// then takes what starts again once more.
   ///
   ///   LoadedCode settle: "OrderActivities" since: version
   class settle: className :: String | Nil since: version :: Object | Nil -> Nil =>
+    self settle: className since: version within: 5000
+
+  /// Like `settle:since:`, with a limit in milliseconds.
+  ///
+  ///   LoadedCode settle: "OrderActivities" since: version within: 5000
+  class settle: className :: String | Nil
+      since: version :: Object | Nil
+      within: limit :: Integer -> Nil =>
     current := self versionOf: className
     (version isNil or: [current isNil or: [current =:= version]]) ifTrue: [^nil]
     module := (self moduleOf: className) ifNil: [^nil]
-    (Erlang code) get_path
-    deadline := (Time monotonic: #millisecond) + 500
-    [
-      ((Erlang erlang) check_old_code: module) =:= false
-        and: [(Time monotonic: #millisecond) < deadline]
+    (self awaitLoadOf: module within: limit) ifFalse: [
+      Logger
+        warning: "exdura: class {className} was not loaded within {limit} ms, so what it lost starts again without waiting"
+        metadata: #{#className => className}
     ]
-      whileTrue: [Timer sleep: 1]
     nil
+
+  /// Wait until no load of `module` is under way, but no longer than `limit`
+  /// milliseconds. Answers whether it is so. Only for `settle:since:` and tests.
+  ///
+  /// The standard library has nothing for this, and `ClassLoaded` is announced
+  /// before the new version is current. `code:ensure_loaded/1` does not wait if
+  /// there is an older version. So this sends the code server the request that
+  /// function is made of, which it answers after a load of that module. It
+  /// purges and begins a load in one step, so it cannot answer in between.
+  ///
+  ///   LoadedCode awaitLoadOf: module within: 5000   // => true
+  class awaitLoadOf: module :: Symbol within: limit :: Integer -> Boolean =>
+    self askCodeServer: {#get_object_code_for_loading, module} within: limit
+
+  /// Send the code server a request, and wait until it has answered. Answers
+  /// false if it has not within `limit` milliseconds.
+  ///
+  /// The request is internal to Erlang/OTP. One that another release does not
+  /// know is never answered, so a process of its own asks. The answer does not
+  /// matter: if the module was deleted, the code server expects the asker to
+  /// load it, and gives that up when the asker ends.
+  ///
+  ///   LoadedCode askCodeServer: {#no_such_request} within: 20   // => false
+  class askCodeServer: request :: Tuple within: limit :: Integer -> Boolean =>
+    asker := (Erlang erlang) spawn: #code_server with: #call with: #(request)
+    // For when the caller is killed while it waits.
+    (Erlang timer) kill_after: 2 * limit with: asker
+    answered := PredecessorWatch await: asker within: limit
+    answered ifFalse: [asker kill]
+    answered
 
   /// A value that differs between the versions of a class, or nil if there is no
   /// such class. Loading the same code again does not change it.

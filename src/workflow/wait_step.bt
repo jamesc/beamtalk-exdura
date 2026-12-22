@@ -5,7 +5,7 @@
 type WaitKind = #signal | #condition | #child
 
 /// The `waitForSignal:timeout:` (`kind` is `#signal`),
-/// `waitForCondition:timeout:` (`#condition`) or `ChildExecutionHandle
+/// `waitForCondition:timeout:` (`#condition`) or `ChildWorkflowHandle
 /// result` (`#child`) an execution is parked in (SPEC.md §4.5, §4.7).
 ///
 /// A wait without a deadline is not recorded, so its `commandId` and

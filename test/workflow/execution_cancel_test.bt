@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Cancellation on the v0.3.0 engine (SPEC.md §4.8, §5.2). A cancelled
+/// Cancellation (SPEC.md §4.8, §5.2). A cancelled
 /// execution answers no result, so the tests read how far a body came from
 /// its history. Each one that lets a body end also replays the history.
 typed TestCase subclass: ExecutionCancelTest

@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Replay, crashes and suspension on the v0.3.0 engine (SPEC.md §6, §7).
+/// Replay, crashes and suspension (SPEC.md §6, §7).
 ///
 /// A test that needs a history from an earlier run writes it to disk, and
 /// then has the engine run the execution from it.

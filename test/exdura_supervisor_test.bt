@@ -79,9 +79,15 @@ typed TestCase subclass: ExduraSupervisorTest
       equals: 20
 
   testTheLimitOfActivitiesReachesThePool -> Nil =>
-    client := self worker: #{#maxConcurrentActivities => 25}
+    self assert: (self limitOf: (self worker: #{#maxConcurrentActivities => 25})) equals: 25
+
+  testTenActivitiesRunAtOnceByDefault -> Nil =>
+    self assert: (self limitOf: (self worker: #{})) equals: 10
+
+  limitOf: client :: ExduraClient -> Integer =>
     pool := (ActivityPool named: (client engine nameOf: "Pool")) unwrap
-    self assert: (pool fieldAt: #limit) equals: 25
+    limit :: Integer := pool fieldAt: #limit
+    limit
 
   // `beamtalk run .` starts the supervisor in this way, on the directory "data".
   testASupervisorInAnotherTree -> Nil =>

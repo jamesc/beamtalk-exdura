@@ -1,8 +1,8 @@
 /// Sentinel value returned by WorkflowContext continueAsNew: to signal
 /// that the workflow should restart with fresh history and new args.
 ///
-/// The WorkflowRunner checks the result of run:ctx: for this type and
-/// delegates to the engine to create a new execution.
+/// The engine checks the result of run:ctx: for this type, and then goes on
+/// with a new run.
 ///
 /// ## Examples
 /// ```beamtalk

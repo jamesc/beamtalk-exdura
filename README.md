@@ -246,9 +246,7 @@ AGENTS.md         Agent development guide
 [SPEC.md](SPEC.md) is the contract for v0.3.0, the engine rewrite tracked in
 [BT-6645](https://linear.app/beamtalk/issue/BT-6645).
 
-- `ExduraClient`, `ExduraWorker`, `ExduraSupervisor` and the HTTP server use the new engine,
-  `ExduraCore`. The v0.2.0 engine is still in the source, unused, until it is deleted.
-- SPEC.md §12 lists every difference from v0.2.0. The new engine does not read v0.2.0 data:
+- SPEC.md §12 lists every difference from v0.2.0. v0.3.0 does not read v0.2.0 data:
   `connect:` refuses the directory. Let your workflows finish on v0.2.0, then use a new
   directory.
 - One engine at a time can use a data directory. A second one does not start, and the error

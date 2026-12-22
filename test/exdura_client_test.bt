@@ -175,9 +175,13 @@ typed TestCase subclass: ExduraClientTest
     self
       assert: (self connected eventStore readEvents: "wf-1" fromSeq: 5)
       equals: (all drop: 4)
+    self
+      assert: (self connected eventStore readEvents: "wf-1" fromSeq: 7)
+      equals: #()
 
   // === list: returns filtered executions ===
   testListReturnsAllExecutions -> Nil =>
+    self assert: (self connected list: #{}) equals: #()
     (self start: PassthroughWorkflow id: "client-list-1" args: #("a")) result
     (self start: PassthroughWorkflow id: "client-list-2" args: #("b")) result
     self

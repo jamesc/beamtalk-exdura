@@ -98,6 +98,25 @@ typed TestCase subclass: ActivityPoolTest
     self assert: (self await: "wf-3") result equals: 8
     self assert: (self.core getExecution: "wf-2") status equals: #running
 
+  testAnActivityGivesItsPlaceBackHoweverItEnds -> Nil =>
+    #(
+      {#doubleIt:, #(4), #{}, #completed},
+      {#crashIt:, #("boom"), #{}, #failed},
+      {#crashIt:, #("boom"), #{#startToCloseTimeout => 60000}, #failed},
+      {#slowIt:, #(60000), #{#startToCloseTimeout => 20}, #failed}
+    )
+      do: [:case |
+        {selector, args, options, status} := case
+        // One more than there are places.
+        ids := (1 to: 3) asList collect: [:n | "wf-{System uniqueId}-{n}"]
+        ids do: [:id |
+          self run: id activity: PoolTestActivities method: selector with: args options: options
+        ]
+        ids do: [:id | self assert: (self await: id) status equals: status]
+      ]
+    tasks := (ActivityTaskSupervisor named: #activityPoolTestTasks) unwrap
+    ScratchCore waitFor: "the tasks to be gone" until: [tasks count =:= 0]
+
   testAKilledActivityGivesItsPlaceBack -> Nil =>
     (1 to: 5)
       do: [:n | self run: "wf-{n}" activity: GateActivity method: #die: with: #() options: #{}]

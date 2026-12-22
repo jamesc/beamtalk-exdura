@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Workflow ids and execution records on the v0.3.0 engine (SPEC.md §4.7,
+/// Workflow ids and execution records (SPEC.md §4.7,
 /// §5.3, §8, §9).
 typed TestCase subclass: ExecutionRegistryTest
   field: table :: Symbol = #none

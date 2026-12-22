@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// The v0.3.0 event store: one append-only file of events per execution,
+/// The event store: one append-only file of events per execution,
 /// under one data directory (SPEC.md §9).
 ///
 /// It is a library, not a process. `HistoryStore openAt:` answers a plain

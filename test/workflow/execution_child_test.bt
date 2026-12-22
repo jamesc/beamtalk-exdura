@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Child workflows on the v0.3.0 engine (SPEC.md §4.7, §6.2).
+/// Child workflows (SPEC.md §4.7, §6.2).
 ///
 /// A test that needs a crash at one moment writes the files that such a crash
 /// leaves, and has the engine run the executions from them.
@@ -447,6 +447,14 @@ typed TestCase subclass: ExecutionChildTest
     self assert: (self engine await: childId) status equals: #completed
     self replaysTheSame: "wf-1"
     self replaysTheSame: childId
+
+  testAbandonLeavesTheChildOfACancelledParentRunning -> Nil =>
+    childId := self parentWith: #abandon then: #({#uncaught, {#result, #c, #infinity}})
+    self engine core cancel: "wf-1"
+    self assert: (self engine await: "wf-1") status equals: #cancelled
+    self assert: (self engine core getExecution: childId) status equals: #running
+    self engine open
+    self assert: (self engine await: childId) status equals: #completed
 
   testAChildThatHasClosedIsLeftAlone -> Nil =>
     self engine

@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Signals, waits and workflow variables on the v0.3.0 engine (SPEC.md §4.5,
+/// Signals, waits and workflow variables (SPEC.md §4.5,
 /// §5.2). Each test that lets a workflow finish also replays its history, and
 /// the replay must reach the same result.
 typed TestCase subclass: ExecutionSignalTest

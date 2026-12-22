@@ -1,14 +1,10 @@
-/// Result of executing an activity through the worker pool.
-///
-/// Replaces the raw #{#status => ..., #result => ..., #error => ...}
-/// dictionaries returned by ActivityWorkerPool executeActivity:.
+/// How an activity step ended: with a result, an error or a timeout.
 ///
 /// ## Examples
 /// ```beamtalk
 /// ActivityOutcome completed: 42
 /// ActivityOutcome failed: "division by zero"
 /// ActivityOutcome timedOut
-/// ActivityOutcome rejected
 /// ```
 typed Value subclass: ActivityOutcome
   field: status :: Symbol = #completed
@@ -45,11 +41,6 @@ typed Value subclass: ActivityOutcome
   class heartbeatTimedOut -> ActivityOutcome =>
     self new: #{#status => #timedOut, #error => "no heartbeat"}
 
-  /// Create a rejected outcome (pool at capacity).
-  ///
-  ///   ActivityOutcome rejected
-  class rejected -> ActivityOutcome => self new: #{#status => #rejected}
-
   /// True if the activity completed successfully.
   ///
   /// ## Examples
@@ -73,11 +64,3 @@ typed Value subclass: ActivityOutcome
   /// outcome isTimedOut   // => true
   /// ```
   isTimedOut -> Boolean => self.status =:= #timedOut
-
-  /// True if the activity was rejected (pool at capacity).
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// outcome isRejected   // => true
-  /// ```
-  isRejected -> Boolean => self.status =:= #rejected

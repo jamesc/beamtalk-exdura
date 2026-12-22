@@ -21,7 +21,7 @@ typed Object subclass: WorkflowBody
   class run: workflowClass :: Class
       input: input :: Object
       for: execution :: ExecutionProcess -> Nil =>
-    ctx := ExecutionContext execution: execution
+    ctx := WorkflowContext execution: execution
     outcome := Result tryDo: [
       workflowClass perform: #registerQueries: withArguments: #(ctx)
       execution queriesRegistered!

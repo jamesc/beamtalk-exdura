@@ -9,10 +9,8 @@
 /// workflow run: "order-1" ctx: ctx
 /// // => "v1-result" (first execution with defaultVersion 1)
 /// ```
-Object subclass: VersionedWorkflowV1
+Workflow subclass: VersionedWorkflowV1
 
-  class run: _args ctx: ctx :: WorkflowContext -> String =>
+  class run: _args :: Object ctx: ctx :: WorkflowContext -> String =>
     v := ctx version: "payment-flow" defaultVersion: 1 maxVersion: 2
     v == 1 ifTrue: ["v1-result"] ifFalse: ["v2-result"]
-
-  class registerQueries: _ctx => nil

@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// `ctx now`, `ctx random` and version points on the v0.3.0 engine (SPEC.md
+/// `ctx now`, `ctx random` and version points (SPEC.md
 /// §4.10, §4.11). The tests that change the code between two runs give a
 /// history written by one script to another script.
 typed TestCase subclass: ExecutionValueTest
