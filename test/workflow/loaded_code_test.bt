@@ -45,3 +45,36 @@ typed TestCase subclass: LoadedCodeTest
     #([self error: "badfun"], [1 / 0], [#() first])
       do: [:block :: Block | self deny: (LoadedCode isMissingFor: (Result tryDo: block) error)]
     nil
+
+  testTheVersionOfAClassDiffersOnlyAfterItsOwnLoad -> Nil =>
+    version := LoadedCode versionOf: "GatedBlocks"
+    self deny: version isNil
+    Reloader reload: ReloadedParts times: 1 every: 0
+    self assert: (LoadedCode versionOf: "GatedBlocks") equals: version
+    Reloader reload: GatedBlocks times: 1 every: 0
+    self deny: (LoadedCode versionOf: "GatedBlocks") =:= version
+    self assert: (LoadedCode versionOf: "NoSuchClassAtAll") equals: nil
+
+  // How long `settle:since:` takes, in milliseconds.
+  settle: className :: String | Nil since: version :: Object | Nil -> Integer =>
+    begun := Time monotonic: #millisecond
+    LoadedCode settle: className since: version
+    (Time monotonic: #millisecond) - begun
+
+  testSettleDoesNotWaitWithoutALoadUnderWay -> Nil =>
+    Reloader reload: GatedBlocks times: 1 every: 0
+    version := LoadedCode versionOf: "GatedBlocks"
+    self assert: (self settle: "GatedBlocks" since: version) < 500
+    self assert: (self settle: "GatedBlocks" since: nil) < 500
+    self assert: (self settle: "NoSuchClassAtAll" since: version) < 500
+    self assert: (self settle: nil since: version) < 500
+    // The load is over, as the old version is still there.
+    Reloader reload: GatedBlocks times: 1 every: 0
+    self assert: (self settle: "GatedBlocks" since: version) < 500
+
+  testSettleGivesUpWhenThereIsNoLoadToWaitFor -> Nil =>
+    version := LoadedCode versionOf: "GatedBlocks"
+    Reloader reload: GatedBlocks times: 1 every: 0
+    module :: Symbol := LoadedCode moduleOf: "GatedBlocks"
+    (Erlang code) purge: module
+    self assert: (self settle: "GatedBlocks" since: version) >= 500
