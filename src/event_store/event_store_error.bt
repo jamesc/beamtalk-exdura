@@ -19,6 +19,8 @@
 /// - `{#unknownExecution, workflowId}`: there is no execution with that id.
 /// - `{#notRunning, workflowId}`: the execution is closed or suspended, so
 ///   the request was not recorded.
+/// - `{#notSuspended, workflowId}`: the execution cannot be resumed, because
+///   it is running or closed.
 /// - `{#outcomeUnknown, workflowId}`: the execution failed while it handled
 ///   the request, which may or may not be recorded (SPEC.md §4.5).
 /// - `{#unknownQuery, workflowId, name}`: the execution has no handler for

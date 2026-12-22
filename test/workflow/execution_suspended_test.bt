@@ -1,0 +1,448 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Resuming, cancelling and listing suspended executions on the v0.3.0 engine
+/// (SPEC.md §6.3).
+typed TestCase subclass: ExecutionSuspendedTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "executionSuspendedTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  table -> Ets => Ets named: self engine table
+
+  store -> HistoryStore => ScratchCore storeOf: "executionSuspendedTest"
+
+  path: name :: String -> String => "{self store dataDir}/events/{name}"
+
+  bytesOf: id :: String -> Binary =>
+    (File readBinary: (self path: "{id}.etf")) unwrap
+
+  put: bytes :: Binary for: id :: String -> Nil =>
+    (File writeBinary: (self path: "{id}.etf") contents: bytes) unwrap
+
+  /// Damage the end of a history on disk, and answer what it was.
+  damage: id :: String -> Binary =>
+    whole := self bytesOf: id
+    self put: <<whole/binary, 0:128>> for: id
+    whole
+
+  started: id :: String class: workflowType :: String args: args :: List -> ExduraEvent =>
+    ScratchStore
+      event: #WorkflowStarted
+      payload: #{
+        #workflowId => id,
+        #workflowType => workflowType,
+        #args => args,
+        #runToken => WorkflowId newRunToken,
+        #parentWorkflowId => nil,
+        #parentClosePolicy => nil
+      }
+
+  /// Put a history of a `ScriptedWorkflow` on disk.
+  given: id :: String
+      steps: steps :: List
+      after: events :: List(ExduraEvent) -> List(ExduraEvent) =>
+    started := self started: id class: "ScriptedWorkflow" args: #((self engine script: steps))
+    self engine write: id history: (events addFirst: started)
+
+  /// Have the engine suspend "wf-1", whose history is damaged. Answers the
+  /// history as it was.
+  givenDamaged: steps :: List -> Binary =>
+    self given: "wf-1" steps: steps after: #()
+    whole := self damage: "wf-1"
+    self engine restart
+    self assert: (self record: "wf-1") suspended notNil
+    whole
+
+  /// Have the engine suspend an execution whose class is not there.
+  givenWithoutClass: id :: String after: events :: List(ExduraEvent) -> Nil =>
+    started := self started: id class: "NoSuchWorkflow" args: #(1)
+    self engine write: id history: (events addFirst: started)
+    self engine restart
+    self assert: (self engine await: id) suspended notNil
+
+  record: id :: String -> ExecutionRecord => self engine core getExecution: id
+
+  reasonOf: block :: Block(Object) -> Object | Nil =>
+    ScratchStore reasonFrom: block
+
+  // === Resuming ===
+  testAnExecutionIsResumedOnceItsHistoryIsRepaired -> Nil =>
+    whole := self givenDamaged: #({#signal, "go", #infinity})
+    core := self engine core
+    table := self table
+    (Erlang erlang) spawn: [table at: #answer put: (core resultOf: "wf-1")]
+    self
+      assert: (self reasonOf: [core signal: "wf-1" name: "go" payload: 1])
+      equals: {#notRunning, "wf-1"}
+    self put: whole for: "wf-1"
+    core resume: "wf-1"
+    self assert: (self record: "wf-1") suspended isNil
+    core signal: "wf-1" name: "go" payload: 2
+    self assert: (self engine await: "wf-1") result equals: #(2)
+    // This caller waited all along.
+    ScratchCore waitFor: "the result" until: [table includesKey: #answer]
+    self assert: (table at: #answer) equals: #(2)
+
+  testAnExecutionThatIsNotFixedIsSuspendedAgain -> Nil =>
+    self givenDamaged: #({#sleep, 1})
+    before := ScratchStore contentsUnder: self store dataDir
+    reason := (self record: "wf-1") suspended
+    self engine core resume: "wf-1"
+    self assert: (self engine await: "wf-1") suspended equals: reason
+    self engine core resume: "wf-1"
+    self assert: (self engine await: "wf-1") suspended equals: reason
+    self assert: (ScratchStore contentsUnder: self store dataDir) equals: before
+
+  testAnExecutionGoesOnAfterItsCodeIsRolledBack -> Nil =>
+    timer := ScratchStore event: #TimerStarted payload: #{#duration => 1, #fireAt => 1}
+    started := self started: "wf-1" class: "SwitchedWorkflow" args: #(self engine table)
+    self engine write: "wf-1" history: #(started, timer)
+    self table at: #changed put: true
+    self engine restart
+    reason := (self engine await: "wf-1") suspended ifNil: [""]
+    self assert: (reason includesSubstring: "NonDeterminismError")
+    self table at: #changed put: false
+    self engine core resume: "wf-1"
+    self
+      assert: (self engine await: "wf-1") result
+      equals: #done
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #TimerStarted, #TimerFired, #WorkflowCompleted)
+
+  // The disk was full, and has the beginning of an event that did not fit.
+  testAnExecutionGoesOnAfterAFailedAppend -> Nil =>
+    System osPlatform =:= "linux" ifFalse: [^self skip: "needs Linux device files"]
+    self engine run: "wf-1" steps: #({#activity, "a"})
+    self engine awaitActivity: "a"
+    whole := self bytesOf: "wf-1"
+    (File delete: (self path: "wf-1.etf")) unwrap
+    (Erlang file) make_symlink: "/dev/full" with: (self path: "wf-1.etf")
+    self engine open
+    self assert: (self engine await: "wf-1") suspended notNil
+    (File delete: (self path: "wf-1.etf")) unwrap
+    self put: <<whole/binary, 1:40>> for: "wf-1"
+    self engine core resume: "wf-1"
+    self
+      assert: (self engine await: "wf-1") result
+      equals: #(2)
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #WorkflowCompleted)
+
+  // Its first event was never stored, so it is begun from its arguments.
+  testAStartThatFailedCanBeResumedOrCancelled -> Nil =>
+    core := self engine core
+    #("wf-1", "wf-2") do: [:id |
+      (File mkdir: (self path: "{id}.etf")) unwrap
+      self
+        assert: (self reasonOf: [self engine run: id steps: #({#activity, id})])
+        equals: {#suspended, id}
+      (File deleteAll: (self path: "{id}.etf")) unwrap
+    ]
+    self engine open
+    core resume: "wf-1"
+    core cancel: "wf-2"
+    self assert: (self engine await: "wf-1") result equals: #(1)
+    self assert: (self record: "wf-2") status equals: #cancelled
+    self assert: (self store isMarkedCancelled: "wf-2")
+    self assert: (self engine attemptsOf: "wf-2") equals: 0
+
+  testOnlyASuspendedExecutionCanBeResumed -> Nil =>
+    self engine run: "open" steps: #({#signal, "go", #infinity})
+    self engine run: "closed" steps: #()
+    self engine await: "closed"
+    #("open", "closed") do: [:id |
+      self assert: (self reasonOf: [self engine core resume: id]) equals: {#notSuspended, id}
+    ]
+    self
+      assert: (self reasonOf: [self engine core resume: "none"])
+      equals: {#unknownExecution, "none"}
+
+  // Two processes would run the activity twice.
+  testOneOfManyCallersResumes -> Nil =>
+    whole := self givenDamaged: #({#activity, "a"})
+    self put: whole for: "wf-1"
+    core := self engine core
+    table := self table
+    (1 to: 20) do: [:n |
+      (Erlang erlang)
+        spawn: [table at: {#caller, n} put: (ScratchStore reasonFrom: [core resume: "wf-1"])]
+    ]
+    callers := (1 to: 20) asList collect: [:n | {#caller, n}]
+    ScratchCore waitFor: "all callers" until: [callers allSatisfy: [:key | table includesKey: key]]
+    reasons := callers collect: [:key | table at: key]
+    self assert: (reasons select: [:reason | reason isNil]) size equals: 1
+    self assert: (reasons select: [:reason | reason =:= {#notSuspended, "wf-1"}]) size equals: 19
+    self engine open
+    self assert: (self engine await: "wf-1") result equals: #(1)
+    self assert: (self engine attemptsOf: "a") equals: 1
+
+  // === Cancelling with a history that can be read ===
+  testCancelClosesAnExecutionWhoseClassIsGone -> Nil =>
+    self givenWithoutClass: "wf-1" after: #()
+    core := self engine core
+    core cancel: "wf-1"
+    record := self record: "wf-1"
+    self assert: record status equals: #cancelled
+    self assert: record suspended isNil
+    self assert: record closedAt notNil
+    types := #(#WorkflowStarted, #CancelRequested, #WorkflowCancelled)
+    self assert: (self engine typesOf: "wf-1") equals: types
+    self deny: (self store isMarkedCancelled: "wf-1")
+    self should: [core resultOf: "wf-1" timeout: 1000] raise: #user_error
+    self
+      assert: (self reasonOf: [core cancel: "wf-1"])
+      equals: {#notRunning, "wf-1"}
+    // Its body never ran here, so there is nothing to answer from.
+    self
+      assert: (self reasonOf: [core query: "wf-1" name: "status"])
+      equals: {#queryStateNotAvailable, "wf-1"}
+    self engine restart
+    self assert: (self record: "wf-1") equals: record
+    self assert: (self engine typesOf: "wf-1") equals: types
+
+  testARecordedCancelRequestIsNotRecordedAgain -> Nil =>
+    self givenWithoutClass: "wf-1" after: #(ScratchStore event: #CancelRequested payload: #{})
+    self engine core cancel: "wf-1"
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #CancelRequested, #WorkflowCancelled)
+
+  // Nothing may follow the closing event of the old run, so the swap is
+  // finished first.
+  testCancelInTheMiddleOfAContinueAsNew -> Nil =>
+    (File mkdir: (self path: "wf-1.etf.new")) unwrap
+    self engine run: "wf-1" steps: #({#again, #({#activity, "a"})})
+    self assert: (self engine await: "wf-1") suspended notNil
+    old := (self record: "wf-1") runToken
+    (File deleteAll: (self path: "wf-1.etf.new")) unwrap
+    self engine core cancel: "wf-1"
+    self assert: (self record: "wf-1") status equals: #cancelled
+    self deny: (self record: "wf-1") runToken =:= old
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #CancelRequested, #WorkflowCancelled)
+    self
+      assert: (self engine attemptsOf: "a")
+      equals: 0
+
+  // It was suspended for a history that shows, now that it can be read, that
+  // the execution had completed.
+  testCancelOfAnExecutionThatHadClosed -> Nil =>
+    self
+      given: "wf-1"
+      steps: #()
+      after: #(ScratchStore event: #WorkflowCompleted payload: #{#result => 7})
+    whole := self damage: "wf-1"
+    self engine restart
+    self put: whole for: "wf-1"
+    self assert: (self reasonOf: [self engine core cancel: "wf-1"]) equals: {#notRunning, "wf-1"}
+    self assert: (self record: "wf-1") status equals: #completed
+    self assert: (self record: "wf-1") result equals: 7
+    self assert: (self bytesOf: "wf-1") equals: whole
+
+  // === Cancelling with a history that cannot be read ===
+  testCancelMarksAnExecutionWhoseHistoryIsDamaged -> Nil =>
+    whole := self givenDamaged: #({#activity, "a"})
+    damaged := self bytesOf: "wf-1"
+    before := self record: "wf-1"
+    self engine core cancel: "wf-1"
+    record := self record: "wf-1"
+    self assert: record status equals: #cancelled
+    self assert: record closedAt notNil
+    self
+      assert: record
+      equals: (before withSuspended: nil |> withStatus: #cancelled |> withClosedAt: record closedAt)
+    self
+      assert: record workflowType
+      equals: "ScriptedWorkflow"
+    self
+      assert: record runToken size
+      equals: 32
+    self
+      assert: (self store recordFor: "wf-1")
+      equals: record
+    self
+      assert: (self bytesOf: "wf-1")
+      equals: damaged
+    // It stays closed, even if the history can be read again.
+    self put: whole for: "wf-1"
+    self engine restart
+    self assert: (self record: "wf-1") equals: record
+    self assert: (self engine attemptsOf: "a") equals: 0
+
+  // The engine read the history before it was damaged, so it knows more than
+  // the file tells now.
+  testAMarkerHoldsWhatTheEngineKnew -> Nil =>
+    self engine run: "wf-1" steps: #({#hold, "a"}, {#now}, {#sleep, 3600000})
+    self engine awaitHold: "a"
+    before := self record: "wf-1"
+    (File delete: (self path: "wf-1.etf")) unwrap
+    self engine release: "a"
+    self assert: (self engine await: "wf-1") suspended notNil
+    self put: <<0:128>> for: "wf-1"
+    self engine core cancel: "wf-1"
+    self engine restart
+    record := self record: "wf-1"
+    self assert: record status equals: #cancelled
+    self assert: record runToken equals: before runToken
+    self assert: record args equals: before args
+    self assert: record startedAt equals: before startedAt
+
+  testCancelOfAnExecutionThatNothingIsKnownOf -> Nil =>
+    self put: <<0:128>> for: "wf-1"
+    self engine restart
+    self engine core cancel: "wf-1"
+    record := self record: "wf-1"
+    expected := ExecutionRecord new: #{
+      #workflowId => "wf-1",
+      #status => #cancelled,
+      #closedAt => record closedAt
+    }
+    self assert: record equals: expected
+    self engine restart
+    self assert: (self record: "wf-1") equals: expected
+
+  testACancelThatCannotBeStoredLeavesTheExecutionSuspended -> Nil =>
+    self givenDamaged: #({#sleep, 1})
+    (File mkdir: (self path: "wf-1.cancelled.tmp")) unwrap
+    core := self engine core
+    self assert: (self reasonOf: [core cancel: "wf-1"]) equals: {#outcomeUnknown, "wf-1"}
+    self assert: (self record: "wf-1") status equals: #running
+    self assert: (self record: "wf-1") suspended notNil
+    (File deleteAll: (self path: "wf-1.cancelled.tmp")) unwrap
+    core cancel: "wf-1"
+    self assert: (self record: "wf-1") status equals: #cancelled
+
+  // === Parents and children ===
+  childOf: policy :: Symbol -> Tuple =>
+    steps := #({#activity, "child"}, {#uncaught, {#signal, "never", #infinity}})
+    {#child, #c, steps, #{#parentClosePolicy => policy}}
+
+  /// Run "wf-1" with a child of each policy, and stop it by damage to its
+  /// history, or by a class that is gone. Answers the ids of the children.
+  givenParentThatIs: problem :: Symbol -> List(String) =>
+    steps := (#(#terminate, #requestCancel, #abandon) collect: [:policy | self childOf: policy]
+    ) add: {#signal, "never", #infinity}
+    self engine open
+    self engine run: "wf-1" steps: steps
+    childIds := self engine awaitChildren: 3 of: "wf-1"
+    childIds do: [:id | self engine await: id event: #ActivityCompleted]
+    history := self engine history: "wf-1"
+    problem =:= #damaged
+      ifTrue: [self damage: "wf-1"]
+      ifFalse: [
+        first := history first
+        other := first payload at: #workflowType put: "NoSuchWorkflow"
+        self
+          put: (EventFrame encode: (history rest addFirst: (first withPayload: other)))
+          for: "wf-1"
+      ]
+    self engine restart
+    self assert: (self engine await: "wf-1") suspended notNil
+    childIds do: [:id | self assert: (self record: id) isClosed equals: false]
+    childIds
+
+  testCancelAppliesTheClosePolicyToTheChildren -> Nil =>
+    #(#damaged, #withoutClass) do: [:problem |
+      #[terminated, requested, abandoned] := (self givenParentThatIs: problem) asArray
+      self engine core cancel: "wf-1"
+      #(terminated, requested)
+        do: [:id | self assert: (self engine await: id) status equals: #cancelled]
+      self
+        assert: (self engine typesOf: terminated)
+        equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #WorkflowCancelled)
+      self
+        assert: (self engine typesOf: requested)
+        equals: #(
+          #WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #CancelRequested,
+          #WorkflowCancelled
+        )
+      self
+        assert: (self record: abandoned) status
+        equals: #running
+      // For the next round.
+      self engine core stop
+      (File deleteAll: self store dataDir) unwrap
+      (self table) at: #core put: (ScratchCore start: "executionSuspendedTest" limit: 10)
+    ]
+
+  // The messages were lost in a crash right after the marker was stored.
+  testAChildFindsTheMarkerOfItsParent -> Nil =>
+    #[terminated, requested, abandoned] := (self givenParentThatIs: #damaged) asArray
+    self store markCancelled: (self record: "wf-1")
+    self engine restart
+    #(terminated, requested)
+      do: [:id | self assert: (self engine await: id) status equals: #cancelled]
+    self assert: (self record: abandoned) status equals: #running
+
+  testAParentIsToldThatItsSuspendedChildWasCancelled -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#child, #c, #({#signal, "never", #infinity}), #{}}, {#result, #c, #infinity})
+    childId := (self engine awaitChildren: 1 of: "wf-1") first
+    self damage: childId
+    self engine restart
+    self assert: (self record: childId) suspended notNil
+    self engine core cancel: childId
+    self
+      assert: (self engine await: "wf-1") result
+      equals: #(childId, {#raised, #Error, "Child workflow failed: Child workflow cancelled"})
+
+  // Whoever comes first, the execution ends as cancelled, and once.
+  testCancelRacesWithResume -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    bytes := ids collect: [:id |
+      self given: id steps: #({#uncaught, {#signal, "never", #infinity}}) after: #()
+      self damage: id
+    ]
+    self engine restart
+    ids eachWithIndex: [:id :n | self put: (bytes at: n) for: id]
+    core := self engine core
+    ids do: [:id |
+      (Erlang erlang) spawn: [ScratchStore reasonFrom: [core resume: id]]
+      core cancel: id
+    ]
+    ids do: [:id |
+      ScratchCore waitFor: "{id} to close" until: [(self record: id) isClosed]
+      self
+        assert: (self record: id) status
+        equals: #cancelled
+      self
+        assert: (self engine typesOf: id)
+        equals: #(#WorkflowStarted, #CancelRequested, #WorkflowCancelled)
+    ]
+
+  // === Listing ===
+  testListFiltersOnStatusAndType -> Nil =>
+    self givenWithoutClass: "c-gone" after: #()
+    self engine run: "b-open" steps: #({#signal, "never", #infinity})
+    self engine core start: PassthroughWorkflow id: "a-done" args: #(1)
+    self engine await: "a-done"
+    core := self engine core
+    #(
+      {#{}, #("a-done", "b-open", "c-gone")},
+      {#{#status => #running}, #("b-open", "c-gone")},
+      {#{#status => #completed}, #("a-done")},
+      {#{#status => #failed}, #()},
+      {#{#workflowType => "ScriptedWorkflow"}, #("b-open")},
+      {#{#workflowType => "ScriptedWorkflow", #status => #completed}, #()}
+    )
+      do: [:case |
+        {filter, ids} := case
+        self assert: ((core list: filter) collect: [:record | record workflowId]) equals: ids
+      ]
+    self assert: (core list: #{}) last equals: (self record: "c-gone")
+    self assert: (core list: #{}) last suspended equals: "Workflow class NoSuchWorkflow not found"

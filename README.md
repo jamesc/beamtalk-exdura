@@ -159,5 +159,6 @@ which differs from this release in places:
 - The new engine is being built beside the old one, as `ExduraCore`. So far it runs
   workflows with activities, timers, signals, queries, cancellation, child workflows and
   continue-as-new. When it starts, it resumes the workflows that had not closed.
+  A workflow that cannot be replayed is suspended, and can be resumed or cancelled.
   `ExduraClient`, `ExduraSupervisor` and the HTTP server still use the v0.2.0 engine.
 - SPEC.md §13 lists what is not implemented, including task queues, sagas and metrics.

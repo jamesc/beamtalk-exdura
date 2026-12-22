@@ -4,7 +4,8 @@
 /// What the `ExecutionRegistry` knows about one execution.
 ///
 /// `process` is nil unless the execution is running. `starter` is the caller
-/// of `start:id:args:` until `WorkflowStarted` is stored. `crashes` are the
+/// of `start:id:args:` until `WorkflowStarted` is stored. `canceller` is the
+/// caller of `cancelSuspended:` until the execution has closed. `crashes` are the
 /// monotonic times, in milliseconds, of the process's recent crashes. `ended`
 /// is the process that last closed or suspended the execution. `waiters` are
 /// parked until the execution closes. `queries` is the query state it closed
@@ -20,6 +21,7 @@ typed Value subclass: RegistryEntry
   field: record :: ExecutionRecord
   field: process :: ExecutionProcess | Nil = nil
   field: starter :: ReplyTo | Nil = nil
+  field: canceller :: ReplyTo | Nil = nil
   field: crashes :: List(Integer) = #()
   field: ended :: ExecutionProcess | Nil = nil
   field: waiters :: List(ResultWaiter) = #()
