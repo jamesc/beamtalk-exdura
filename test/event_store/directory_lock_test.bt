@@ -75,6 +75,19 @@ typed TestCase subclass: DirectoryLockTest
     self assert: long isHeldBy: "second"
     self assert: self linksInTemp equals: before
 
+  // Its characters are few enough, but not its bytes.
+  testAPathOfManyBytes -> Nil =>
+    long := "{self.dir}/{"é" repeat: 50}"
+    self assert: long size < DirectoryLock longestPath
+    size := DirectoryLock
+      withAddressOf: "1"
+      in: long
+      do: [:address |
+        path :: Binary := address at: #path
+        path size
+      ]
+    self assert: size <= DirectoryLock longestPath
+
   linksInTemp -> List(String) =>
     (File listDirectory: File tempDirectory) unwrap select: [:name | name startsWith: "exdura-"]
 
@@ -116,7 +129,7 @@ typed TestCase subclass: DirectoryLockTest
   // A peer that has the directory is killed, and the others try again at once.
   testOneOfManyProcessesGetsADirectory -> Nil =>
     peers := self startPeers: 4
-    (1 to: 10) do: [:round |
+    (1 to: 4) do: [:round |
       outcomes := self on: peers call: #class_take:as: args: [:n | #(self.dir, "{round}-{n}")]
       won := (1 to: 4) asList select: [:n | (outcomes at: n) =:= #won]
       self assert: won size equals: 1

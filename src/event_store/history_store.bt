@@ -62,16 +62,23 @@ typed Value subclass: HistoryStore
   ///
   ///   HistoryStore openAt: "data"   // => a HistoryStore
   class openAt: dataDir :: String -> HistoryStore =>
+    self check: dataDir
     formatPath := "{dataDir}/FORMAT"
-    found := self formatIn: formatPath
-    found match: [
+    DurableFile makeDirectory: "{dataDir}/events"
+    (self formatIn: formatPath) isNil
+      ifTrue: [DurableFile replace: formatPath contents: self format staging: "{formatPath}.tmp"]
+    self dataDir: dataDir
+
+  /// Raise the error of `openAt:` for a directory that it does not open. Changes
+  /// nothing in any case.
+  ///
+  ///   HistoryStore check: "data"
+  class check: dataDir :: String -> Nil =>
+    (self formatIn: "{dataDir}/FORMAT") match: [
       nil -> (self hasOldData: dataDir) ifTrue: [self refuse: dataDir found: nil];
       value -> (value =:= self format) ifFalse: [self refuse: dataDir found: value]
     ]
-    DurableFile makeDirectory: "{dataDir}/events"
-    found isNil
-      ifTrue: [DurableFile replace: formatPath contents: self format staging: "{formatPath}.tmp"]
-    self dataDir: dataDir
+    nil
 
   /// The value in a `FORMAT` file, or nil if there is no file. Bytes that
   /// are not text are answered as a printed `Binary`.
