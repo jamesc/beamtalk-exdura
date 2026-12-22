@@ -780,8 +780,16 @@ typed TestCase subclass: ExecutionChildTest
       #parentClosePolicy => #terminate
     }
     )
-    self assert: (self engine await: self childId) error equals: "Parent workflow closed"
-    self assert: (self engine typesOf: self childId) equals: #(#WorkflowStarted, #WorkflowFailed)
+    self
+      assert: (self engine await: self childId) error
+      equals: "Parent workflow closed"
+    self
+      assert: (self engine typesOf: self childId)
+      equals: #(#WorkflowStarted, #WorkflowFailed)
+    // Its body was never started, so it has no query state (SPEC.md §4.6).
+    self
+      assert: (ScratchStore reasonFrom: [self engine core query: self childId name: "status"])
+      equals: {#queryStateNotAvailable, self childId}
 
   // The check comes before the replay, which would suspend this child.
   testAChildThatWouldBeSuspendedIsTerminated -> Nil =>

@@ -234,9 +234,6 @@ typed Value subclass: ProgramRun
       // A child has a history before the registry knows of it.
       {_, {#unknownExecution, wanted}} -> wanted =:= id and: [id =/= ProgramRun rootId];
       {_, {#queryStateNotAvailable, wanted}} -> wanted =:= id and: [kind =:= #query];
-      // Its parent may stop a child before its body has registered any.
-      {_, {#unknownQuery, wanted, _}} ->
-        wanted =:= id and: [kind =:= #query and: [self wasStopped: id]];
       _ -> false
     ]
     allowed ifFalse: [self wrong: "{kind} to {id} answered {outcome}"]
@@ -248,15 +245,6 @@ typed Value subclass: ProgramRun
       Result ok: record -> record isClosed or: [kind =/= #cancel and: [record suspended notNil]];
       // The engine died since.
       Result error: _ -> self has: #engineFault
-    ]
-
-  /// Whether an execution was closed by its parent.
-  wasStopped: id :: String -> Boolean =>
-    (Result tryDo: [self store recordFor: id]) match: [
-      Result ok: record :: ExecutionRecord ->
-        record parentClosePolicy =:= #terminate
-          and: [record status =:= #cancelled or: [record error =:= "Parent workflow closed"]];
-      _ -> false
     ]
 
   signal: id :: String name: name :: String -> Boolean =>

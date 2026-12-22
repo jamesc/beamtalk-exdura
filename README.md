@@ -216,7 +216,7 @@ oldest one, and takes the code of its blocks. The engine notices that and goes o
   can go on from `Activity lastHeartbeatDetails`, which has the last details it sent. One that
   was already asked to cancel does not run again.
 - **A query of a closed execution** raises `{#queryStateNotAvailable, workflowId}` once its
-  handler's code is gone.
+  handler's code is gone, or if the execution closed before its body began.
 
 Limits:
 
