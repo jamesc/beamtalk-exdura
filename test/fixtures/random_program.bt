@@ -1,0 +1,121 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Arbitraries for the property tests of whole workflows: the steps of a
+/// `RandomWorkflow`, and the things that happen to it while it runs.
+///
+/// ## Examples
+/// ```beamtalk
+/// RandomProgram program sample: 1 seed: 1
+/// ```
+typed Object subclass: RandomProgram
+
+  /// `{steps, happenings}`.
+  ///
+  ///   RandomProgram program sample: 1 seed: 1
+  class program -> Arbitrary(Tuple) =>
+    Arbitrary tuple: {self steps, Arbitrary listOf: self happening maxSize: 8}
+
+  /// The steps of a workflow, which may start children and continue as new.
+  ///
+  ///   RandomProgram steps sample: 1 seed: 1
+  class steps -> Arbitrary(List) =>
+    childless := self stepsWith: (Arbitrary listOf: self simpleStep maxSize: 3)
+    self stepsWith: (Arbitrary listOf: (self stepWithChildren: childless) maxSize: 8)
+
+  /// `body`, and then an end: mostly none, or a failure or a next run.
+  class stepsWith: body :: Arbitrary(List) -> Arbitrary(List) =>
+    ending := Arbitrary frequency: {
+      {8, Arbitrary constant: #()},
+      {1, Arbitrary constant: #({#fail})},
+      {2, (Arbitrary listOf: self simpleStep maxSize: 3) map: [:next | #({#again, next})]}
+    }
+    (Arbitrary tuple: {body, ending}) map: [:drawn :: Tuple |
+      {before :: List, end :: List} := drawn
+      before ++ end
+    ]
+
+  class signalName -> Arbitrary(String) => Arbitrary elements: #("a", "b")
+
+  class timeout -> Arbitrary(Object) =>
+    Arbitrary frequency: {{2, Arbitrary constant: #infinity}, {1, Arbitrary integerFrom: 0 to: 20}}
+
+  class milliseconds -> Arbitrary(Integer) => Arbitrary integerFrom: 0 to: 12
+
+  /// A step that starts no child.
+  class simpleStep -> Arbitrary(Object) =>
+    kinds := Arbitrary elements: #(#plain, #plain, #flaky, #doomed, #beating)
+    vars := Arbitrary elements: #(#x, #y)
+    constants := Arbitrary elements: #({#now}, {#random}, {#version, "v"}, {#version, "w"})
+    Arbitrary frequency: {
+      {6, Arbitrary tuple: {Arbitrary constant: #work, kinds, self milliseconds}},
+      {2, constants},
+      {2, Arbitrary tuple: {Arbitrary constant: #sleep, self milliseconds}},
+      {2, Arbitrary tuple: {Arbitrary constant: #compute, self milliseconds}},
+      {4, Arbitrary tuple: {Arbitrary constant: #take, self signalName, self timeout}},
+      {3, Arbitrary tuple: {Arbitrary constant: #handle, self signalName, vars}},
+      {2, Arbitrary tuple: {Arbitrary constant: #read, vars}},
+      {
+        2,
+        Arbitrary tuple: {
+          Arbitrary constant: #until,
+          vars,
+          Arbitrary integerFrom: 1 to: 2,
+          Arbitrary integerFrom: 0 to: 20
+        }
+      }
+    }
+
+  /// A simple step, or one that starts or awaits a child with some of `steps`.
+  class stepWithChildren: steps :: Arbitrary(List) -> Arbitrary(Object) =>
+    children := Arbitrary elements: #(#c, #d)
+    policies := Arbitrary elements: #(#terminate, #requestCancel, #abandon)
+    Arbitrary frequency: {
+      {6, self simpleStep},
+      {1, Arbitrary tuple: {Arbitrary constant: #child, children, steps, policies}},
+      {1, Arbitrary tuple: {Arbitrary constant: #join, children, self timeout}}
+    }
+
+  /// `{events, ms, what}`: once the workflow's history has this many events, and
+  /// then `ms` milliseconds more, `what` happens. It happens anyway if the
+  /// history does not get that long soon.
+  ///
+  /// `what` is one of these. `n` chooses among the executions there are, of
+  /// which 0 is the workflow itself.
+  ///
+  /// - `{#signal, n, name}`, `{#cancel, n}`, `{#query, n}`: a request.
+  /// - `{#kill, n}`: kill the execution's process.
+  /// - `{#stale, n}`: kill it while it writes. The write lands later.
+  /// - `{#full, n}`: its disk refuses every append for a moment.
+  /// - `{#killPart, name}`: kill one of the parts of the engine.
+  /// - `{#killEngine}`: kill the engine's own process, and start another.
+  /// - `{#restart}`: stop the engine, and start it again.
+  /// - `{#reload, class, times}`: load new versions of a class.
+  ///
+  ///   RandomProgram happening sample: 3 seed: 1
+  class happening -> Arbitrary(Tuple) =>
+    target := Arbitrary elements: #(0, 0, 0, 1, 2)
+    // The first two are the ones that hold running activities.
+    parts := Arbitrary elements: #(
+      "Tasks", "Tasks", "Pool", "Pool", "Registry", "Executions", "Stopper", "Lock"
+    )
+    what := Arbitrary frequency: {
+      {8, Arbitrary tuple: {Arbitrary constant: #signal, target, self signalName}},
+      {2, Arbitrary tuple: {Arbitrary constant: #cancel, target}},
+      {2, Arbitrary tuple: {Arbitrary constant: #query, target}},
+      {6, Arbitrary tuple: {Arbitrary constant: #kill, target}},
+      {2, Arbitrary tuple: {Arbitrary constant: #stale, target}},
+      {1, Arbitrary tuple: {Arbitrary constant: #full, target}},
+      {5, Arbitrary tuple: {Arbitrary constant: #killPart, parts}},
+      {1, Arbitrary constant: {#killEngine}},
+      {2, Arbitrary constant: {#restart}},
+      {
+        2,
+        Arbitrary tuple: {
+          Arbitrary constant: #reload,
+          Arbitrary elements: #(#workflow, #activity),
+          Arbitrary integerFrom: 1 to: 3
+        }
+      }
+    }
+    Arbitrary tuple: {Arbitrary integerFrom: 0 to: 20, Arbitrary integerFrom: 0 to: 6, what}
