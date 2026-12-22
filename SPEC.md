@@ -174,7 +174,8 @@ Each raises an `ActivityContextError` in any process but the one that runs the a
 `#heartbeatTimeout` set, an attempt that does not heartbeat within the interval is killed and
 counts as timed out. The last details are recorded (`ActivityHeartbeat`), so they survive a
 restart. An `ActivityHeartbeat` is not a step, and a replay reads only its details. If the
-workflow was cancelled, the next heartbeat raises `CancellationError` in the activity (§4.8).
+workflow was cancelled, the next heartbeat raises `CancellationError` in the activity, and the
+step raises only once the activity has ended (§4.8).
 
 Every heartbeat resets the timeout, but not every one is written to the history. One without
 details never is. While an attempt runs, `ActivityHeartbeat` is recorded at most once every 5
@@ -1053,10 +1054,10 @@ of the document states it. They are listed here with the alternative that was tu
     else can close an execution whose history cannot be appended to. And the marker is never
     updated, so it cannot drift from the history the way a record file can. Turned down:
     leaving such executions suspended forever, which leaks their ids and their parents' waits.
-12. **Cancelling a running activity** (§4.8). One with `#heartbeatTimeout` is asked to stop,
-    and the step raises when it has ended. Turned down: killing it at once like any other. The
-    step would raise sooner, but the activity could never see the cancellation, and so could
-    not clean up.
+12. **Cancelling a running activity** (§4.3, §4.8). One with `#heartbeatTimeout` stops first,
+    at its next heartbeat or killed within the timeout, and only then does the step raise
+    `CancellationError`. Turned down: raising at once while the activity may still be running,
+    which lets cleanup run beside the activity it undoes.
 13. **Version points and inputs** (§4.10). A version point delivers no inputs. Turned down:
     delivering them as at any other step. A cancel request would then raise before the marker
     is recorded, and a replay could not tell that history from one that predates the version
