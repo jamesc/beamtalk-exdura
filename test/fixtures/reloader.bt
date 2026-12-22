@@ -1,0 +1,131 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Reloads classes with changed code while a test runs.
+///
+/// `aClass reload` needs a workspace, which `beamtalk test` does not have. This
+/// does what it does to the running code. It compiles the class's source, with
+/// one more method so that each version differs, with the same compiler. It
+/// loads the result with `code:load_binary/3`, which purges the oldest version
+/// and kills what still runs it. Then it registers the class again and
+/// migrates its live actors. It leaves out the bookkeeping of a workspace: the
+/// source on disk, the change log, and the check of dependent classes. It waits
+/// 50 ms, not 5 s, for an actor that is too busy to be migrated.
+///
+/// The versions are made before the first is loaded, so that they can be
+/// loaded at a chosen pace.
+///
+/// ## Examples
+/// ```beamtalk
+/// Reloader reload: GateActivity times: 10 every: 50
+/// ```
+Object subclass: Reloader
+
+  /// Load `count` changed versions of a class, `gap` milliseconds apart.
+  ///
+  ///   Reloader reload: GateActivity times: 2 every: 50
+  class reload: aClass :: Class times: count :: Integer every: gap :: Integer -> Nil =>
+    self load: (self versions: count of: aClass) every: gap
+
+  /// Load versions that `versions:of:` or `turns:of:` made.
+  ///
+  ///   Reloader load: versions every: 50
+  class load: versions :: List every: gap :: Integer -> Nil =>
+    versions do: [:version |
+      self load: version
+      gap > 0 ifTrue: [Timer sleep: gap]
+    ]
+    nil
+
+  /// Compile `count` versions of a class. Each has a class method
+  /// `reloadedVersion` that answers a number of its own, so that no version has
+  /// the code of a block that an earlier one made.
+  ///
+  ///   Reloader versions: 2 of: GateActivity
+  class versions: count :: Integer of: aClass :: Class -> List =>
+    (1 to: count) asList collect: [:_n |
+      self
+        version: aClass
+        from: [:source |
+          number := System uniqueId
+          "{source}\n  /// Added by Reloader.\n  class reloadedVersion -> Integer => {number}\n"
+        ]
+    ]
+
+  /// Like `versions:of:`, for a class that takes seconds to compile. One
+  /// changed version and the one that the build made take turns, so a block
+  /// that was made before the first load has its code again after the second.
+  ///
+  ///   Reloader turns: 10 of: ExecutionProcess
+  class turns: count :: Integer of: aClass :: Class -> List =>
+    changed := (self versions: 1 of: aClass) first
+    built := self built: aClass
+    (1 to: count) asList collect: [:n | n isEven ifTrue: [built] ifFalse: [changed]]
+
+  /// Reload a class twice, with `old` replaced by `new` in its source. `restore:`
+  /// must follow.
+  ///
+  ///   Reloader load: GateActivity replacing: "sleep: 5" with: "sleep: 6"
+  class load: aClass :: Class replacing: old :: String with: new :: String -> Nil =>
+    changed := self
+      version: aClass
+      from: [:source |
+        (source includesSubstring: old) ifFalse: [self error: "{aClass name} has no {old}"]
+        source replaceAll: old with: new
+      ]
+    self load: #(changed, changed) every: 0
+
+  /// Load the version of a class that the build made.
+  ///
+  ///   Reloader restore: GateActivity
+  class restore: aClass :: Class -> Nil =>
+    self load: #(self built: aClass) every: 0
+
+  class built: aClass =>
+    module := self moduleOf: aClass
+    {_module, binary, _file} := (Erlang code) get_object_code: module
+    {module, binary, aClass name}
+
+  class version: aClass from: change =>
+    (Erlang application) ensure_all_started: #beamtalk_compiler
+    path := aClass sourceFile ifNil: [self error: "{aClass name} has no source file"]
+    module := self moduleOf: aClass
+    result := (Erlang beamtalk_repl_compiler)
+      compile_file: (self charlist: (change value: (File readAll: path) unwrap))
+      with: (self charlist: path)
+      with: false
+      with: module asString
+    {module, (self binaryIn: result of: aClass), aClass name}
+
+  class binaryIn: compiled of: aClass =>
+    parts := (Erlang erlang) tuple_to_list: compiled
+    parts first =:= #ok ifFalse: [self error: "{aClass name} does not compile: {compiled}"]
+    #[_ok, binary] := (parts take: 2) asArray
+    binary
+
+  class load: version =>
+    {module, binary, name} := version
+    (Erlang code) load_binary: module with: #() with: binary
+    (Erlang beamtalk_repl_loader_activate) register_class_module: module
+    self migrate: name of: module
+
+  // As `beamtalk_repl_loader_activate:trigger_hot_reload/2`.
+  class migrate: name of: module =>
+    found := (Erlang beamtalk_actor_scan) scan_marked_classes: #(name)
+    pids := (found at: name ifAbsent: [#()]) collect: [:each |
+      {pid, _startedAt} := each
+      pid
+    ]
+    pids isEmpty ifFalse: [
+      (Erlang beamtalk_hot_reload)
+        trigger_code_change: module
+        with: pids
+        with: #{#module => module, #skip_stray_warning => true}
+        with: #{#change_wait_ms => 50}
+    ]
+
+  class moduleOf: aClass =>
+    modules := (Erlang beamtalk_class_registry) module_to_class_map
+    modules keys detect: [:module | (modules at: module) =:= aClass name]
+
+  class charlist: text => (Erlang erlang) binary_to_list: text

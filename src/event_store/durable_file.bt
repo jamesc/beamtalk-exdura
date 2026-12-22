@@ -9,20 +9,26 @@
 /// and nothing is retried: a second fsync can report success for data the
 /// kernel already dropped.
 ///
+/// A process that is killed inside a file operation is dead at once, but the
+/// operation goes on, and nothing tells when it ends. So a write to an open
+/// file, and an open, can still happen after the death of the caller. A
+/// rename or a delete cannot once `settle` has answered.
+///
+/// A new file that `replace:contents:staging:` makes can be read and written by
+/// its owner only. One that replaces another keeps the permissions of the old
+/// one.
+///
+/// A path is the bytes of its UTF-8, whatever the locale. `(Erlang file)` takes a
+/// binary for that. `File` converts some of its paths to the encoding of the
+/// locale, and so would name another file, if a path is not ASCII and the locale
+/// is not UTF-8. So everything here that takes a path goes to `(Erlang file)`.
+///
 /// ## Examples
 /// ```beamtalk
-/// DurableFile create: "data/events/wf-1.etf" contents: frames
-/// DurableFile append: "data/events/wf-1.etf" contents: moreFrames
+/// DurableFile append: "data/events/wf-1.etf" contents: frames
+/// DurableFile contentsOf: "data/events/wf-1.etf"
 /// ```
 typed Object subclass: DurableFile
-
-  /// Create `path` with `contents`. Raises, with posix `#eexist`, if the
-  /// file is already there.
-  ///
-  ///   DurableFile create: "data/events/wf-1.etf" contents: frames
-  class create: path :: String contents: contents :: Binary -> Nil =>
-    self write: contents to: path modes: #(#write, #exclusive, #raw, #binary)
-    self syncDirectory: (self directoryOf: path)
 
   /// Add `contents` to the end of `path`. Creates the file if it is
   /// missing, without syncing its directory; a caller that may be creating
@@ -30,30 +36,129 @@ typed Object subclass: DurableFile
   ///
   ///   DurableFile append: "data/events/wf-1.etf" contents: frames
   class append: path :: String contents: contents :: Binary -> Nil =>
-    self write: contents to: path modes: #(#append, #raw, #binary)
+    self
+      withOpen: path
+      modes: #(#append, #raw, #binary)
+      do: [:fd :: Object | self write: contents on: fd of: path]
+
+  /// Add `contents` to the end of the file `held`, if `path` still leads to it,
+  /// and answer what it is then.
+  ///
+  /// Raises with reason `{#io, path, #estale}` if another process has the file
+  /// now, or if `path` leads to another file. It looks before the write, which
+  /// then has not happened, and after the sync at whether the open file has been
+  /// claimed. If it raises only then, the
+  /// contents are in the next file or not, as after a crash. If it answers, they
+  /// are: a process that takes the file over with `rewrite:staging:by:` after
+  /// that reads them.
+  ///
+  ///   held := DurableFile append: path contents: frames to: held
+  class append: path :: String
+      contents: contents :: Binary
+      to: held :: FileIdentity -> FileIdentity =>
+    grown := held grownBy: contents size
+    self
+      withOpen: path
+      modes: #(#read, #append, #raw, #binary)
+      do: [:fd :: Object |
+        self require: held on: fd of: path
+        self write: contents on: fd of: path
+        self require: grown on: fd of: path
+      ]
+    grown
+
+  /// Raise with reason `{#io, path, #estale}` unless `path` leads to the file
+  /// `held`, and nobody has taken that over.
+  ///
+  ///   DurableFile require: held at: path
+  class require: held :: FileIdentity at: path :: String -> Nil =>
+    self
+      withOpen: path
+      modes: #(#read, #raw, #binary)
+      do: [:fd :: Object | self require: held on: fd of: path]
 
   /// Replace `path` with `contents` atomically, through the temporary file
   /// `staging` in the same directory. A crash leaves the old file or the
-  /// new one, never a mixture.
+  /// new one, never a mixture. If this raises, `staging` is gone.
+  ///
+  /// `path` names another file afterwards. A process that opened it before,
+  /// dead or alive, can no longer change what `path` holds.
   ///
   ///   DurableFile replace: "data/FORMAT" contents: bytes staging: "data/FORMAT.tmp"
   class replace: path :: String contents: contents :: Binary staging: staging :: String -> Nil =>
-    self write: contents to: staging modes: #(#write, #raw, #binary)
-    self check: (File rename: staging to: path) doing: "rename" to: path
+    self replace: path contents: contents staging: staging after: [nil]
+
+  /// Like `replace:contents:staging:`, but evaluates `check` right before the
+  /// rename. If that raises, `path` stays as it is. A file that comes between the
+  /// two is replaced.
+  ///
+  ///   DurableFile
+  ///     replace: path
+  ///     contents: bytes
+  ///     staging: "{path}.1.new"
+  ///     after: [DurableFile require: held at: path]
+  class replace: path :: String
+      contents: contents :: Binary
+      staging: staging :: String
+      after: check :: Block(Object) -> Nil =>
+    mode := self modeOf: path
+    [
+      self
+        withOpen: staging
+        modes: #(#write, #raw, #binary)
+        do: [:fd :: Object |
+          self setMode: mode of: staging
+          self write: contents on: fd of: staging
+        ]
+      check value
+      self check: ((Erlang file) rename: staging with: path) doing: "rename" to: path
+    ]
+      on: Error
+      do: [:e |
+        (Erlang file) delete: staging
+        e pass
+      ]
     self syncDirectory: (self directoryOf: path)
 
-  /// Cut `path` to its first `size` bytes.
+  /// Take `path` from its owner, and give it a new file with what `block` makes
+  /// of the old one. `block` takes the contents and answers `{contents, answer}`.
+  /// Answers that answer, or nil if there is no file.
   ///
-  ///   DurableFile truncate: "data/events/wf-1.etf" to: 120
-  class truncate: path :: String to: size :: Integer -> Nil =>
-    self
+  /// It first marks the old file as claimed (`FileIdentity`), and then reads it.
+  /// So what its owner has written with `append:contents:to:` is in the contents,
+  /// or that raises. If another process replaces the file before this one does,
+  /// this starts again with that file, and evaluates `block` again.
+  ///
+  ///   DurableFile rewrite: path staging: "{path}.1.new" by: [:bytes | {bytes, bytes size}]
+  class rewrite: path :: String
+      staging: staging :: String
+      by: block :: Block(Binary, Tuple) -> Object | Nil =>
+    (self sizeOf: path) isNil ifTrue: [^nil]
+    bytes := self
       withOpen: path
       modes: #(#read, #write, #raw, #binary)
       do: [:fd :: Object |
-        self check: ((Erlang file) position: fd location: size) doing: "seek" to: path
-        self check: ((Erlang file) truncate: fd) doing: "truncate" to: path
-        self check: ((Erlang file) sync: fd) doing: "sync" to: path
+        self claim: fd of: path
+        self read: (self sizeOn: fd of: path) from: fd of: path
       ]
+    {contents :: Binary, answer} := block value: bytes
+    // Its size may have changed: a process that was killed can still write.
+    claimed := (FileIdentity of: bytes) header
+    replaced := [
+      self
+        replace: path
+        contents: contents
+        staging: staging
+        after: [
+          (self identityAt: path) header =:= claimed
+            ifFalse: [self fail: "take over" path: path posix: #estale]
+        ]
+      true
+    ]
+      on: EventStoreError
+      do: [:e | e reason =:= {#io, path, #estale} ifTrue: [false] ifFalse: [e pass]]
+    replaced ifFalse: [^self rewrite: path staging: staging by: block]
+    answer
 
   /// Flush a file's data to stable storage, whoever wrote it.
   ///
@@ -68,8 +173,19 @@ typed Object subclass: DurableFile
   ///
   ///   DurableFile delete: "data/events/wf-1.etf.new"
   class delete: path :: String -> Nil =>
-    self check: (File delete: path) doing: "delete" to: path
+    self check: ((Erlang file) delete: path) doing: "delete" to: path
     self syncDirectory: (self directoryOf: path)
+
+  /// Wait until no process that has died can still rename or delete a file.
+  ///
+  /// OTP's file server does the renames and deletes of the whole node, one at
+  /// a time in the order they were asked for. The working directory is asked
+  /// of it only to get to the end of that queue.
+  ///
+  ///   DurableFile settle
+  class settle -> Nil =>
+    File cwd
+    nil
 
   /// Flush a directory, so files created, renamed or deleted in it stay
   /// that way. Windows cannot open a directory, and has no equivalent.
@@ -122,12 +238,7 @@ typed Object subclass: DurableFile
             check: ((Erlang file) position: fd location: {#eof, 0})
             doing: "seek"
             to: path
-          ((Erlang file) pread: fd location: 0 number: count) match: [
-            Result ok: bytes -> {bytes, size};
-            // At the end of the file, `file:pread/3` answers `eof` alone.
-            #eof -> {Binary empty, size};
-            Result error: e -> self fail: "read" path: path posix: e reason
-          ]
+          {self read: count from: fd of: path, size}
         ]
     ]
       on: EventStoreError
@@ -141,25 +252,119 @@ typed Object subclass: DurableFile
     (self sizeOf: path) notNil ifTrue: [^nil]
     parent := self directoryOf: path
     parent =:= path ifFalse: [self makeDirectory: parent]
-    self check: (File mkdirAll: path) doing: "create directory" to: path
+    ((Erlang file) make_dir: path) match: [
+      Result error: e ->
+        // Another process was faster, or `path` ends with a slash.
+        e reason =:= #eexist ifFalse: [self fail: "create directory" path: path posix: e reason];
+      _ -> nil
+    ]
     self syncDirectory: parent
 
-  /// The names in directory `path`, or an empty list if it does not exist.
+  /// The names in directory `path`, or an empty list if it does not exist. One
+  /// that is not UTF-8 is left out.
   ///
   ///   DurableFile namesIn: "data/events"   // => #("wf-1.etf")
   class namesIn: path :: String -> List(String) =>
     (self sizeOf: path) isNil ifTrue: [^#()]
-    self check: (File listDirectory: path) doing: "list" to: path
+    listed :: List := self check: ((Erlang file) list_dir_all: path) doing: "list" to: path
+    names :: List(String) := #()
+    // `add:` copies the list, which takes too long with thousands of files.
+    listed do: [:each :: Object |
+      (self nameFrom: each) ifNotNil: [:name | names := names addFirst: name]
+    ]
+    names reversed
 
   // --- Private ---
-  class write: contents :: Binary to: path :: String modes: modes :: List -> Nil =>
+
+  /// The name of a file from what Erlang lists: the characters that its bytes are
+  /// in the encoding of the locale, or the bytes if they are none.
+  class nameFrom: listed :: Object -> String | Nil =>
+    encoding := (Erlang file) native_name_encoding
+    ((Erlang unicode) characters_to_binary: listed with: #unicode with: encoding) match: [
+      bytes :: Binary -> (Binary fromIolist: bytes) asString match: [
+        Result ok: name -> name;
+        Result error: _ -> nil
+      ];
+      _ -> nil
+    ]
+
+  class write: contents :: Binary on: fd :: Object of: path :: String -> Nil =>
+    self check: ((Erlang file) write: fd with: contents) doing: "write" to: path
+    self check: ((Erlang file) sync: fd) doing: "sync" to: path
+    nil
+
+  /// The first `count` bytes of an open file, or fewer if it is shorter.
+  class read: count :: Integer from: fd :: Object of: path :: String -> Binary =>
+    ((Erlang file) pread: fd location: 0 number: count) match: [
+      Result ok: bytes -> bytes;
+      // At the end of the file, `file:pread/3` answers `eof` alone.
+      #eof -> Binary empty;
+      Result error: e -> self fail: "read" path: path posix: e reason
+    ]
+
+  class require: held :: FileIdentity on: fd :: Object of: path :: String -> Nil =>
+    (self identityOn: fd of: path) =:= held
+      ifFalse: [self fail: "go on with" path: path posix: #estale]
+    nil
+
+  class identityAt: path :: String -> FileIdentity =>
     self
       withOpen: path
-      modes: modes
-      do: [:fd :: Object |
-        self check: ((Erlang file) write: fd with: contents) doing: "write" to: path
-        self check: ((Erlang file) sync: fd) doing: "sync" to: path
+      modes: #(#read, #raw, #binary)
+      do: [:fd :: Object | self identityOn: fd of: path]
+
+  class identityOn: fd :: Object of: path :: String -> FileIdentity =>
+    size := self sizeOn: fd of: path
+    FileIdentity start: (self read: FileIdentity headerSize from: fd of: path) size: size
+
+  /// Tell the owner of an open file that it is no longer its own. This needs no
+  /// sync, since no owner outlives the node.
+  class claim: fd :: Object of: path :: String -> Nil =>
+    start := self read: FileIdentity headerSize from: fd of: path
+    (FileIdentity headerSizeIn: start) =:= 0 ifTrue: [^nil]
+    self
+      check: ((Erlang file) pwrite: fd location: FileIdentity headerSize - 1 bytes: <<1:8>>)
+      doing: "claim"
+      to: path
+    nil
+
+  class sizeOn: fd :: Object of: path :: String -> Integer =>
+    (Erlang erlang) element: 2 with: (self infoOf: fd of: path)
+
+  // A `#file_info{}`: size is its element 2 and mode 8.
+  class infoOf: place :: Object of: path :: String -> Tuple =>
+    self
+      check: ((Erlang file) read_file_info: place with: #(#raw, {#time, #posix}))
+      doing: "stat"
+      to: path
+
+  /// The permissions for a file that takes the place of `path`.
+  class modeOf: path :: String -> Integer =>
+    (self sizeOf: path) isNil ifTrue: [^384]
+    mode :: Integer := (Erlang erlang) element: 8 with: (self infoOf: path of: path)
+    mode bitAnd: 4095
+
+  // Some file systems have no permissions, and refuse to set any. The file is
+  // then as private as the file system makes it.
+  class setMode: mode :: Integer of: path :: String -> Nil =>
+    nothing := (Erlang erlang) make_tuple: 14 with: #undefined
+    info := (Erlang erlang)
+      setelement: 8
+      with: ((Erlang erlang) setelement: 1 with: nothing with: #file_info)
+      with: mode
+    set := (Erlang file) write_file_info: path with: info with: #(#raw)
+    refused := set match: [
+      Result error: e -> #(#eperm, #enotsup) includes: e reason;
+      _ -> false
+    ]
+    refused
+      ifTrue: [
+        Logger
+          warning: "exdura: this file system does not let {path} have permissions of its own"
+          metadata: #{#file => path}
       ]
+      ifFalse: [self check: set doing: "set the permissions of" to: path]
+    nil
 
   /// Run `block` on a descriptor for `path`, closing it whatever happens. A
   /// close that fails is a failure too: some file systems report a lost

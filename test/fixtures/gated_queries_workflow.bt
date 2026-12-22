@@ -1,0 +1,27 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Its `registerQueries:` waits for the test. It gets no input, so the ETS
+/// table has a fixed name, `#gatedQueriesWorkflow`, which the test makes. It
+/// notes `#entered`, waits for `#open`, and raises if `#fail` is set.
+///
+/// ## Examples
+/// ```beamtalk
+/// core start: GatedQueriesWorkflow id: "wf-1" args: #()
+/// ```
+Workflow subclass: GatedQueriesWorkflow
+
+  /// Register the query "status" in two steps, with the gate between them.
+  class registerQueries: ctx :: WorkflowContext -> Nil =>
+    table := Ets named: #gatedQueriesWorkflow
+    ctx onQuery: "status" do: [:snap | snap status]
+    ctx setState: #status to: "half"
+    table at: #entered put: true
+    [(table at: #open ifAbsent: [false])] whileFalse: [Timer sleep: 2]
+    (table at: #fail ifAbsent: [false]) ifTrue: [self error: "cannot register"]
+    ctx setState: #status to: "ready"
+
+  /// Wait for the signal "stop". The payload "again" starts another run.
+  class run: _input :: Object ctx: ctx :: WorkflowContext -> Object =>
+    payload := ctx waitForSignal: "stop" timeout: 60000
+    payload =:= "again" ifTrue: [ctx continueAsNew: #()] ifFalse: [payload]

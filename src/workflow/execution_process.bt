@@ -1,0 +1,1885 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The process of one execution (SPEC.md §5.2, §6, §7).
+///
+/// It owns the execution's history, and is the only process that appends to it. It dies when it
+/// finds that another process has taken the history over, which is possible after its engine was
+/// killed. The workflow body runs in a second process linked to this one. Each step of the body is
+/// a call here, answered when the step's outcome is known. Activities, timers and the end of the
+/// body arrive as messages, so nothing here waits.
+///
+/// The process always begins by taking over the history, so that a write its
+/// predecessor was killed in can no longer reach it. With no history it
+/// starts the first run. Otherwise it runs the body from the top and hands
+/// each step its recorded outcome until the history ends.
+///
+/// Replay and live execution share one path. Whatever happens is first
+/// recorded, and then acted on in `take:` or `deliver:`, which is also what a
+/// replay does with the recorded event. `unread` holds the events the body
+/// has not reached: at first the history to replay, later the inputs that
+/// arrive while the body computes, which its next step delivers. While the
+/// body is parked in `step`, `unread` is empty.
+///
+/// A child workflow is an execution with a process of its own. Parent and
+/// child know each other by workflow id, and the registry passes on what one
+/// tells the other. Such a message can be lost with the process it was sent
+/// to, so a process that starts also reads the records of its children and
+/// its parent (SPEC.md §4.7).
+///
+/// A run that ends in a continue-as-new does not end the process. The process
+/// swaps the history for that of the next run, forgets what belonged to the
+/// old one, and goes on (SPEC.md §4.9).
+///
+/// A reload can take the code away from the body, or from a block that the body
+/// registered (`LoadedCode`). The body is then started again and replays the
+/// history, while this process goes on (`renew`, `replayBody`).
+///
+/// It ends in one of three ways:
+///
+/// - The execution closes: the closing event is stored, and it stops.
+/// - The execution is suspended, because the code does not match the
+///   history or a file operation failed (§6.3, §9): it stops the body and
+///   the activity, appends nothing, and stops. A full disk does this to every
+///   execution that writes or starts then, and each needs a `resume:`.
+/// - It crashes, or the body's process dies without a report: the supervisor
+///   starts it again and it replays.
+///
+/// Once an event is on disk, no error may reach the body, a sender, or a retry
+/// of the same message: an error in a call would roll the state back to before
+/// the event. So whatever goes wrong after that is a crash. The usual cause is
+/// that the registry or the pool has died, which starts the whole engine again.
+/// A process that starts without them stops at once, so this never counts as a
+/// crash of the execution.
+///
+/// A suspended execution can be cancelled without running its body. A process
+/// started with `cancelling` only does that (§6.3).
+///
+/// ## Examples
+/// ```beamtalk
+/// executions startChild: #{
+///   #workflowId => "order-123",
+///   #workflowType => "OrderWorkflow",
+///   #args => #(order),
+///   #store => store,
+///   #registry => #exduraCoreRegistry,
+///   #pool => #exduraCorePool
+/// }
+/// ```
+type WorkflowStep = ActivityStep | TimerStep | WaitStep
+
+/// What happens to a child that still runs when its parent closes (SPEC.md
+/// §4.7).
+type ParentClosePolicy = #terminate | #requestCancel | #abandon
+
+typed Server subclass: ExecutionProcess
+  state: workflowId :: String
+  // The run to start if there is no history yet. Unused on a replay.
+  state: workflowType :: String | Nil = nil
+  state: args :: List = #()
+  state: parentWorkflowId :: String | Nil = nil
+  state: parentClosePolicy :: ParentClosePolicy | Nil = nil
+  // What is known of the execution if this process is to cancel it without a
+  // replay, because it is suspended (SPEC.md §6.3).
+  state: cancelling :: ExecutionRecord | Nil = nil
+  state: store :: HistoryStore
+  // The registered names of the ExecutionRegistry and the ActivityPool.
+  state: registry :: Symbol
+  state: pool :: Symbol
+  // Heartbeat details are written at most once in this many milliseconds
+  // while an attempt runs (SPEC.md §4.3).
+  state: heartbeatWriteInterval :: Integer = 5000
+  // The details recorded last for each activity step that has no outcome yet,
+  // by its command id.
+  state: heartbeats :: Dictionary(Integer, Object) = #{}
+  late state: record :: ExecutionRecord
+  // The file of the history, as this process wrote it last.
+  state: file :: FileIdentity | Nil = nil
+  state: lastEventId :: Integer = 0
+  // The recorded events that the body has not reached yet.
+  state: unread :: List(ExduraEvent) = #()
+  state: body :: Pid | Nil = nil
+  state: step :: WorkflowStep | Nil = nil
+  // When the body was started, and how often it was lost to a reload.
+  state: bodyLosses :: ReloadLosses = ReloadLosses new
+  // The `LoadedCode versionOf:` the workflow's class when the body was started.
+  state: bodyVersion :: Object | Nil = nil
+  // The same three things about the current attempt of an activity.
+  state: activityLosses :: AttemptLosses = AttemptLosses new
+  // Whether the body is being killed, to be started again.
+  state: renewing :: Boolean = false
+  // Whether the body may still come to a recorded event that its code does not
+  // match.
+  state: replaying :: Boolean = false
+  // The activity that ran when the body was lost, until the new body is in its
+  // step.
+  state: kept :: KeptActivity | Nil = nil
+  // Whether the body enters a step whose recorded events are not all taken yet.
+  // An activity of that step was not dispatched by this process, or is `kept`.
+  state: entering :: Boolean = false
+  // Its reports, once the new body is in its step, until they are acted on.
+  state: postponed :: List(Tuple) = #()
+  state: inbox :: SignalInbox = SignalInbox new
+  state: queries :: QueryState = QueryState new
+  // Queries that wait, each `{name, caller}`: for `registerQueries:` to be
+  // done, and for a new body to be as far as the one it replaces. Nil when
+  // they are answered at once.
+  state: heldQueries :: List(Tuple) | Nil = #()
+  state: queryProgress :: QueryProgress = QueryProgress new
+  // Whether the history holds a CancelRequested. The run then closes
+  // cancelled, even if the request is never delivered (SPEC.md §4.8).
+  state: cancelRequested :: Boolean = false
+  // The `ChildWorkflowStarted` of each child whose close is not recorded, by
+  // the child's id. Only these can close: a child of an earlier run is not
+  // here (SPEC.md §4.7).
+  state: openChildren :: Dictionary(String, ExduraEvent) = #{}
+  // The closing event of each child whose close was delivered.
+  state: closedChildren :: Dictionary(String, ExduraEvent) = #{}
+  // Whether this process has closed or suspended the execution. It then
+  // stops, and does nothing more.
+  state: ended :: Boolean = false
+
+  /// A crash is followed by a replay. A stop is final.
+  ///
+  ///   ExecutionProcess supervisionPolicy   // => #transient
+  class supervisionPolicy -> RestartStrategy => #transient
+
+  initialize -> Nil =>
+    self processLabel: {#exdura, self.workflowId}
+    self continueWith: #begin
+    nil
+
+  /// Ask the registry to run, then start or replay the execution.
+  ///
+  ///   self continueWith: #begin
+  begin -> Nil =>
+    // If not, the engine starts again, and resumes this execution then.
+    self engineRuns ifFalse: [
+      self stopWith: #normal
+      ^nil
+    ]
+    admission :: Admission := self registryProcess
+      perform: #admit:process:
+      withArguments: #(self.workflowId, self)
+      timeout: #infinity
+    admission =:= #refused ifTrue: [
+      self stopWith: #normal
+      ^nil
+    ]
+    // A predecessor may have died while it wrote the marker.
+    DurableFile settle
+    // Such an execution is closed, whatever its history holds (SPEC.md §6.3).
+    (self.store isMarkedCancelled: self.workflowId) ifTrue: [
+      ^(self.store recordFor: self.workflowId) ifNotNil: [:marked | self closeByMarker: marked]
+    ]
+    // A predecessor that was killed may have left copies as large as the
+    // history. They only take up space.
+    admission =:= #again ifTrue: [Result tryDo: [self.store deleteLeftoversOf: self.workflowId]]
+    (Result tryDo: [self.store take: self.workflowId]) match: [
+      Result ok: taken -> [
+        self.file := taken file
+        taken events isEmpty ifTrue: [self startRun] ifFalse: [self replay: taken events]
+      ] value;
+      Result error: e -> self cannotReplay: (self whyStorageFailed: e)
+    ]
+    nil
+
+  // === From the body ===
+
+  /// Run an activity step. The caller is answered with an `ActivityOutcome`
+  /// when the activity has a final outcome, or never if this process stops
+  /// first, in which case the body is stopped with it.
+  ///
+  ///   self.execution runActivity: "OrderActivities" selector: #pay: args: #(1) options: #{}
+  runActivity: activityClass :: String
+      selector: selector :: Symbol
+      args: args :: List
+      options: options :: Dictionary -> ActivityOutcome =>
+    caller := self deferReply
+    self
+      command: #ActivityScheduled
+      payload: #{
+        #activityClass => activityClass,
+        #selector => selector,
+        #args => args,
+        #options => options
+      }
+      agreeing: #(#activityClass, #selector)
+      asked: "{activityClass}>>{selector}"
+      caller: caller
+      step: [:event |
+        recorded :: Dictionary(Dynamic, Dynamic) := event payload
+        ActivityStep new: #{
+          #commandId => event eventId,
+          #activityClass => activityClass,
+          #selector => selector,
+          #args => (recorded at: #args),
+          #options => (ActivityOptions fromDictionary: (recorded at: #options)),
+          #caller => caller,
+          #attempt => 1,
+          #token => Reference new
+        }
+      ]
+
+  /// Run a timer step. The caller is answered when it fires.
+  ///
+  ///   self.execution sleep: 5000
+  sleep: duration :: Integer -> Nil =>
+    caller := self deferReply
+    self
+      command: #TimerStarted
+      payload: #{#duration => duration, #fireAt => Time nowMs + duration}
+      agreeing: #()
+      asked: "a sleep"
+      caller: caller
+      step: [:event |
+        recorded :: Dictionary(Dynamic, Dynamic) := event payload
+        TimerStep new: #{
+          #commandId => event eventId,
+          #duration => (recorded at: #duration),
+          #fireAt => (recorded at: #fireAt),
+          #caller => caller,
+          #token => Reference new
+        }
+      ]
+
+  /// Run a wait for a signal. The caller is answered with its payload.
+  ///
+  ///   self.execution waitForSignal: "approve" timeout: 60000
+  waitForSignal: name :: String timeout: timeout :: Timeout -> Dynamic =>
+    self
+      wait: (WaitStep new: #{
+        #kind => #signal,
+        #name => name,
+        #caller => self deferReply,
+        #token => Reference new
+      }
+      )
+      timeout: timeout
+
+  /// Run a wait for a condition on the variables.
+  ///
+  ///   self.execution waitForCondition: [:vars | vars at: #approved] timeout: #infinity
+  waitForCondition: condition :: Block(Dictionary(Symbol, Dynamic), Object)
+      timeout: timeout :: Timeout -> Nil =>
+    self
+      wait: (WaitStep new: #{
+        #kind => #condition,
+        #condition => condition,
+        #caller => self deferReply,
+        #token => Reference new
+      }
+      )
+      timeout: timeout
+
+  /// Record the current time in milliseconds, and answer what is recorded.
+  ///
+  ///   self.execution now   // => 1710000005000
+  now -> Integer =>
+    self recordValue: #now value: Time nowMs caller: self deferReply
+
+  /// Record a Float in [0, 1), and answer what is recorded.
+  ///
+  ///   self.execution random   // => 0.4181
+  random -> Float =>
+    self recordValue: #random value: Random next caller: self deferReply
+
+  /// Take a version point (SPEC.md §4.10). The caller has checked the
+  /// versions.
+  ///
+  /// It delivers no inputs. Those before it are left to the body's next step,
+  /// which is where code without the point got them. So a cancel request never
+  /// keeps the marker from being recorded, and a history that goes on with
+  /// another command was written before the point was in the code.
+  ///
+  ///   self.execution version: "payment-flow" default: 2 max: 2   // => 2
+  version: name :: String default: default :: Integer max: max :: Integer -> Integer =>
+    caller := self deferReply
+    [self takeVersion: name default: default max: max caller: caller]
+      on: Exception
+      do: [:e | self crash: e]
+
+  takeVersion: name :: String
+      default: default :: Integer
+      max: max :: Integer
+      caller: caller :: ReplyTo -> Nil =>
+    (self isFree: caller) ifFalse: [^nil]
+    inputs := self.unread takeWhile: [:event | self isInput: event]
+    later := self.unread drop: inputs size
+    later isEmpty ifTrue: [
+      marker := self record: #VersionMarker payload: #{#name => name, #version => default}
+      marker isNil ifFalse: [caller reply: default]
+      ^nil
+    ]
+    next := later first
+    found :: Dictionary(Dynamic, Dynamic) := next payload
+    (next eventType =:= #VersionMarker and: [(found at: #name) =:= name]) ifFalse: [
+      caller reply: 0
+      ^nil
+    ]
+    self.unread := inputs ++ later rest
+    (found at: #version) match: [
+      version :: Integer when: [version <= max] -> [
+        caller reply: version
+        nil
+      ] value;
+      _ -> self mismatch: next asked: "version {name printString}, at most {max}"
+    ]
+
+  /// Record the start of a child, start it, and answer its id. Raises, and
+  /// records nothing, if no id can be made for it.
+  ///
+  ///   self.execution startChild: "ProcessItem" args: #(item) policy: #terminate
+  startChild: workflowType :: String
+      args: args :: List
+      policy: policy :: ParentClosePolicy -> String =>
+    caller := self deferReply
+    // The step appends nothing before its own event, so this is that event's
+    // id. A replay takes the recorded one.
+    childId := "{self.record runToken}#{self.lastEventId + 1}"
+    (Result tryDo: [WorkflowId requireAnyId: childId]) match: [
+      Result ok: _ -> nil;
+      Result error: e -> [
+        caller replyError: (self asError: e)
+        ^nil
+      ] value
+    ]
+    self
+      command: #ChildWorkflowStarted
+      payload: #{
+        #childWorkflowId => childId,
+        #workflowType => workflowType,
+        #args => args,
+        #parentClosePolicy => policy
+      }
+      agreeing: #(#workflowType)
+      asked: "child workflow {workflowType}"
+      caller: caller
+      step: [:event |
+        recorded :: Dictionary(Dynamic, Dynamic) := event payload
+        RecordedAnswer value: (recorded at: #childWorkflowId) caller: caller
+      ]
+
+  /// Run a wait for a child to close. The caller is answered with its
+  /// result.
+  ///
+  ///   self.execution waitForChild: handle childWorkflowId timeout: 60000
+  waitForChild: childId :: String timeout: timeout :: Timeout -> Dynamic =>
+    self
+      wait: (WaitStep new: #{
+        #kind => #child,
+        #name => childId,
+        #caller => self deferReply,
+        #token => Reference new
+      }
+      )
+      timeout: timeout
+
+  /// The body has run `registerQueries:`, so queries can be answered. Sent
+  /// with `!`.
+  ///
+  ///   execution queriesRegistered!
+  queriesRegistered -> Nil =>
+    self.renewing ifTrue: [^nil]
+    self.queryProgress := self.queryProgress registered
+    self releaseQueries
+
+  // These are not steps, so they deliver nothing (SPEC.md §5.2).
+
+  /// Set a field of the query state.
+  ///
+  ///   self.execution setState: #status to: "pending"
+  setState: name :: Symbol to: value :: Object -> Nil =>
+    self queriesChanged: (self.queries set: name to: value)
+
+  /// Register the handler of a query, in place of an earlier one.
+  ///
+  ///   self.execution onQuery: "getStatus" do: [:snap | snap status]
+  onQuery: name :: String do: block :: QueryHandler -> Nil =>
+    self queriesChanged: (self.queries onQuery: name do: block)
+
+  /// Set a workflow variable.
+  ///
+  ///   self.execution setVar: #approved to: false
+  setVar: name :: Symbol to: value :: Object -> Nil =>
+    self.inbox := self.inbox withVariables: (self.inbox variables at: name put: value)
+    nil
+
+  /// The value of a workflow variable, or nil.
+  ///
+  ///   self.execution getVar: #approved
+  getVar: name :: Symbol -> Dynamic =>
+    self.inbox variables at: name ifAbsent: [nil]
+
+  /// Register the handler of a signal, in place of an earlier one.
+  ///
+  ///   self.execution onSignal: "approve" do: [:payload :vars | vars]
+  onSignal: name :: String do: block :: SignalHandler -> Nil =>
+    self.inbox := self.inbox withHandlers: (self.inbox handlers at: name put: block)
+    nil
+
+  /// The body returned. A `ContinueAsNewRequest` starts the next run. Sent with
+  /// `!`.
+  ///
+  ///   execution bodyReturned: 42!
+  bodyReturned: result :: Object -> Nil =>
+    result match: [
+      next :: ContinueAsNewRequest ->
+        self
+          closeWith: #WorkflowContinuedAsNew
+          payload: #{#args => next args}
+          asked: "a continue-as-new";
+      _ ->
+        self
+          closeWith: #WorkflowCompleted
+          payload: #{#result => result}
+          asked: "the end of the workflow"
+    ]
+
+  /// An error left the body. Sent with `!`.
+  ///
+  ///   execution bodyFailed: "boom"!
+  bodyFailed: message :: String -> Nil =>
+    self
+      closeWith: #WorkflowFailed
+      payload: #{#error => message}
+      asked: "the end of the workflow, with the error {message printString}"
+
+  /// An error left the body because a block in it has lost its code. Sent with
+  /// `!`.
+  ///
+  ///   execution bodyLostCode: "badfun"!
+  bodyLostCode: message :: String -> Nil =>
+    self.bodyLosses mayBeReload ifTrue: [self renew] ifFalse: [self bodyFailed: message]
+
+  // === From clients ===
+
+  /// Record a signal, answer the sender, and then act on the signal if the
+  /// body is parked. Raises an `EventStoreError` with reason
+  /// `{#outcomeUnknown, workflowId}` if it could not be recorded for certain.
+  ///
+  ///   execution signal: "approve" payload: 42
+  signal: name :: String payload: payload :: Object -> Nil =>
+    self input: #SignalReceived payload: #{#signalName => name, #payload => payload}
+
+  /// Record a cancel request and answer its sender, as for a signal. A second
+  /// request is ignored.
+  ///
+  /// During a replay, the registry is told first. If the replay suspends the
+  /// execution, the registry cancels it. Without a registry, it raises an
+  /// `EventStoreError` with reason `{#engineNotRunning}`.
+  ///
+  ///   execution cancel
+  cancel -> Nil =>
+    self.replaying ifTrue: [
+      registry := ExecutionRegistry named: self.registry
+      registry isOk ifFalse: [EventStoreError engineNotRunning]
+      registry unwrap cancelAccepted: self.workflowId process: self!
+    ]
+    self.cancelRequested ifTrue: [nil] ifFalse: [self input: #CancelRequested payload: #{}]
+
+  /// Answer a query from the state as of the body's last `ctx` call. While a
+  /// lost body is replaced, the answer waits until the new one is as far, so
+  /// that no query sees an earlier state. Raises the errors of
+  /// `QueryState answer:for:`.
+  ///
+  ///   execution query: "getStatus"   // => "pending"
+  query: name :: String -> Dynamic => self answerQuery: {name, self deferReply}
+
+  // === From other executions, through the registry ===
+
+  /// A child closed, with this record. Ignored unless this run started it and
+  /// has not recorded its close. Sent with `!`.
+  ///
+  ///   parent childClosed: record!
+  childClosed: record :: ExecutionRecord -> Nil =>
+    childId := record workflowId
+    (self.ended or: [(self.openChildren includesKey: childId) not]) ifTrue: [^nil]
+    record status matchExhaustive: [
+      #completed ->
+        self
+          accept: #ChildWorkflowCompleted
+          payload: #{#childWorkflowId => childId, #result => record result};
+      #failed ->
+        self
+          accept: #ChildWorkflowFailed
+          payload: #{#childWorkflowId => childId, #error => record error};
+      #cancelled ->
+        self
+          accept: #ChildWorkflowFailed
+          payload: #{#childWorkflowId => childId, #error => "Child workflow cancelled"};
+      #running -> nil
+    ]
+    nil
+
+  /// The parent run of this execution closed, cancelled or not. The close
+  /// policy says what follows. Sent with `!`.
+  ///
+  ///   child parentClosed: false!
+  parentClosed: cancelled :: Boolean -> Nil =>
+    self.ended ifTrue: [^nil]
+    self.record parentClosePolicy match: [
+      #terminate -> self stopForParent: cancelled;
+      #requestCancel -> self.cancelRequested ifFalse: [self accept: #CancelRequested payload: #{}];
+      _ -> nil
+    ]
+    nil
+
+  // === From activity tasks ===
+  //
+  // Each carries the token of its attempt. One whose attempt is no longer
+  // the current one is discarded. What a kept attempt says of itself is noted at
+  // once, and what became of it is postponed.
+
+  /// An attempt began, so its timeouts start now. Sent with `!`.
+  ///
+  ///   execution activityStarted: token task: self pid!
+  activityStarted: token :: Reference task: task :: Pid -> Nil =>
+    (self attempt: token) match: [
+      step :: ActivityStep -> [
+        self putAttempt: (step withTask: task |> withLastBeat: (Time monotonic: #millisecond))
+        timeout := step options startToCloseTimeout
+        timeout isNil ifFalse: [self send: {#attemptTimedOut, token} after: timeout]
+        silence := step options heartbeatTimeout
+        silence isNil ifFalse: [self send: {#heartbeatDue, token} after: silence]
+        nil
+      ] value;
+      _ -> nil
+    ]
+
+  /// An attempt succeeded. Sent with `!`.
+  ///
+  ///   execution activityCompleted: token result: 42!
+  activityCompleted: token :: Reference result: result :: Object -> Nil =>
+    (self postpone: #activityCompleted:result: with: #(token, result)) ifTrue: [^nil]
+    (self currentStep: token) match: [
+      step :: ActivityStep ->
+        self settle: #ActivityCompleted payload: #{#commandId => step commandId, #result => result};
+      _ -> nil
+    ]
+
+  /// An attempt failed. Sent with `!`.
+  ///
+  ///   execution activityFailed: token error: "boom" errorClass: "Error"!
+  activityFailed: token :: Reference
+      error: error :: String
+      errorClass: errorClass :: String -> Nil =>
+    (self postpone: #activityFailed:error:errorClass: with: #(token, error, errorClass))
+      ifTrue: [^nil]
+    (self currentStep: token) match: [
+      step :: ActivityStep ->
+        (self retries: step errorClass: errorClass)
+          ifTrue: [self retry: step error: error]
+          ifFalse: [
+            self settle: #ActivityFailed payload: #{#commandId => step commandId, #error => error}
+          ];
+      _ -> nil
+    ]
+
+  /// An attempt was killed, or failed because a block in it has no code. If a
+  /// reload can be the reason, the attempt is lost, as when the node dies: it
+  /// has not failed, and runs again under the same number. Otherwise it
+  /// failed. Sent with `!`.
+  ///
+  ///   execution activityLostCode: token error: "badfun" errorClass: "RuntimeError"!
+  activityLostCode: token :: Reference
+      error: error :: String
+      errorClass: errorClass :: String -> Nil =>
+    (self postpone: #activityLostCode:error:errorClass: with: #(token, error, errorClass))
+      ifTrue: [^nil]
+    (self currentStep: token) match: [
+      step :: ActivityStep -> [
+        LoadedCode settle: step activityClass since: self.activityLosses version
+        losses := self.activityLosses mayBeReload
+          ifTrue: [self.activityLosses afterLossIn: step activityClass]
+          ifFalse: [nil]
+        losses match: [
+          nil -> self activityFailed: token error: error errorClass: errorClass;
+          known -> [
+            self.activityLosses := known
+            self runAgain
+          ] value
+        ]
+      ] value;
+      _ -> nil
+    ]
+
+  /// An attempt is alive, so its heartbeat timeout starts again. Sent with
+  /// `!`.
+  ///
+  ///   execution activityHeartbeat: token!
+  activityHeartbeat: token :: Reference -> Nil =>
+    (self attempt: token) match: [
+      // One that was asked to stop gets no more time.
+      step :: ActivityStep ->
+        step cancel isNil
+          ifTrue: [self putAttempt: (step withLastBeat: (Time monotonic: #millisecond))];
+      _ -> nil
+    ]
+    nil
+
+  /// A heartbeat with details to store. Sent with `!`.
+  ///
+  ///   execution activityHeartbeat: token details: 500!
+  activityHeartbeat: token :: Reference details: details :: Object -> Nil =>
+    self activityHeartbeat: token
+    (self attempt: token) match: [
+      step :: ActivityStep -> [
+        self putAttempt: (step withUnwritten: #(details))
+        // They are written once the new body is in the step.
+        (self postpone: #flushDue: with: #(token)) ifFalse: [self writeHeartbeatWhenDue]
+        nil
+      ] value;
+      _ -> nil
+    ]
+
+  // === Timers and exits ===
+  handleInfo: message :: Object -> Nil =>
+    message match: [
+      {#later, 0, {#attemptTimedOut, token}} -> self attemptTimedOut: token;
+      {#later, 0, {#backoffOver, token}} -> self backoffOver: token;
+      {#later, 0, {#heartbeatDue, token}} -> self heartbeatDue: token;
+      {#later, 0, {#heartbeatMissed, token}} -> self heartbeatMissed: token;
+      {#later, 0, {#flushDue, token}} -> self flushDue: token;
+      {#later, 0, {#stepDue, token}} -> self stepDue: token;
+      {#later, 0, _} -> nil;
+      {#later, remaining :: Integer, later} -> self send: later after: remaining;
+      _ -> nil
+    ]
+
+  /// A linked process ended: the body, or an activity task. One that has
+  /// reported its end is no longer known here, and is ignored.
+  onLinkedExit: source :: Pid | Port reason: reason :: Object -> Nil =>
+    source =:= self.body ifTrue: [
+      // It is dead without a report, so replay (SPEC.md §7).
+      purged := reason =:= #killed and: [self.bodyLosses mayBeReload]
+      (self.renewing or: [purged])
+        ifTrue: [self replayBody]
+        ifFalse: [self stopWith: {#bodyDied, reason}]
+      ^nil
+    ]
+    (self.kept ifNil: [false] ifNotNil: [:running | running hasEnded]) ifTrue: [^nil]
+    (self.kept ifNil: [self.step] ifNotNil: [:running | running step]) match: [
+      step :: ActivityStep -> (step task notNil and: [step task =:= source]) ifTrue: [
+        // It died with its supervisor, and the engine starts again.
+        ((Result tryDo: [(ActivityPool named: self.pool) unwrap hasTasks]) valueOr: false)
+          ifFalse: [
+            self stopWith: {#shutdown, #engineNotRunning}
+            ^nil
+          ]
+        self attemptDied: step token reason: reason
+      ];
+      _ -> nil
+    ]
+    nil
+
+  attemptDied: token :: Reference reason: reason :: Object -> Nil =>
+    error := "The activity's process died: {reason printString}"
+    reason =:= #killed
+      ifTrue: [self activityLostCode: token error: error errorClass: "ExitError"]
+      ifFalse: [self activityFailed: token error: error errorClass: "ExitError"]
+
+  // --- Private: starting and closing a run ---
+  startRun -> Nil =>
+    (self.workflowType isNil or: [self.cancelling notNil])
+      ifTrue: [^self cannotReplay: "It has no history"]
+    self.record := ExecutionRecord new: #{
+      #workflowId => self.workflowId,
+      #workflowType => self.workflowType,
+      #args => self.args,
+      #parentWorkflowId => self.parentWorkflowId,
+      #parentClosePolicy => self.parentClosePolicy
+    }
+    started := self record: #WorkflowStarted payload: self.record startOfRun payload
+    started isNil ifFalse: [
+      self report
+      self proceed
+    ]
+    nil
+
+  replay: events :: List(ExduraEvent) -> Nil =>
+    (Result tryDo: [ExecutionRecord fromHistory: self.workflowId events: events]) match: [
+      Result error: e -> ^self cannotReplay: e message;
+      Result ok: record -> self.record := record
+    ]
+    self.lastEventId := events last eventId
+    self.unread := self stepsIn: events
+    self.replaying := true
+    events do: [:event | self note: event]
+    self report
+    // The last process may have died between the closing event and what
+    // follows from it.
+    self.record isClosed ifTrue: [^self stopClosed]
+    // Or in the middle of a continue-as-new.
+    last := events last
+    last eventType =:= #WorkflowContinuedAsNew ifTrue: [^self startNextRun: last]
+    self proceed
+
+  /// The events that a replay hands to the body. Heartbeats are not part of
+  /// what it does, wherever they lie.
+  stepsIn: events :: List(ExduraEvent) -> List(ExduraEvent) =>
+    events rest reject: [:event | event eventType =:= #ActivityHeartbeat]
+
+  /// Go on with a run that is open and reported.
+  proceed -> Nil =>
+    self.cancelling isNil ifFalse: [^self closeWithoutReplay]
+    self heedClosedParent
+    self reconcileChildren
+    self startBody
+
+  /// Close a suspended execution, as if its body had ended after a cancel
+  /// request (SPEC.md §6.3).
+  closeWithoutReplay -> Nil =>
+    requested := self.cancelRequested
+      ifTrue: [#()]
+      ifFalse: [#(ExduraEvent new: #{#eventType => #CancelRequested, #payload => #{}})]
+    cancelled := ExduraEvent new: #{
+      #eventType => #WorkflowCancelled,
+      #payload => #{#workflowId => self.workflowId}
+    }
+    (self recordAll: (requested add: cancelled)) isNil ifTrue: [^nil]
+    self report
+    self stopClosed
+
+  /// The execution is closed and reported. Its children may not know.
+  stopClosed -> Nil =>
+    self.ended := true
+    self releaseChildren
+    self stopWith: #normal
+    nil
+
+  /// There is no history that can be read. To cancel the execution, write a
+  /// marker instead (SPEC.md §6.3).
+  cannotReplay: problem :: String -> Nil =>
+    self.cancelling match: [
+      nil -> self suspend: problem;
+      known -> (Result tryDo: [self.store markCancelled: known]) match: [
+        Result ok: record -> self closeByMarker: record;
+        Result error: e -> self suspend: e message
+      ]
+    ]
+
+  /// The history does not tell this process of any children, so the registry
+  /// tells them.
+  closeByMarker: record :: ExecutionRecord -> Nil =>
+    self.ended := true
+    self registryProcess closedByMarker: record!
+    self stopWith: #normal
+    nil
+
+  /// Tell the registry once the replay has come to its end: all that is left
+  /// are inputs, which match any code.
+  noteReplayed -> Nil =>
+    self.replaying ifFalse: [^nil]
+    (self.unread allSatisfy: [:event | self isInput: event]) ifFalse: [^nil]
+    self.replaying := false
+    self registryProcess replayed: self.workflowId process: self!
+    nil
+
+  /// Keep what an event of the history says about the run.
+  note: event :: ExduraEvent -> Nil =>
+    event eventType match: [
+      #CancelRequested -> self.cancelRequested := true;
+      #ActivityHeartbeat -> self noteHeartbeat: event;
+      #ActivityCompleted -> self forgetHeartbeat: event;
+      #ActivityFailed -> self forgetHeartbeat: event;
+      #ActivityTimedOut -> self forgetHeartbeat: event;
+      #ChildWorkflowStarted ->
+        self.openChildren := self.openChildren at: (self childOf: event) put: event;
+      #ChildWorkflowCompleted ->
+        self.openChildren := self.openChildren removeKey: (self childOf: event);
+      #ChildWorkflowFailed ->
+        self.openChildren := self.openChildren removeKey: (self childOf: event);
+      _ -> nil
+    ]
+    nil
+
+  startBody -> Nil =>
+    self.ended ifTrue: [^nil]
+    workflowType := self.record workflowType
+    workflowClass := workflowType isNil ifTrue: [nil] ifFalse: [Beamtalk classNamed: workflowType]
+    workflowClass isNil ifTrue: [^self suspend: "Workflow class {workflowType} not found"]
+    args := self.record args
+    input := (args isNil or: [args isEmpty]) ifTrue: [nil] ifFalse: [args first]
+    execution := self
+    self.bodyLosses := self.bodyLosses started
+    self.bodyVersion := LoadedCode versionOf: workflowType
+    self.body := (Erlang erlang)
+      spawn_link: [WorkflowBody run: workflowClass input: input for: execution]
+    nil
+
+  // A run that was asked to cancel closes cancelled, however its body ended.
+  // The end of a body that is being replaced does not count. The new one gets
+  // there too.
+  closeWith: type :: Symbol payload: payload :: Dictionary asked: asked :: String -> Nil =>
+    self.renewing ifTrue: [^nil]
+    self.body := nil
+    // Inputs that no step delivered are never acted on (SPEC.md §5.2).
+    self.unread do: [:event | (self isInput: event) ifFalse: [^self mismatch: event asked: asked]]
+    self noteReplayed
+    self.cancelRequested ifTrue: [self closeCancelled] ifFalse: [self close: type payload: payload]
+
+  closeCancelled -> Nil =>
+    self close: #WorkflowCancelled payload: #{#workflowId => self.workflowId}
+
+  close: type :: Symbol payload: payload :: Dictionary -> Nil =>
+    closing := self record: type payload: payload
+    closing isNil ifTrue: [^nil]
+    self stopActivity
+    self stopKept
+    type =:= #WorkflowContinuedAsNew ifTrue: [^self startNextRun: closing]
+    self.ended := true
+    self registryProcess closed: self.record queries: self.queries!
+    self releaseChildren
+    self stopWith: #normal
+    nil
+
+  /// Replace the history by that of the next run, and start it. `closing` is
+  /// the `WorkflowContinuedAsNew` at the end of the old run.
+  ///
+  /// The old run's children are told first. Once its history is gone, no
+  /// process could tell them after a crash.
+  startNextRun: closing :: ExduraEvent -> Nil =>
+    self releaseChildren
+    next := self.record startOfNextRun: closing
+    (Result tryDo: [self.store startNextRun: self.workflowId events: #(next) to: self.file]
+    ) match: [
+      Result ok: held -> [
+        self.file := held file
+        self beginNextRun: held events
+      ] value;
+      Result error: e -> self storageFailed: e
+    ]
+
+  beginNextRun: events :: List(ExduraEvent) -> Nil =>
+    self.record := ExecutionRecord fromHistory: self.workflowId events: events
+    self.lastEventId := events last eventId
+    self.unread := #()
+    self.replaying := false
+    // Queries that still wait are answered by the new run.
+    self.heldQueries := self.heldQueries ifNil: [#()]
+    self.queryProgress := QueryProgress new
+    self forgetBody
+    self report
+    self proceed
+
+  /// Forget what is known from running the body, or from the history.
+  forgetBody -> Nil =>
+    self.step := nil
+    self.heartbeats := #{}
+    self.inbox := SignalInbox new
+    self.queries := QueryState new
+    self.openChildren := #{}
+    self.closedChildren := #{}
+    self.cancelRequested := false
+    nil
+
+  /// Close without letting the body clean up, because the parent closed
+  /// (SPEC.md §4.7).
+  stopForParent: cancelled :: Boolean -> Nil =>
+    self writeHeartbeat
+    self.ended ifTrue: [^nil]
+    self stopWork
+    (cancelled or: [self.cancelRequested])
+      ifTrue: [self closeCancelled]
+      ifFalse: [self close: #WorkflowFailed payload: #{#error => "Parent workflow closed"}]
+
+  /// Stop the body, and the activity it waits for.
+  stopWork -> Nil =>
+    self.body isNil ifFalse: [self.body kill]
+    self.body := nil
+    self stopActivity
+    self.step := nil
+    self stopKept
+    self.unread := #()
+    nil
+
+  /// The body will not be in the step of the kept activity again.
+  stopKept -> Nil =>
+    self.kept ifNotNil: [:running | self stopAttempt: running step]
+    self.kept := nil
+    nil
+
+  // --- Private: replacing a body that lost its code ---
+  //
+  // This process, its history and a running activity stay. Only the body
+  // starts again, from the top, and nothing is appended for that. Inputs that
+  // come meanwhile are recorded as ever, and wait in `unread` for the new body.
+  //
+  // A new body has a new mark, so one body is replaced at most once for each
+  // move of the mark. If that is too often (`ReloadLosses`), the execution is
+  // suspended, as after too many crashes. A body that is parked in a step cannot
+  // have killed itself, so its loss does not count.
+
+  /// Whether `problem` is due to a reload. The body is then replaced.
+  renewsFor: problem :: Exception -> Boolean =>
+    lost := (LoadedCode isMissingFor: problem) and: [self.bodyLosses mayBeReload]
+    lost ifTrue: [self renew]
+    lost
+
+  /// Kill the body because a block that it made has lost its code. The new one
+  /// starts when the old one has ended, so that no late call of the old one is
+  /// taken for the new one's.
+  renew -> Nil =>
+    self.renewing ifTrue: [^nil]
+    self.renewing := true
+    self setAside ifFalse: [^nil]
+    self.body isNil ifFalse: [self.body kill]
+    nil
+
+  /// Leave the step of a lost body, but keep its activity running. Whatever
+  /// else it waited for is started again from the history. Suspends the
+  /// execution and answers false if a body was lost too often.
+  setAside -> Boolean =>
+    parked := self.step notNil
+    self.queryProgress := self.queryProgress restarted
+    self.heldQueries := self.heldQueries ifNil: [#()]
+    self.step match: [
+      // If the body only enters the step, a running activity is `kept` still.
+      running :: ActivityStep ->
+        self.entering ifFalse: [self.kept := KeptActivity step: running reports: #()];
+      _ -> nil
+    ]
+    self.step := nil
+    parked ifTrue: [^true]
+    self.bodyLosses isSpent ifTrue: [
+      self suspend: "Its body was lost {ReloadLosses limit} times within a minute, while classes were loaded"
+      ^false
+    ]
+    self.bodyLosses := self.bodyLosses counted
+    true
+
+  /// The old body has ended. Start a new one on the history.
+  replayBody -> Nil =>
+    (self.renewing or: [self setAside]) ifFalse: [^nil]
+    self.renewing := false
+    LoadedCode settle: self.record workflowType since: self.bodyVersion
+    Logger
+      warning: "exdura: a reload took the code of workflow {self.workflowId}; it is replayed"
+      metadata: #{#workflowId => self.workflowId}
+    (Result tryDo: [self.store read: self.workflowId]) match: [
+      Result ok: events -> [
+        self forgetBody
+        self.unread := self stepsIn: events
+        self.replaying := true
+        events do: [:event | self note: event]
+        self startBody
+      ] value;
+      Result error: e -> self suspend: (self whyStorageFailed: e)
+    ]
+
+  /// Keep a report about the kept activity for when the new body is in its
+  /// step. Answers false if it is about another attempt.
+  postpone: selector :: Symbol with: args :: List -> Boolean =>
+    kept := self.kept
+    (kept isNil or: [(kept isAbout: args first) not]) ifTrue: [^false]
+    self.kept := kept report: selector with: args
+    true
+
+  /// Go on with the kept activity if the body is in its step again. Answers
+  /// false if there is none for this step.
+  adopt: step :: ActivityStep -> Boolean =>
+    kept := self.kept
+    (kept isNil or: [kept step commandId =/= step commandId]) ifTrue: [^false]
+    self.step := kept step withCaller: step caller
+    self.postponed := kept reports
+    self.kept := nil
+    true
+
+  /// Go on with the kept activity if it is that of the step the body enters, so
+  /// that whatever stops the step stops it too.
+  adoptKept -> Nil =>
+    self.step match: [
+      activity :: ActivityStep -> self adopt: activity;
+      _ -> nil
+    ]
+    nil
+
+  /// Act on what was reported about the adopted activity.
+  handlePostponed -> Nil =>
+    reports := self.postponed
+    self.postponed := #()
+    reports do: [:report |
+      {selector :: Symbol, args :: List} := report
+      self perform: selector withArguments: args
+    ]
+    nil
+
+  /// Stop for good without closing the execution. Appends nothing.
+  suspend: reason :: String -> Nil =>
+    self.ended := true
+    self stopWork
+    self registryProcess suspended: self.workflowId reason: reason process: self!
+    self stopWith: #normal
+    nil
+
+  mismatch: next :: ExduraEvent asked: asked :: String -> Nil =>
+    self suspend: (NonDeterminismError
+      describe: self.workflowId
+      eventId: next eventId
+      recorded: (self describe: next)
+      asked: asked
+    )
+
+  describe: event :: ExduraEvent -> String =>
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    event eventType match: [
+      #ActivityScheduled -> "{payload at: #activityClass}>>{payload at: #selector}";
+      #VersionMarker -> "version {(payload at: #name) printString} as {payload at: #version}";
+      #ChildWorkflowStarted -> "child workflow {payload at: #workflowType}";
+      #ValueRecorded -> "a recorded value, {payload at: #kind}";
+      type -> type asString
+    ]
+
+  /// End this process at once, because of an error in a call. The caller is not
+  /// answered, and the supervisor starts the process again.
+  crash: problem :: Exception -> Nil =>
+    self engineRuns ifTrue: [
+      Logger
+        error: "exdura: the process of {self.workflowId} crashed: {problem message}"
+        metadata: #{#workflowId => self.workflowId}
+    ]
+    self kill
+    nil
+
+  /// Whether the registry and the pool are there.
+  engineRuns -> Boolean =>
+    (ExecutionRegistry named: self.registry) isOk and: [(ActivityPool named: self.pool) isOk]
+
+  report -> Nil => self registryProcess update: self.record!
+
+  registryProcess -> ExecutionRegistry =>
+    (ExecutionRegistry named: self.registry) unwrap
+
+  // --- Private: parent and children ---
+  //
+  // The registry passes on every message between a parent and a child. It
+  // handles one message at a time, and an execution's process is known there
+  // before it asks anything. So a close that the asker does not see in the
+  // record it reads is one that it is sent a message about.
+  childOf: event :: ExduraEvent -> String =>
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    childId :: String := payload at: #childWorkflowId
+    childId
+
+  /// Act on the close of the parent run if its message was lost, or came
+  /// before this process could get it (SPEC.md §4.7).
+  heedClosedParent -> Nil =>
+    self.record parentWorkflowId isNil ifTrue: [^nil]
+    cancelled :: Boolean | Nil := self registryProcess
+      perform: #parentCloseOf:
+      withArguments: #(self.workflowId)
+      timeout: #infinity
+    cancelled isNil ifFalse: [self parentClosed: cancelled]
+    nil
+
+  /// Start the children that a crash kept from starting, and collect the
+  /// ones that closed meanwhile (SPEC.md §6.2).
+  reconcileChildren -> Nil =>
+    self.openChildren values
+      do: [:started | self.ended ifFalse: [self childClosed: (self runChild: started)]]
+    nil
+
+  /// Have the registry start a child, unless it has an execution already.
+  /// Answers the child's record.
+  runChild: started :: ExduraEvent -> ExecutionRecord =>
+    payload :: Dictionary(Dynamic, Dynamic) := started payload
+    record :: ExecutionRecord := self registryProcess
+      perform: #startChild:
+      withArguments: #(
+        (ExecutionRecord new: #{
+          #workflowId => (payload at: #childWorkflowId),
+          #workflowType => (payload at: #workflowType),
+          #args => (payload at: #args),
+          #parentWorkflowId => self.workflowId,
+          #parentClosePolicy => (payload at: #parentClosePolicy)
+        }
+        )
+      )
+      timeout: #infinity
+    record
+
+  /// Tell the children that still run that this run closed. A child acts on
+  /// its own policy.
+  releaseChildren -> Nil =>
+    cancelled := self.record status =:= #cancelled
+    self.openChildren isEmpty
+      ifFalse: [self registryProcess parentClosed: self.openChildren keys cancelled: cancelled!]
+    nil
+
+  /// Append one event, and answer it as stored. Answers nil, and suspends the
+  /// execution, if that fails; the caller must then do nothing more (SPEC.md
+  /// §9).
+  record: type :: Symbol payload: payload :: Dictionary -> ExduraEvent | Nil =>
+    self recordAll: #(ExduraEvent new: #{#eventType => type, #payload => payload})
+
+  /// Append events in one write, and answer the last one. See
+  /// `record:payload:`.
+  recordAll: events :: List(ExduraEvent) -> ExduraEvent | Nil =>
+    appended := Result tryDo: [
+      self.store append: self.workflowId after: self.lastEventId events: events to: self.file
+    ]
+    appended match: [
+      Result ok: held -> [
+        stored := held events
+        self.file := held file
+        last := stored last
+        self.lastEventId := last eventId
+        self.record := last eventType =:= #WorkflowStarted
+          ifTrue: [ExecutionRecord fromHistory: self.workflowId events: stored]
+          ifFalse: [self.record closedBy: last]
+        stored do: [:event | self note: event]
+        last eventType =:= #ChildWorkflowStarted ifTrue: [self runChild: last]
+        last
+      ] value;
+      Result error: e -> [
+        self storageFailed: e
+        nil
+      ] value
+    ]
+
+  /// An append or a swap failed. If another process has taken over the history,
+  /// the execution is its business, and this one must not even suspend it.
+  storageFailed: problem :: Exception -> Nil =>
+    reason := problem match: [
+      e :: EventStoreError -> e reason;
+      _ -> nil
+    ]
+    reason match: [
+      {#io, _, #estale} -> [
+        self kill
+        nil
+      ] value;
+      _ -> self suspend: (self whyStorageFailed: problem)
+    ]
+
+  /// The message of an error of the store. For a file operation that failed, it
+  /// also says what to do.
+  whyStorageFailed: problem :: Exception -> String =>
+    reason := problem match: [
+      e :: EventStoreError -> e reason;
+      _ -> nil
+    ]
+    reason match: [
+      {#io, _, #eexist} -> problem message;
+      {#io, _, _} ->
+        "{problem message}. Fix the cause, for example free disk space, and then resume the workflow";
+      _ -> problem message
+    ]
+
+  // --- Private: steps ---
+
+  /// Take the step that begins with a command event: `step` answers it from
+  /// the event, which is the recorded one on a replay, and a new one
+  /// otherwise. The recorded one must agree on `keys` (SPEC.md §6.3). `step`
+  /// answers nil for one that this code cannot use.
+  command: type :: Symbol
+      payload: payload :: Dictionary(Symbol, Dynamic)
+      agreeing: keys :: List(Symbol)
+      asked: asked :: String
+      caller: caller :: ReplyTo
+      step: step :: Block(ExduraEvent, WorkflowStep | RecordedAnswer | Nil) -> Nil =>
+    [self takeCommand: type payload: payload agreeing: keys asked: asked caller: caller step: step]
+      on: Exception
+      do: [:e | self crash: e]
+
+  takeCommand: type :: Symbol
+      payload: payload :: Dictionary(Symbol, Dynamic)
+      agreeing: keys :: List(Symbol)
+      asked: asked :: String
+      caller: caller :: ReplyTo
+      step: step :: Block(ExduraEvent, WorkflowStep | RecordedAnswer | Nil) -> Nil =>
+    ((self isFree: caller) and: [self deliverWaitingInputs: caller]) ifFalse: [^nil]
+    self.unread isEmpty ifTrue: [
+      recorded := self record: type payload: payload
+      recorded isNil ifFalse: [self begin: (step value: recorded) from: recorded asked: asked]
+      ^nil
+    ]
+    event := self nextEvent
+    found :: Dictionary(Dynamic, Dynamic) := event payload
+    agrees := event eventType =:= type
+      and: [keys allSatisfy: [:key | (found at: key ifAbsent: [nil]) =:= (payload at: key)]]
+    self begin: (agrees ifTrue: [step value: event] ifFalse: [nil]) from: event asked: asked
+
+  begin: step :: WorkflowStep | RecordedAnswer | Nil
+      from: event :: ExduraEvent
+      asked: asked :: String -> Nil =>
+    step match: [
+      nil -> self mismatch: event asked: asked;
+      answer :: RecordedAnswer -> [
+        answer caller reply: answer value
+        nil
+      ] value;
+      waiting -> self park: waiting
+    ]
+
+  recordValue: kind :: Symbol value: value :: Number caller: caller :: ReplyTo -> Nil =>
+    self
+      command: #ValueRecorded
+      payload: #{#kind => kind, #value => value}
+      agreeing: #(#kind)
+      asked: "a recorded value, {kind}"
+      caller: caller
+      step: [:event |
+        recorded :: Dictionary(Dynamic, Dynamic) := event payload
+        RecordedAnswer value: (recorded at: #value) caller: caller
+      ]
+
+  /// Take a wait. One with a deadline begins with a `WaitStarted`, even if it
+  /// is satisfied at once.
+  ///
+  /// One without a deadline leaves no event, so nothing in the history would
+  /// tell which inputs came before it. It therefore delivers waiting inputs
+  /// one at a time, and only until it is satisfied. The rest are left to the
+  /// next step, whether they arrived before this one or after.
+  wait: wait :: WaitStep timeout: timeout :: Timeout -> Nil =>
+    timeout match: [
+      ms :: Integer -> self
+        command: #WaitStarted
+        payload: #{#kind => wait kind, #name => wait name, #deadline => Time nowMs + ms}
+        agreeing: #(#kind, #name)
+        asked: "a wait for {wait awaited}"
+        caller: wait caller
+        step: [:event |
+          recorded :: Dictionary(Dynamic, Dynamic) := event payload
+          wait withCommandId: event eventId |> withDeadline: (recorded at: #deadline)
+        ];
+      _ ->
+        [(self isFree: wait caller) ifTrue: [self park: wait] ifFalse: [nil]]
+          on: Exception
+          do: [:e | self crash: e]
+    ]
+
+  /// Whether the body is in no other step, and may take this one. It can be in
+  /// one if it runs processes of its own. A body that is being replaced gets no
+  /// answer.
+  isFree: caller :: ReplyTo -> Boolean =>
+    self.renewing ifTrue: [^false]
+    self.step isNil ifTrue: [
+      self noteReplayed
+      ^true
+    ]
+    caller replyError: (self errorOf: [self error: "The workflow is already in another step"])
+    false
+
+  /// Deliver the inputs that lie before the next step's own event. Answers
+  /// false if one of them ended the step.
+  deliverWaitingInputs: caller :: ReplyTo -> Boolean =>
+    [self.unread isEmpty not and: [self isInput: self.unread first]] whileTrue: [
+      problem := self deliver: self nextEvent
+      self.renewing ifTrue: [^false]
+      problem isNil ifFalse: [
+        caller replyError: problem
+        ^false
+      ]
+    ]
+    true
+
+  /// Park the body in a step. It takes the events that are recorded already,
+  /// and if they do not end it, starts what it waits for (SPEC.md §6.2).
+  park: step :: WorkflowStep -> Nil =>
+    self.step := step
+    self.entering := true
+    self checkWait
+    self catchUp
+    self.entering := false
+    self.step match: [
+      // One that is asked to stop was adopted for that.
+      activity :: ActivityStep -> (activity cancel notNil or: [self adopt: activity])
+        ifTrue: [nil]
+        ifFalse: [
+          self.activityLosses := AttemptLosses new
+          self dispatch: activity
+        ];
+      timer :: TimerStep -> self arm: timer token at: timer fireAt;
+      wait :: WaitStep -> wait deadline match: [
+        deadline :: Integer -> self arm: wait token at: deadline;
+        _ -> nil
+      ];
+      _ -> nil
+    ]
+    self noteReplayed
+    self handlePostponed
+    // The replaced body was not beyond a step that is still open.
+    (self.step notNil and: [self.unread isEmpty])
+      ifTrue: [self.queryProgress := self.queryProgress caughtUp]
+    self releaseQueries
+
+  // A step that waits for its activity to stop takes nothing more. What
+  // comes meanwhile is delivered by the next step, as on a replay.
+  catchUp -> Nil =>
+    [self isTaking and: [self.unread isEmpty not]] whileTrue: [self take: self nextEvent]
+    nil
+
+  isTaking -> Boolean =>
+    self.step match: [
+      nil -> false;
+      activity :: ActivityStep -> activity cancel isNil;
+      _ -> true
+    ]
+
+  nextEvent -> ExduraEvent =>
+    event := self.unread first
+    self.unread := self.unread rest
+    event
+
+  /// Record what became of the step, and act on it. A step whose attempt was
+  /// asked to stop raises the cancellation, whatever became of the attempt.
+  settle: type :: Symbol payload: payload :: Dictionary -> Nil =>
+    closing := ExduraEvent new: #{#eventType => type, #payload => payload}
+    event := self recordAll: (self unwrittenHeartbeat add: closing)
+    event isNil ifTrue: [^nil]
+    self stoppingWith match: [
+      nil -> self take: event;
+      problem -> self failStep: problem
+    ]
+
+  /// Act on an event that was recorded while the body was parked.
+  take: event :: ExduraEvent -> Nil =>
+    self.step match: [
+      nil -> nil;
+      step -> self take: event in: step
+    ]
+
+  take: event :: ExduraEvent in: step :: WorkflowStep -> Nil =>
+    (self isInput: event) ifTrue: [
+      problem := self deliver: event
+      problem match: [
+        nil -> self checkWait;
+        error ->
+          event eventType =:= #CancelRequested
+            ifTrue: [self deliverCancel: error]
+            ifFalse: [self interruptStep: error]
+      ]
+      ^nil
+    ]
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    belongs := (step outcomeTypes includes: event eventType)
+      and: [(payload at: #commandId) =:= step commandId]
+    belongs ifFalse: [^self mismatch: event asked: step awaited]
+    event eventType match: [
+      #ActivityAttemptFailed -> self nextAttempt: step;
+      #ActivityCompleted -> self endStep: (ActivityOutcome completed: (payload at: #result));
+      #ActivityFailed -> self endStep: (ActivityOutcome failed: (payload at: #error));
+      #ActivityTimedOut ->
+        self endStep: ((payload at: #reason ifAbsent: [#timeout]) =:= #heartbeatTimeout
+          ifTrue: [ActivityOutcome heartbeatTimedOut]
+          ifFalse: [ActivityOutcome timedOut]
+        );
+      #TimerFired -> self endStep: nil;
+      #WaitTimedOut ->
+        self interruptStep: (self
+          errorOf: [WaitTimeoutError signal: "Timed out waiting for {step awaited}"]
+        );
+      _ -> nil
+    ]
+
+  /// Answer the parked step.
+  endStep: value :: Object -> Nil =>
+    self.step match: [
+      nil -> nil;
+      step -> [
+        self.step := nil
+        step caller reply: value
+        nil
+      ] value
+    ]
+
+  /// Raise an error from the parked step. What it waited for is given up.
+  interruptStep: problem :: Error -> Nil =>
+    self adoptKept
+    self writeHeartbeat
+    self stopActivity
+    self failStep: problem
+
+  /// Answer the parked step with an error.
+  failStep: problem :: Error -> Nil =>
+    self.step match: [
+      nil -> nil;
+      step -> [
+        self.step := nil
+        step caller replyError: problem
+        nil
+      ] value
+    ]
+
+  /// The time of a timer or a deadline has come.
+  stepDue: token :: Reference -> Nil =>
+    (self currentStep: token) match: [
+      timer :: TimerStep ->
+        self
+          settle: #TimerFired
+          payload: #{#commandId => timer commandId, #duration => timer duration};
+      wait :: WaitStep -> self settle: #WaitTimedOut payload: #{#commandId => wait commandId};
+      _ -> nil
+    ]
+
+  /// Send `{#stepDue, token}` at a time in milliseconds since the epoch, or
+  /// at once if it has passed.
+  arm: token :: Reference at: time :: Integer -> Nil =>
+    left := time - Time nowMs
+    self send: {#stepDue, token} after: (left > 0 ifTrue: [left] ifFalse: [0])
+
+  // --- Private: inputs ---
+
+  /// Record an input, answer its sender, and act on it.
+  input: type :: Symbol payload: payload :: Dictionary -> Nil =>
+    sender := self deferReply
+    [self take: type payload: payload from: sender] on: Exception do: [:e | self crash: e]
+
+  take: type :: Symbol payload: payload :: Dictionary from: sender :: ReplyTo -> Nil =>
+    (self record: type payload: payload) match: [
+      nil -> [
+        sender replyError: (self errorOf: [
+          EventStoreError
+            signal: "The history of {self.workflowId} could not be written, so the outcome is unknown"
+            reason: {#outcomeUnknown, self.workflowId}
+        ]
+        )
+        nil
+      ] value;
+      event -> [
+        sender reply: nil
+        self arrived: event
+      ] value
+    ]
+
+  /// Record an input that no one waits for an answer to, and act on it.
+  accept: type :: Symbol payload: payload :: Dictionary -> Nil =>
+    (self record: type payload: payload) match: [
+      nil -> nil;
+      event -> self arrived: event
+    ]
+
+  /// Act on a recorded input if the body is parked. Otherwise the body's next
+  /// step does (SPEC.md §5.2).
+  arrived: event :: ExduraEvent -> Nil =>
+    self.unread := self.unread add: event
+    self catchUp
+
+  isInput: event :: ExduraEvent -> Boolean =>
+    #(#SignalReceived, #CancelRequested, #ChildWorkflowCompleted, #ChildWorkflowFailed)
+      includes: event eventType
+
+  /// Act on a recorded input. Answers the error that it raises in the step
+  /// where it is delivered, or nil.
+  deliver: event :: ExduraEvent -> Error | Nil =>
+    event eventType match: [
+      #CancelRequested -> self errorOf: [CancellationError signal: "Workflow cancelled"];
+      #SignalReceived -> self deliverSignal: event;
+      _ -> [
+        self.closedChildren := self.closedChildren at: (self childOf: event) put: event
+        nil
+      ] value
+    ]
+
+  deliverSignal: event :: ExduraEvent -> Error | Nil =>
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    signal := Signal name: (payload at: #signalName) payload: (payload at: #payload)
+    self.inbox := self.inbox keep: signal
+    (Result tryDo: [self.inbox handle: signal]) match: [
+      Result ok: inbox -> [
+        self.inbox := inbox
+        nil
+      ] value;
+      Result error: e -> (self renewsFor: e) ifTrue: [nil] ifFalse: [self asError: e]
+    ]
+
+  /// End the parked wait if it is satisfied.
+  checkWait -> Nil =>
+    self.step match: [
+      wait :: WaitStep -> wait kind matchExhaustive: [
+        #signal -> wait name ifNotNil: [:name | self checkSignal: name];
+        #child -> wait name ifNotNil: [:childId | self checkChild: childId];
+        #condition -> wait condition ifNotNil: [:condition | self checkCondition: condition]
+      ];
+      _ -> nil
+    ]
+
+  checkSignal: name :: String -> Nil =>
+    (self.inbox take: name) match: [
+      {signal :: Signal, rest :: SignalInbox} -> [
+        self.inbox := rest
+        self endStep: signal payload
+      ] value;
+      _ -> nil
+    ]
+
+  checkChild: childId :: String -> Nil =>
+    (self.closedChildren at: childId ifAbsent: [nil]) match: [
+      nil -> nil;
+      closing -> [
+        payload :: Dictionary(Dynamic, Dynamic) := closing payload
+        closing eventType =:= #ChildWorkflowCompleted
+          ifTrue: [self endStep: (payload at: #result)]
+          ifFalse: [
+            self interruptStep: (self
+              errorOf: [Error signal: "Child workflow failed: {payload at: #error}"]
+            )
+          ]
+      ] value
+    ]
+
+  checkCondition: condition :: Block(Dictionary(Symbol, Dynamic), Object) -> Nil =>
+    (Result tryDo: [condition value: self.inbox variables]) match: [
+      Result ok: holds -> holds =:= true ifTrue: [self endStep: nil] ifFalse: [nil];
+      Result error: e ->
+        (self renewsFor: e) ifTrue: [nil] ifFalse: [self interruptStep: (self asError: e)]
+    ]
+
+  /// The error that `block` raises, for a caller that is answered later.
+  errorOf: block :: Block(Object) -> Error =>
+    self asError: (Result tryDo: block) error
+
+  /// `e` as an error that a parked caller can be answered with.
+  asError: e :: Exception -> Error =>
+    e match: [
+      error :: Error -> error;
+      other -> self errorOf: [Error signal: other message]
+    ]
+
+  // What a lost body still sends must not count for the new one.
+  queriesChanged: queries :: QueryState -> Nil =>
+    self.renewing ifTrue: [^nil]
+    self.queries := queries
+    self.queryProgress := self.queryProgress changed
+    self releaseQueries
+
+  /// Answer the queries that wait, if the body is ready for them.
+  releaseQueries -> Nil =>
+    held := self.heldQueries ifNil: [^nil]
+    (self.renewing or: [self.queryProgress isReady not]) ifTrue: [^nil]
+    self.heldQueries := nil
+    held do: [:query | self answerQuery: query]
+    nil
+
+  /// Answer a query now, or once the body is ready. If its handler has lost its
+  /// code, that is once the body is replaced.
+  answerQuery: query :: Tuple -> Nil =>
+    held := self.heldQueries
+    held isNil ifFalse: [
+      self.heldQueries := held add: query
+      ^nil
+    ]
+    {name, caller :: ReplyTo} := query
+    (Result tryDo: [self.queries answer: name for: self.workflowId]) match: [
+      Result ok: answer -> caller reply: answer;
+      Result error: e -> [
+        lost := (self asError: e) reason =:= {#queryStateNotAvailable, self.workflowId}
+        (lost and: [self.bodyLosses mayBeReload]) ifFalse: [
+          caller replyError: (self asError: e)
+          ^nil
+        ]
+        self renew
+        self answerQuery: query
+      ] value
+    ]
+    nil
+
+  // --- Private: activities ---
+  dispatch: step :: ActivityStep -> Nil =>
+    self.step := step
+    self.activityLosses := self.activityLosses startedIn: step activityClass
+    pool := (ActivityPool named: self.pool) unwrap
+    pool dispatch: (ActivityDispatch
+      token: step token
+      owner: self
+      activityClass: step activityClass
+      selector: step selector
+      args: step args
+      lastDetails: (self.heartbeats at: step commandId ifAbsent: [nil])
+    )!
+    nil
+
+  /// The step, if `token` is its current one.
+  currentStep: token :: Reference -> WorkflowStep | Nil =>
+    self.step match: [
+      nil -> nil;
+      step -> step token =:= token ifTrue: [step] ifFalse: [nil]
+    ]
+
+  /// The attempt that `token` names, if it is the current one or is kept.
+  attempt: token :: Reference -> WorkflowStep | Nil =>
+    self.kept match: [
+      nil -> self currentStep: token;
+      kept -> (kept isAbout: token) ifTrue: [kept step] ifFalse: [self currentStep: token]
+    ]
+
+  /// Take the changes of the step that `attempt:` answered.
+  putAttempt: step :: ActivityStep -> Nil =>
+    (self.kept ifNil: [false] ifNotNil: [:running | running isAbout: step token])
+      ifTrue: [self.kept := self.kept ifNotNil: [:running | running withStep: step]]
+      ifFalse: [self.step := step]
+    nil
+
+  attemptTimedOut: token :: Reference -> Nil =>
+    (self postpone: #attemptTimedOut: with: #(token)) ifTrue: [^nil]
+    (self currentStep: token) match: [
+      step :: ActivityStep ->
+        self
+          timeOut: step
+          reason: #timeout
+          error: "Timed out after {step options startToCloseTimeout} ms";
+      _ -> nil
+    ]
+
+  /// The heartbeat timeout may have passed. A heartbeat since it was set
+  /// puts it off. So does one that waits in the mailbox, because this process
+  /// was busy, such as with a slow sync. This looks again behind those.
+  heartbeatDue: token :: Reference -> Nil =>
+    (self silentAttempt: token) isNil ifFalse: [self send: {#heartbeatMissed, token} after: 0]
+    nil
+
+  heartbeatMissed: token :: Reference -> Nil =>
+    silent := self silentAttempt: token
+    silent isNil ifTrue: [^nil]
+    (self postpone: #heartbeatDue: with: #(token)) ifTrue: [^nil]
+    self
+      timeOut: silent
+      reason: #heartbeatTimeout
+      error: "No heartbeat for {silent options heartbeatTimeout} ms"
+
+  /// The attempt if its heartbeat timeout has passed. If it has not, answers nil,
+  /// and `heartbeatDue:` comes again when it will have.
+  silentAttempt: token :: Reference -> ActivityStep | Nil =>
+    (self attempt: token) match: [
+      step :: ActivityStep -> [
+        limit := step options heartbeatTimeout ifNil: [^nil]
+        left := step lastBeat + limit - (Time monotonic: #millisecond)
+        left > 0 ifTrue: [
+          self send: {#heartbeatDue, token} after: left
+          ^nil
+        ]
+        step
+      ] value;
+      _ -> nil
+    ]
+
+  /// Kill an attempt that ran out of time, and retry it or end its step.
+  timeOut: step :: ActivityStep reason: reason :: Symbol error: error :: String -> Nil =>
+    self stopActivity
+    (self retries: step errorClass: nil)
+      ifTrue: [self retry: step error: error]
+      ifFalse: [
+        self settle: #ActivityTimedOut payload: #{#commandId => step commandId, #reason => reason}
+      ]
+
+  // --- Private: heartbeats and cancellation ---
+
+  // What a cancel request does to a running activity is decided here: in
+  // `deliverCancel:`, and in `retries:errorClass:` and `settle:payload:`,
+  // which act on how an attempt that was asked to stop ended.
+
+  /// Deliver a cancel request to the parked step.
+  ///
+  /// A running attempt with a heartbeat timeout is asked to stop: its next
+  /// heartbeat raises, and the step raises once the attempt has ended, so
+  /// that cleanup never runs beside it. The timeouts still apply. Any other
+  /// step raises at once, and its attempt is killed.
+  ///
+  /// On a replay no attempt is running, so the step raises at once. An outcome
+  /// recorded after the request is that of an attempt that was asked to stop,
+  /// and it is consumed with the step. A crash while the attempt was stopping
+  /// left none. The attempt died with the process, and is not run again.
+  ///
+  /// A kept attempt is running, so it is stopped as it would have been.
+  deliverCancel: problem :: Error -> Nil =>
+    self adoptKept
+    self.step match: [
+      nil -> nil;
+      activity :: ActivityStep -> (self canStopGently: activity)
+        ifTrue: [self askToStop: activity with: problem]
+        ifFalse: [
+          self.unread := self.unread reject: [:event | self isOutcome: event of: activity]
+          self interruptStep: problem
+        ];
+      _ -> self interruptStep: problem
+    ]
+
+  canStopGently: step :: ActivityStep -> Boolean =>
+    step task notNil and: [step options heartbeatTimeout notNil]
+
+  askToStop: step :: ActivityStep with: problem :: Error -> Nil =>
+    self.step := step withCancel: problem
+    (ActivityPool named: self.pool) unwrap cancel: step token!
+    nil
+
+  isOutcome: event :: ExduraEvent of: step :: ActivityStep -> Boolean =>
+    (#(#ActivityCompleted, #ActivityFailed, #ActivityTimedOut) includes: event eventType)
+      and: [(event payload at: #commandId ifAbsent: [nil]) =:= step commandId]
+
+  /// The error that the parked step raises once its attempt has ended, if the
+  /// attempt was asked to stop.
+  stoppingWith -> Error | Nil =>
+    self.step match: [
+      nil -> nil;
+      step :: ActivityStep -> step cancel;
+      _ -> nil
+    ]
+
+  /// Whether another attempt follows. None follows a cancel request.
+  retries: step :: ActivityStep errorClass: errorClass :: String | Nil -> Boolean =>
+    step cancel isNil and: [step options retriesAfter: step attempt errorClass: errorClass]
+
+  /// Write the details that are not written yet, or set a time to, so that
+  /// no more than one is written per interval.
+  writeHeartbeatWhenDue -> Nil =>
+    self.step match: [
+      nil -> nil;
+      step :: ActivityStep -> [
+        written := step writtenAt
+        left := written isNil
+          ifTrue: [0]
+          ifFalse: [written + self.heartbeatWriteInterval - (Time monotonic: #millisecond)]
+        left <= 0
+          ifTrue: [self writeHeartbeat]
+          ifFalse: [
+            step flushDue ifFalse: [
+              self.step := step withFlushDue: true
+              self send: {#flushDue, step token} after: left
+            ]
+          ]
+        nil
+      ] value;
+      _ -> nil
+    ]
+
+  flushDue: token :: Reference -> Nil =>
+    (self postpone: #flushDue: with: #(token)) ifTrue: [^nil]
+    (self currentStep: token) match: [
+      step :: ActivityStep -> [
+        self.step := step withFlushDue: false
+        step unwritten isNil ifFalse: [self writeHeartbeatWhenDue]
+        nil
+      ] value;
+      _ -> nil
+    ]
+
+  /// Write the details that are not written yet, if there are any. The interval
+  /// to the next write begins once they are on disk.
+  writeHeartbeat -> Nil =>
+    events := self unwrittenHeartbeat
+    events isEmpty ifTrue: [^nil]
+    self recordAll: events
+    self.step match: [
+      step :: ActivityStep -> [
+        self.step := step withWrittenAt: (Time monotonic: #millisecond)
+        nil
+      ] value;
+      _ -> nil
+    ]
+
+  /// The event for the details of the parked step that are not written yet,
+  /// if there are any. The caller records it.
+  unwrittenHeartbeat -> List(ExduraEvent) =>
+    self.step match: [
+      nil -> #();
+      step :: ActivityStep -> [
+        step unwritten match: [
+          nil -> #();
+          held -> [
+            self.step := step withUnwritten: nil
+            #(
+              (ExduraEvent new: #{
+                #eventType => #ActivityHeartbeat,
+                #payload => #{#commandId => step commandId, #details => held first}
+              }
+              )
+            )
+          ] value
+        ]
+      ] value;
+      _ -> #()
+    ]
+
+  /// A step with an outcome is not run again, so its details are not read.
+  forgetHeartbeat: event :: ExduraEvent -> Nil =>
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    commandId :: Integer := payload at: #commandId
+    self.heartbeats := self.heartbeats removeKey: commandId
+    nil
+
+  noteHeartbeat: event :: ExduraEvent -> Nil =>
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    commandId :: Integer := payload at: #commandId
+    self.heartbeats := self.heartbeats at: commandId put: (payload at: #details)
+    nil
+
+  /// Record a failed attempt, and wait for the next.
+  retry: step :: ActivityStep error: error :: String -> Nil =>
+    self
+      settle: #ActivityAttemptFailed
+      payload: #{#commandId => step commandId, #attempt => step attempt, #error => error}
+    self.step match: [
+      next :: ActivityStep ->
+        self send: {#backoffOver, next token} after: (step options backoffAfter: step attempt);
+      _ -> nil
+    ]
+
+  /// Make the parked step's attempt again, because it was lost to a reload.
+  /// One that was asked to stop is not made again: the step raises, as on a
+  /// replay after a crash.
+  runAgain -> Nil =>
+    self writeHeartbeat
+    self.step match: [
+      nil -> nil;
+      step :: ActivityStep -> step cancel match: [
+        nil -> [
+          Logger
+            warning: "exdura: a reload took the code of {step activityClass}>>{step selector} in workflow {self.workflowId}; attempt {step attempt} runs again"
+            metadata: #{#workflowId => self.workflowId}
+          again := step forAttempt: step attempt
+          delay := self.activityLosses delay
+          delay =:= 0
+            ifTrue: [self dispatch: again]
+            ifFalse: [
+              self.step := again
+              self send: {#backoffOver, again token} after: delay
+            ]
+        ] value;
+        problem -> self failStep: problem
+      ];
+      _ -> nil
+    ]
+
+  nextAttempt: step :: WorkflowStep -> Nil =>
+    step match: [
+      activity :: ActivityStep -> [
+        self.step := activity forAttempt: activity attempt + 1
+        // On a replay, they may be those of the kept attempt.
+        self.entering ifFalse: [self.activityLosses := AttemptLosses new]
+        nil
+      ] value;
+      _ -> nil
+    ]
+
+  backoffOver: token :: Reference -> Nil =>
+    (self postpone: #backoffOver: with: #(token)) ifTrue: [^nil]
+    (self currentStep: token) match: [
+      step :: ActivityStep -> self dispatch: step;
+      _ -> nil
+    ]
+
+  /// Kill the running attempt, or take it out of the pool's queue.
+  stopActivity -> Nil =>
+    self.step match: [
+      step :: ActivityStep -> self stopAttempt: step;
+      _ -> nil
+    ]
+
+  stopAttempt: step :: ActivityStep -> Nil =>
+    task := step task
+    task isNil ifFalse: [
+      task kill
+      ^nil
+    ]
+    (ActivityPool named: self.pool) unwrap withdraw: step token!
+    nil
+
+  /// Deliver `message` to `handleInfo:` after `delay` milliseconds, as
+  /// `{#later, 0, message}`. One timer holds at most 2^32 - 1 ms, so a longer
+  /// delay is made of several.
+  send: message :: Object after: delay :: Integer -> Nil =>
+    part := delay > 4294967295 ifTrue: [4294967295] ifFalse: [delay]
+    Timer send: {#later, delay - part, message} to: self after: part
+    nil

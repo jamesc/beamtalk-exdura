@@ -19,6 +19,10 @@ typed TestCase subclass: HistoryRepairTest
 
   bytesAt: path :: String -> Binary => (File readBinary: path) unwrap
 
+  /// The frames of the history, after the header, which is another one after each
+  /// take-over.
+  frames -> Binary => ScratchStore framesAt: self path
+
   threeEvents -> List(ExduraEvent) =>
     self.store
       append: "wf-1"
@@ -34,7 +38,8 @@ typed TestCase subclass: HistoryRepairTest
     events := self threeEvents
     whole := self bytesAt: self path
     kept := EventFrame encode: (events take: 2)
-    (kept size + 1 to: whole size - 1) do: [:length |
+    keptSize := FileIdentity headerSize + kept size
+    (keptSize + 1 to: whole size - 1) do: [:length |
       [File delete: self path ++ ".torn"] value
       self put: (whole part: 0 size: length)
       // Reading leaves the file as it is: its owner may be appending.
@@ -46,21 +51,21 @@ typed TestCase subclass: HistoryRepairTest
         equals: length
 
       self
-        assert: (self.store repair: "wf-1")
+        assert: (self.store takeOver: "wf-1")
         equals: (events take: 2)
       self
-        assert: (self bytesAt: self path)
+        assert: self frames
         equals: kept
       self
         assert: (self bytesAt: self path ++ ".torn")
-        equals: (whole part: kept size size: length - kept size)
+        equals: (whole part: keptSize size: length - keptSize)
     ]
 
   testARepairedHistoryIsAppendedTo -> Nil =>
     events := self threeEvents
     whole := self bytesAt: self path
     self put: (whole part: 0 size: whole size - 1)
-    self.store repair: "wf-1"
+    self.store takeOver: "wf-1"
     more := self.store
       append: "wf-1"
       after: 2
@@ -71,26 +76,28 @@ typed TestCase subclass: HistoryRepairTest
     self threeEvents
     whole := self bytesAt: self path
     self put: <<whole/binary, "abc">>
-    self.store repair: "wf-1"
+    self.store takeOver: "wf-1"
     self put: <<whole/binary, "de">>
-    self.store repair: "wf-1"
+    self.store takeOver: "wf-1"
     self assert: (self bytesAt: self path ++ ".torn") equals: (Binary fromIolist: "abcde")
 
-  testRepairOfAWholeHistoryChangesNothing -> Nil =>
+  testRepairOfAWholeHistoryKeepsItsFrames -> Nil =>
     events := self threeEvents
+    whole := self frames
+    self assert: (self.store takeOver: "wf-1") equals: events
+    self assert: self frames equals: whole
     before := ScratchStore contentsUnder: self.dir
-    self assert: (self.store repair: "wf-1") equals: events
-    self assert: (ScratchStore contentsUnder: self.dir) equals: before
-    self assert: (self.store repair: "wf-2") isEmpty
+    self assert: before size equals: 2
+    self assert: (self.store takeOver: "wf-2") isEmpty
     self assert: (ScratchStore contentsUnder: self.dir) equals: before
 
   testAFirstAppendCutShortLeavesNoExecution -> Nil =>
     self threeEvents
     whole := self bytesAt: self path
-    self put: (whole part: 0 size: 20)
-    // Only an empty file may go; this one still has bytes in it.
+    self put: (whole part: 0 size: FileIdentity headerSize + 20)
+    // Only a file without a frame may go; this one has part of one.
     self deny: (self.store deleteEmpty: "wf-1")
-    self assert: (self.store repair: "wf-1") isEmpty
+    self assert: (self.store takeOver: "wf-1") isEmpty
     self assert: (self.store deleteEmpty: "wf-1")
     self deny: (self.store hasExecution: "wf-1")
     self deny: (File exists: self path)
@@ -115,27 +122,52 @@ typed TestCase subclass: HistoryRepairTest
       #formatter => {#logger_formatter, #{#single_line => true}}
     }
     ((Erlang logger) add_handler: #historyRepairTest module: #logger_std_h config: config) unwrap
-    self.store repair: "wf-1"
+    self.store takeOver: "wf-1"
     (Erlang logger_std_h) filesync: #historyRepairTest
     (Erlang logger) remove_handler: #historyRepairTest
     logged := (File readAll: log) unwrap
     self assert: (logged includesSubstring: "wf-1.etf.torn")
     self assert: (logged includesSubstring: "the history of wf-1")
 
+  // === Files of earlier builds, without a header ===
+  testAHistoryWithoutAHeaderIsRead -> Nil =>
+    events := self.store
+      append: "wf-1"
+      after: 0
+      events: #(
+        ScratchStore started: "wf-1",
+        ScratchStore event: #TimerFired payload: #{#commandId => 1}
+      )
+    frames := self frames
+    self put: frames
+    self assert: (self.store hasHistory: "wf-1")
+    self assert: (self.store read: "wf-1") equals: events
+    held := self.store take: "wf-1"
+    self assert: held events equals: events
+    self assert: self frames equals: frames
+    self.store
+      append: "wf-1"
+      after: 2
+      events: #(ScratchStore event: #TimerFired payload: #{})
+      to: held file
+    self assert: (self.store read: "wf-1") size equals: 3
+
   // === Damage ===
   refusesDamageAt: offset :: Integer -> Nil =>
-    before := ScratchStore contentsUnder: self.dir
+    before := self frames
     reason := {#damaged, "wf-1", offset}
     self assert: (ScratchStore reasonFrom: [self.store read: "wf-1"]) equals: reason
-    self assert: (ScratchStore reasonFrom: [self.store repair: "wf-1"]) equals: reason
+    self assert: (ScratchStore reasonFrom: [self.store takeOver: "wf-1"]) equals: reason
     self assert: (ScratchStore reasonFrom: [self.store recordFor: "wf-1"]) equals: reason
     self assert: (self.store hasHistory: "wf-1")
-    self assert: (ScratchStore contentsUnder: self.dir) equals: before
+    self assert: self frames equals: before
+    self assert: (ScratchStore contentsUnder: self.dir) size equals: 2
 
   testDamageInAnyFrameIsAnErrorThatChangesNothing -> Nil =>
     events := self threeEvents
     whole := self bytesAt: self path
-    offsets := #(0, 1, 2) collect: [:n | (EventFrame encode: (events take: n)) size]
+    offsets := #(0, 1, 2)
+      collect: [:n | FileIdentity headerSize + (EventFrame encode: (events take: n)) size]
     offsets do: [:start |
       // The length, its checksum, the event's checksum and the event.
       #(0, 4, 8, 12, 20) do: [:field |
@@ -169,3 +201,31 @@ typed TestCase subclass: HistoryRepairTest
     self
       assert: (self.store partialRecordFor: "wf-1")
       equals: (ExecutionRecord new: #{#workflowId => "wf-1"})
+
+  // === Leftovers ===
+
+  /// Put files in `events/`, and answer them all once `block` has run.
+  leftOf: names :: List(String) after: block :: Block(Object) -> List(String) =>
+    names do: [:name | (File writeAll: "{self.dir}/events/{name}" contents: "x") unwrap]
+    block value
+    (File listDirectory: "{self.dir}/events") unwrap sort
+
+  testAnExecutionDeletesOnlyItsOwnLeftovers -> Nil =>
+    others := #(
+      "wf-1.cancelled", "wf-1.etf", "wf-1.etf.foo.etf.7.new", "wf-1.etf.torn", "wf-10.etf.7.new",
+      "wf-1x.etf.7.new", "wf.1.etf.7.new"
+    )
+    own := #("wf-1.cancelled.9.new", "wf-1.etf.7.new", "wf-1.etf.torn.8.new")
+    self
+      assert: (self leftOf: others ++ own after: [self.store deleteLeftoversOf: "wf-1"])
+      equals: others sort
+    // A dot in an id is only a dot.
+    kept := others reject: [:name | name =:= "wf.1.etf.7.new"]
+    self
+      assert: (self leftOf: others after: [self.store deleteLeftoversOf: "wf.1"])
+      equals: kept sort
+
+  testTheStartDeletesTheLeftoversOfAll -> Nil =>
+    kept := #("wf-1.cancelled", "wf-1.etf", "wf-1.etf.torn")
+    names := #("wf-1.cancelled.9.new", "wf-1.cancelled.tmp", "wf-1.etf.7.new", "wf-2.etf.new")
+    self assert: (self leftOf: kept ++ names after: [self.store deleteLeftovers]) equals: kept

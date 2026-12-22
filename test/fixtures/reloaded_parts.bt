@@ -1,0 +1,52 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The blocks and the helper methods that `ReloadedWorkflow` and
+/// `ReloadedActivity` take from another class, so that a test can reload that
+/// class alone.
+///
+/// ## Examples
+/// ```beamtalk
+/// ReloadedParts listen: ctx
+/// ```
+typed Object subclass: ReloadedParts
+
+  /// Register the query "state", which answers the field `stage`.
+  class registerQueries: ctx :: WorkflowContext -> Nil =>
+    ctx setState: #stage to: "new"; onQuery: "state" do: [:snap | snap stage]
+    nil
+
+  /// Handle the signal "add", which adds its payload to `n`.
+  class listen: ctx :: WorkflowContext -> Nil =>
+    ctx setVar: #n to: 0; onSignal: "add" do: [:payload :: Integer :vars :: Dictionary |
+      vars at: #n put: (vars at: #n) + payload
+    ]
+    nil
+
+  /// Handle the signal "refuse" by raising an error.
+  class refuse: ctx :: WorkflowContext -> Nil =>
+    ctx onSignal: "refuse" do: [:_payload :_vars | self error: "refused"]
+    nil
+
+  /// A condition that holds once `n` is at least `count`.
+  class reaches: count :: Integer -> Block =>
+    [:vars :: Dictionary | (vars at: #n) >= count]
+
+  /// A block that doubles a number.
+  class doubler -> Block => [:number :: Integer | number * 2]
+
+  /// A handler that changes `n`, notes that it ran, and only then uses
+  /// `inner`.
+  class handlerAround: inner :: Block in: tableName :: Symbol -> Block =>
+    [:payload :: Integer :vars :: Dictionary |
+      changed := vars at: #n put: (vars at: #n) + payload
+      GateActivity count: #handled in: tableName by: 1
+      changed at: #n put: (inner value: (changed at: #n))
+    ]
+
+  /// Wait in the calling process until the test releases `key`.
+  class hold: key :: String in: tableName :: Symbol -> Symbol =>
+    table := Ets named: tableName
+    GateActivity count: {#holding, key} in: tableName by: 1
+    [(table at: {#released, key} ifAbsent: [false])] whileFalse: [Timer sleep: 2]
+    #held

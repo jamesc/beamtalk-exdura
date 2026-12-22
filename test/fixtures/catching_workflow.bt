@@ -1,0 +1,16 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A workflow that catches every error its activities raise.
+///
+/// ## Examples
+/// ```beamtalk
+/// core start: CatchingWorkflow id: "wf-1" args: #("boom")
+/// ```
+Workflow subclass: CatchingWorkflow
+
+  /// Answer the message of the error that `crashIt:` raises.
+  class run: input :: Object ctx: ctx :: WorkflowContext -> Object =>
+    [ctx runActivity: PoolTestActivities method: #crashIt: with: #(input)]
+      on: Error
+      do: [:e | "caught: {e message}"]

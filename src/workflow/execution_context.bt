@@ -1,0 +1,247 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The `ctx` a workflow body uses for its steps (SPEC.md §4).
+///
+/// It holds no state: each step is a call to the execution process, which
+/// answers when the step's outcome is known, however long that takes. The
+/// methods run in the body's process.
+///
+/// Once the execution is asked to cancel, the step the body is in, or enters
+/// next, raises a `CancellationError`. Steps after that run as usual, so that
+/// the body can clean up (SPEC.md §4.8).
+///
+/// ## Examples
+/// ```beamtalk
+/// Workflow subclass: OrderWorkflow
+///   class run: order :: Object ctx: ctx :: WorkflowContext -> Object =>
+///     ctx runActivity: OrderActivities method: #reserveInventory: with: #(order)
+/// ```
+typed Value subclass: ExecutionContext
+  field: execution :: ExecutionProcess
+
+  // === Activities ===
+
+  /// Run an activity once and answer its result. Raises an `Error` with the
+  /// reason if it fails.
+  ///
+  ///   ctx runActivity: OrderActivities method: #chargePayment: with: #(order)
+  runActivity: activityClass :: Class method: selector :: Symbol with: args :: List -> Dynamic =>
+    self runActivity: activityClass method: selector with: args options: #{}
+
+  /// Run an activity with a timeout or a retry policy, and answer its
+  /// result. Raises an `Error` with the reason if its last attempt fails or
+  /// times out, or, before anything is recorded, if an option is not valid.
+  ///
+  ///   ctx
+  ///     runActivity: OrderActivities
+  ///     method: #chargePayment:
+  ///     with: #(order)
+  ///     options: #{#retryPolicy => #{#maximumAttempts => 3}}
+  runActivity: activityClass :: Class
+      method: selector :: Symbol
+      with: args :: List
+      options: options :: Dictionary -> Dynamic =>
+    ActivityOptions fromDictionary: options
+    outcome :: ActivityOutcome := self
+      call: #runActivity:selector:args:options:
+      with: #(activityClass name asString, selector, args, options)
+    outcome isCompleted ifTrue: [^outcome result]
+    outcome isTimedOut ifTrue: [
+      outcome error match: [
+        nil -> self error: "Activity timed out";
+        reason -> self error: "Activity timed out: {reason}"
+      ]
+    ]
+    self error: "Activity failed: {outcome error}"
+
+  // === Timers ===
+
+  /// Wait for `duration` milliseconds. The time it ends is recorded, so a
+  /// restart does not make it longer (SPEC.md §4.4). Answers nil.
+  ///
+  ///   ctx sleep: 60000
+  sleep: duration :: Integer -> Dynamic =>
+    self call: #sleep: with: #((self checkDelay: duration))
+
+  // === Signals and variables ===
+
+  /// Set a workflow variable. Answers nil.
+  ///
+  ///   ctx setVar: #approved to: false
+  setVar: name :: Symbol to: value :: Object -> Dynamic =>
+    self call: #setVar:to: with: #(name, value)
+
+  /// The value of a workflow variable, or nil if it was never set.
+  ///
+  ///   ctx getVar: #approved   // => false
+  getVar: name :: Symbol -> Dynamic => self call: #getVar: with: #(name)
+
+  /// Run a block for each signal of this name that is delivered from now on.
+  /// The block gets the payload and the variables, and answers the new
+  /// variables. An error it raises is raised by the step the workflow is in.
+  /// Answers nil.
+  ///
+  ///   ctx onSignal: "approve" do: [:payload :vars | vars at: #approved put: true]
+  onSignal: name :: String do: block :: SignalHandler -> Dynamic =>
+    self call: #onSignal:do: with: #(name, block)
+
+  /// Wait for a signal, and answer its payload: that of the oldest one of
+  /// this name that no earlier wait took. `timeout` is in milliseconds, or
+  /// `#infinity`. Raises a `WaitTimeoutError` if it passes first.
+  ///
+  ///   ctx waitForSignal: "approve" timeout: #infinity
+  waitForSignal: name :: String timeout: timeout :: Timeout -> Dynamic =>
+    self call: #waitForSignal:timeout: with: #(name, (self checkTimeout: timeout))
+
+  /// Wait until a block answers true for the workflow variables. `timeout`
+  /// is in milliseconds, or `#infinity`. Raises a `WaitTimeoutError` if it
+  /// passes first.
+  ///
+  ///   ctx waitForCondition: [:vars | vars at: #approved] timeout: 86400000
+  waitForCondition: condition :: Block(Dictionary(Symbol, Dynamic), Object)
+      timeout: timeout :: Timeout -> Dynamic =>
+    self call: #waitForCondition:timeout: with: #(condition, (self checkTimeout: timeout))
+
+  // === Child workflows ===
+
+  /// Start another workflow as a child of this one, and answer its handle
+  /// without waiting for it. See `startChildWorkflow:method:with:options:`.
+  ///
+  ///   handle := ctx startChildWorkflow: ProcessItem method: #run: with: #(item)
+  ///   handle result
+  startChildWorkflow: workflowClass :: Class
+      method: selector :: Symbol
+      with: args :: List -> ChildExecutionHandle =>
+    self startChildWorkflow: workflowClass method: selector with: args options: #{}
+
+  /// Start a child workflow with options (SPEC.md §4.7).
+  ///
+  /// `#parentClosePolicy` says what happens to the child if it still runs when
+  /// this run closes. `#terminate`, the default, stops it without cleanup.
+  /// `#requestCancel` asks it to cancel. `#abandon` leaves it running.
+  ///
+  /// The method is always `#run:`. Raises, and records nothing, for another
+  /// method, an unknown option, or another policy.
+  ///
+  ///   ctx
+  ///     startChildWorkflow: ProcessItem
+  ///     method: #run:
+  ///     with: #(item)
+  ///     options: #{#parentClosePolicy => #abandon}
+  startChildWorkflow: workflowClass :: Class
+      method: selector :: Symbol
+      with: args :: List
+      options: options :: Dictionary -> ChildExecutionHandle =>
+    selector =:= #run: ifFalse: [
+      self error: "The method of a child workflow must be #run:, not {selector printString}"
+    ]
+    options keys do: [:key |
+      key =:= #parentClosePolicy
+        ifFalse: [self error: "Unknown child workflow option {key printString}"]
+    ]
+    policy := options at: #parentClosePolicy ifAbsent: [#terminate]
+    (#(#terminate, #requestCancel, #abandon) includes: policy) ifFalse: [
+      self error: "#parentClosePolicy must be #terminate, #requestCancel or #abandon, not {policy printString}"
+    ]
+    childId :: String := self
+      call: #startChild:args:policy:
+      with: #(workflowClass name asString, (self checkArgs: args), policy)
+    ChildExecutionHandle childWorkflowId: childId ctx: self
+
+  /// Wait for a child to close, for `ChildExecutionHandle result:`.
+  ///
+  ///   ctx resultOfChild: handle childWorkflowId timeout: 30000
+  resultOfChild: childId :: String timeout: timeout :: Timeout -> Dynamic =>
+    self call: #waitForChild:timeout: with: #(childId, (self checkTimeout: timeout))
+
+  // === Continue-as-new ===
+
+  /// A request to go on as a new run, with these start arguments and an empty
+  /// history. It does nothing until the body answers it, as its last act
+  /// (SPEC.md §4.9). Raises if the arguments are not a List.
+  ///
+  /// Children of this run that still run are handled as at any other close.
+  /// Variables, and signals that no wait took, are not carried over.
+  ///
+  ///   nextCursor isNil ifTrue: ["done"] ifFalse: [ctx continueAsNew: #(nextCursor)]
+  continueAsNew: args :: List -> ContinueAsNewRequest =>
+    ContinueAsNewRequest args: (self checkArgs: args)
+
+  // === Time and randomness ===
+
+  /// The current time in milliseconds since the epoch. It is recorded, so a
+  /// replay answers the same (SPEC.md §4.11).
+  ///
+  ///   ctx now   // => 1710000005000
+  now -> Dynamic => self call: #now with: #()
+
+  /// A random Float in [0, 1). It is recorded, so a replay answers the same.
+  ///
+  ///   ctx random   // => 0.4181
+  random -> Dynamic => self call: #random with: #()
+
+  // === Versions ===
+
+  /// Mark a place where the code changed, and answer the version to run
+  /// (SPEC.md §4.10).
+  ///
+  /// A new execution records `defaultVersion` here and answers it. A replay
+  /// answers the recorded version, or `0` if the history was written before
+  /// the version point was in the code. If the recorded version is above
+  /// `maxVersion`, newer code wrote it, and the execution is suspended.
+  ///
+  /// Signals and a cancel request that wait are not delivered here, but at
+  /// the next step.
+  ///
+  /// Raises, and records nothing, unless `1 <= defaultVersion <= maxVersion`.
+  ///
+  ///   v := ctx version: "payment-flow" defaultVersion: 2 maxVersion: 2
+  version: name :: String
+      defaultVersion: defaultVersion :: Integer
+      maxVersion: maxVersion :: Integer -> Dynamic =>
+    defaultVersion < 1 ifTrue: [
+      self
+        error: "The default version of {name printString} must be at least 1, not {defaultVersion}"
+    ]
+    defaultVersion > maxVersion ifTrue: [
+      self error: "The default version of {name printString}, {defaultVersion}, is above its maximum, {maxVersion}"
+    ]
+    self call: #version:default:max: with: #(name, defaultVersion, maxVersion)
+
+  // === Queries ===
+
+  /// Set a field of the query state. Answers nil.
+  ///
+  ///   ctx setState: #status to: "pending"
+  setState: name :: Symbol to: value :: Object -> Dynamic =>
+    self call: #setState:to: with: #(name, value)
+
+  /// Register the handler of a query. The block gets a snapshot that answers
+  /// each field of the query state by name, and must be pure
+  /// (SPEC.md §4.6). Answers nil.
+  ///
+  ///   ctx onQuery: "getStatus" do: [:snap | snap status]
+  onQuery: name :: String do: block :: QueryHandler -> Dynamic =>
+    self call: #onQuery:do: with: #(name, block)
+
+  // --- Private ---
+  call: selector :: Symbol with: args :: List -> Dynamic =>
+    self.execution perform: selector withArguments: args timeout: #infinity
+
+  checkTimeout: timeout :: Timeout -> Timeout =>
+    timeout =:= #infinity ifTrue: [timeout] ifFalse: [self checkDelay: timeout]
+
+  // Checked here, in the body, so that nothing is recorded for a bad value.
+  checkArgs: args :: Object -> List =>
+    args match: [
+      list :: List -> list;
+      _ -> self error: "Start arguments must be a List, not {args printString}"
+    ]
+
+  checkDelay: delay :: Object -> Integer =>
+    delay match: [
+      ms :: Integer when: [ms >= 0] -> ms;
+      _ ->
+        self error: "A time must be an Integer of milliseconds, 0 or more, not {delay printString}"
+    ]

@@ -61,6 +61,14 @@ typed Object subclass: WorkflowId
   ///   WorkflowId newRunToken size   // => 32
   class newRunToken -> String => (Erlang crypto strong_rand_bytes: 16) asHex
 
+  /// The run token of the parent run that started a child: the part of the
+  /// child's id before the `#` (SPEC.md §4.7).
+  ///
+  ///   WorkflowId runTokenOfChild: "0123456789abcdef0123456789abcdef#7"
+  ///   // => "0123456789abcdef0123456789abcdef"
+  class runTokenOfChild: childId :: String -> String =>
+    (childId split: "#") first
+
   class refuse: id :: String -> Never =>
     EventStoreError
       signal: "Invalid workflow id {id printString}: use 1 to 200 characters from [A-Za-z0-9._-], not starting with '.'"

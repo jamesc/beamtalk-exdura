@@ -1,0 +1,528 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// What the v0.3.0 engine does with the executions on disk when it starts
+/// (SPEC.md §6.2).
+///
+/// Each test stops the supervision tree, or writes the files that a crash at
+/// one moment leaves, and starts the tree again on the same data directory.
+/// `ExecutionContinueTest` has the crashes around a continue-as-new, and
+/// `ExecutionChildTest` those between a parent and a child.
+typed TestCase subclass: ExecutionRecoveryTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "executionRecoveryTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  store -> HistoryStore => ScratchCore storeOf: "executionRecoveryTest"
+
+  path: name :: String -> String => "{self store dataDir}/events/{name}"
+
+  started: id :: String class: workflowType :: String args: args :: List -> ExduraEvent =>
+    self started: id class: workflowType args: args parent: nil
+
+  started: id :: String
+      class: workflowType :: String
+      args: args :: List
+      parent: parentId :: String | Nil -> ExduraEvent =>
+    ScratchStore
+      event: #WorkflowStarted
+      payload: #{
+        #workflowId => id,
+        #workflowType => workflowType,
+        #args => args,
+        #runToken => WorkflowId newRunToken,
+        #parentWorkflowId => parentId,
+        #parentClosePolicy => #terminate
+      }
+
+  started: id :: String steps: steps :: List -> ExduraEvent =>
+    self started: id class: "ScriptedWorkflow" args: #((self engine script: steps))
+
+  /// Put a history of a `ScriptedWorkflow` on disk.
+  given: id :: String
+      steps: steps :: List
+      after: events :: List(ExduraEvent) -> List(ExduraEvent) =>
+    self engine write: id history: (events addFirst: (self started: id steps: steps))
+
+  /// Make it impossible to write or delete the file `name`.
+  block: name :: String -> Nil =>
+    (File mkdir: (self path: name)) unwrap
+    (File writeAll: (self path: "{name}/x") contents: "") unwrap
+
+  resultOf: id :: String -> List =>
+    record := self engine await: id
+    self assert: record suspended isNil
+    self assert: record status equals: #completed
+    result :: List := record result
+    result
+
+  suspensionOf: id :: String -> String =>
+    record := self engine core getExecution: id
+    self assert: record status equals: #running
+    self assert: (self engine processOfOrNil: id) isNil
+    record suspended ifNil: [""]
+
+  // === Each kind of step in flight ===
+  testCompletedActivitiesAreNotRunAgain -> Nil =>
+    steps := #({#activity, "a"}, {#activity, "b"}, {#signal, "go", #infinity}, {#activity, "c"})
+    self engine open
+    self engine run: "wf-1" steps: steps
+    ScratchCore waitFor: "both activities" until: [(self engine history: "wf-1") size =:= 5]
+    before := self engine core getExecution: "wf-1"
+    self engine restart
+    self assert: (self engine core getExecution: "wf-1") equals: before
+    self engine core signal: "wf-1" name: "go" payload: 7
+    self assert: (self resultOf: "wf-1") equals: #(1, 1, 7, 1)
+    #("a", "b", "c") do: [:key | self assert: (self engine attemptsOf: key) equals: 1]
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #ActivityScheduled,
+        #ActivityCompleted, #SignalReceived, #ActivityScheduled, #ActivityCompleted,
+        #WorkflowCompleted
+      )
+
+  // The attempt that the stop cut short is made again, and recorded once.
+  testAnActivityInFlightRunsAgain -> Nil =>
+    self engine run: "wf-1" steps: #({#activity, "a"})
+    self engine awaitActivity: "a"
+    self engine restart
+    ScratchCore waitFor: "the second attempt" until: [(self engine attemptsOf: "a") =:= 2]
+    self engine open
+    self
+      assert: (self resultOf: "wf-1")
+      equals: #(2)
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #WorkflowCompleted)
+
+  // One failed attempt is recorded, and two are allowed.
+  testAttemptsThatFailedBeforeTheStopCount -> Nil =>
+    args := #(self engine table, "a", 10)
+    options := #{#retryPolicy => #{#maximumAttempts => 2, #initialInterval => 1}}
+    input := #{#activity => GateActivity, #method => #flaky:, #with => args, #options => options}
+    self engine
+      write: "wf-1"
+      history: #(
+        self started: "wf-1" class: "OneActivityWorkflow" args: #(input),
+        ScratchStore
+          event: #ActivityScheduled
+          payload: #{
+            #activityClass => "GateActivity",
+            #selector => #flaky:,
+            #args => args,
+            #options => options
+          },
+        ScratchStore
+          event: #ActivityAttemptFailed
+          payload: #{#commandId => 2, #attempt => 1, #error => "boom"}
+      )
+    self engine restart
+    self
+      assert: (self engine await: "wf-1") status
+      equals: #failed
+    self
+      assert: (self engine attemptsOf: "a")
+      equals: 1
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #ActivityAttemptFailed, #ActivityFailed,
+        #WorkflowFailed
+      )
+
+  // Its duration is an hour, so a timer that started over would not fire.
+  testATimerFiresAtItsRecordedTime -> Nil =>
+    #(200, -5000) eachWithIndex: [:left :n |
+      id := "wf-{n}"
+      fireAt := Time nowMs + left
+      timer := ScratchStore event: #TimerStarted payload: #{#duration => 3600000, #fireAt => fireAt}
+      self given: id steps: #({#sleep, 3600000}) after: #(timer)
+      self engine restart
+      self assert: (self resultOf: id) equals: #(nil)
+      history := self engine history: id
+      self
+        assert: (history collect: [:e | e eventType])
+        equals: #(#WorkflowStarted, #TimerStarted, #TimerFired, #WorkflowCompleted)
+      self assert: (history at: 3) timestamp >= fireAt
+    ]
+
+  testAWaitKeepsItsDeadline -> Nil =>
+    waiting := ScratchStore
+      event: #WaitStarted
+      payload: #{#kind => #signal, #name => "go", #deadline => Time nowMs + 100}
+    self given: "wf-1" steps: #({#signal, "go", 3600000}) after: #(waiting)
+    self engine restart
+    #[raised] := (self resultOf: "wf-1") asArray
+    {_, class, _} := raised
+    self assert: class equals: #WaitTimeoutError
+
+  // The first signal comes while the engine still reads the histories, and
+  // the others before most of the processes have begun.
+  testASignalSentRightAfterTheStartIsDelivered -> Nil =>
+    ids := (1 to: 40) asList collect: [:n | "wf-{n}"]
+    ids do: [:id | self engine run: id steps: #({#signal, "go", #infinity})]
+    self engine core stop
+    core := ExduraCore start: #{#dataDir => self store dataDir, #name => #executionRecoveryTest}
+    (Ets named: self engine table) at: #core put: core
+    ids reversed do: [:id | core signal: id name: "go" payload: id]
+    ids do: [:id |
+      self
+        assert: (self resultOf: id)
+        equals: #(id)
+      self
+        assert: (self engine typesOf: id)
+        equals: #(#WorkflowStarted, #SignalReceived, #WorkflowCompleted)
+    ]
+
+  testACancelRequestIsKept -> Nil =>
+    self engine run: "wf-1" steps: #({#hold, "a"}, {#uncaught, {#sleep, 3600000}})
+    self engine awaitHold: "a"
+    self engine core cancel: "wf-1"
+    self engine restart
+    self engine release: "a"
+    self assert: (self engine await: "wf-1") status equals: #cancelled
+
+  // === Children ===
+
+  // A second process of the child would run its activity once more.
+  testAChildIsResumedOnce -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#child, #c, #({#activity, "work"}), #{}}, {#result, #c, #infinity})
+    childId := (self engine awaitChildren: 1 of: "wf-1") first
+    self engine awaitActivity: "work"
+    self engine restart
+    ScratchCore waitFor: "the second attempt" until: [(self engine attemptsOf: "work") =:= 2]
+    self engine open
+    self
+      assert: (self resultOf: "wf-1")
+      equals: #(childId, #(2))
+    self
+      assert: (self engine attemptsOf: "work")
+      equals: 2
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(
+        #WorkflowStarted, #ChildWorkflowStarted, #ChildWorkflowCompleted, #WorkflowCompleted
+      )
+    self
+      assert: (self engine typesOf: childId)
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #WorkflowCompleted)
+
+  // The crash came before the child's start, or in its first append.
+  testAChildThatHadNotStartedIsStarted -> Nil =>
+    #(0, 7, 40) eachWithIndex: [:bytes :n |
+      id := "wf-{n}"
+      child := #({#sleep, 1})
+      started := self started: id steps: #({#child, #c, child, #{}}, {#result, #c, #infinity})
+      token :: String := started payload at: #runToken
+      childId := "{token}#2"
+      childStarted := ScratchStore
+        event: #ChildWorkflowStarted
+        payload: #{
+          #childWorkflowId => childId,
+          #workflowType => "ScriptedWorkflow",
+          #args => #((self engine script: child)),
+          #parentClosePolicy => #terminate
+        }
+      self engine write: id history: #(started, childStarted)
+      frame := EventFrame encode: #(started)
+      bytes > 0 ifTrue: [
+        (File writeBinary: (self path: "{childId}.etf") contents: (frame part: 0 size: bytes)
+        ) unwrap
+      ]
+      self engine restart
+      self assert: (self resultOf: id) equals: #(childId, #(nil))
+    ]
+
+  // Each parent is in the middle of a continue-as-new. The swaps come first,
+  // so a child finds that its parent run has closed before it takes a step.
+  testASwapIsFinishedBeforeAChildIsResumed -> Nil =>
+    childSteps := #((self engine script: #({#activity, "work"})))
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    childIds := ids collect: [:id |
+      started := self started: id steps: #()
+      token :: String := started payload at: #runToken
+      childId := "{token}#2"
+      self engine
+        write: id
+        history: #(
+          started,
+          ScratchStore
+            event: #ChildWorkflowStarted
+            payload: #{
+              #childWorkflowId => childId,
+              #workflowType => "ScriptedWorkflow",
+              #args => childSteps,
+              #parentClosePolicy => #terminate
+            },
+          ScratchStore
+            event: #WorkflowContinuedAsNew
+            payload: #{#args => #((self engine script: #({#sleep, 1})))}
+        )
+      self engine
+        write: childId
+        history: #((self started: childId class: "ScriptedWorkflow" args: childSteps parent: id))
+      childId
+    ]
+    self engine restart
+    childIds do: [:childId |
+      self assert: (self engine await: childId) error equals: "Parent workflow closed"
+      self assert: (self engine typesOf: childId) equals: #(#WorkflowStarted, #WorkflowFailed)
+    ]
+    ids do: [:id | self assert: (self resultOf: id) equals: #(nil)]
+
+  // === What is not resumed ===
+  testClosedExecutionsAreNotReplayed -> Nil =>
+    self engine open
+    self engine run: "wf-1" steps: #({#activity, "a"})
+    self engine run: "wf-2" steps: #({#activity, "b"}, {#fail, "boom"})
+    self engine run: "wf-3" steps: #({#activity, "c"}, {#uncaught, {#sleep, 3600000}})
+    self engine await: "wf-3" event: #TimerStarted
+    self engine core cancel: "wf-3"
+    ids := #("wf-1", "wf-2", "wf-3")
+    records := ids collect: [:id | self engine await: id]
+    self assert: (records collect: [:r | r status]) equals: #(#completed, #failed, #cancelled)
+    before := ScratchStore contentsUnder: self store dataDir
+    self engine restart
+    ids do: [:id | self assert: (self engine processOfOrNil: id) isNil]
+    self assert: (ids collect: [:id | self engine core getExecution: id]) equals: records
+    self assert: (ScratchStore contentsUnder: self store dataDir) equals: before
+    #("a", "b", "c") do: [:key | self assert: (self engine attemptsOf: key) equals: 1]
+
+  // A marker wins over a history that could go on, even one that cannot be
+  // read itself.
+  testAMarkedExecutionIsNotResumed -> Nil =>
+    #("wf-1", "wf-2", "wf-3") do: [:id | self given: id steps: #({#activity, id}) after: #()]
+    marked := self store markCancelled: (self store partialRecordFor: "wf-1")
+    (File writeBinary: (self path: "wf-2.cancelled") contents: <<0:128>>) unwrap
+    (File mkdir: (self path: "wf-3.cancelled")) unwrap
+    // Its history was cut short, and is still there for the marker's sake.
+    self store markCancelled: (ExecutionRecord new: #{#workflowId => "wf-4"})
+    (File writeBinary: (self path: "wf-4.etf") contents: Binary empty) unwrap
+    self engine restart
+    self assert: (self engine core getExecution: "wf-1") equals: marked
+    #("wf-1", "wf-2", "wf-3", "wf-4") do: [:id |
+      self assert: (self engine core getExecution: id) status equals: #cancelled
+      self assert: (self engine processOfOrNil: id) isNil
+      self assert: (self engine attemptsOf: id) equals: 0
+      self assert: (File exists: (self path: "{id}.etf"))
+    ]
+
+  // === One bad execution does not stop the others ===
+  testExecutionsThatCannotGoOnAreSuspended -> Nil =>
+    self engine open
+    #("a-good", "z-good") do: [:id | self given: id steps: #({#activity, id}) after: #()]
+    self engine
+      write: "no-class"
+      history: #(self started: "no-class" class: "NoSuchWorkflow" args: #())
+    self given: "damaged" steps: #({#activity, "damaged"}) after: #()
+    (File appendBinary: (self path: "damaged.etf") contents: <<0:128>>) unwrap
+    (File writeBinary: (self path: "unreadable.etf") contents: <<0:128>>) unwrap
+    (File mkdir: (self path: "directory.etf")) unwrap
+    self engine
+      write: "no-start"
+      history: #(ScratchStore event: #TimerFired payload: #{#commandId => 1})
+    self
+      given: "other-code"
+      steps: #({#now})
+      after: #(ScratchStore event: #TimerStarted payload: #{#duration => 5, #fireAt => 5})
+    bad := #{
+      "no-class" => "Workflow class NoSuchWorkflow not found",
+      "damaged" => "The history of damaged is damaged at byte",
+      "unreadable" => "The history of unreadable is damaged at byte 0",
+      "directory" => "Failed to read",
+      "no-start" => "does not begin with WorkflowStarted",
+      "other-code" => "NonDeterminismError"
+    }
+    before := bad keys
+      collect: [:id | Result tryDo: [ScratchStore framesAt: (self path: "{id}.etf")]]
+    self engine restart
+    #("a-good", "z-good") do: [:id | self assert: (self resultOf: id) equals: #(1)]
+    bad keysAndValuesDo: [:id :: String :problem :: String |
+      self engine await: id
+      self assert: ((self suspensionOf: id) includesSubstring: problem)
+    ]
+    after := bad keys
+      collect: [:id | Result tryDo: [ScratchStore framesAt: (self path: "{id}.etf")]]
+    self assert: after printString equals: before printString
+    self assert: (self engine core getExecution: "damaged") workflowType equals: "ScriptedWorkflow"
+    self assert: (self engine attemptsOf: "damaged") equals: 0
+
+  testASuspendedExecutionIsLoggedWithItsIdAndClass -> Nil =>
+    self engine write: "wf-1" history: #(self started: "wf-1" class: "NoSuchWorkflow" args: #())
+    self given: "wf-2" steps: #() after: #()
+    (File appendBinary: (self path: "wf-2.etf") contents: <<0:128>>) unwrap
+    log := "{self store dataDir}/log"
+    config := #{
+      #level => #error,
+      #config => #{#file => (Binary fromIolist: log) toBytes},
+      #formatter => {
+        #logger_formatter,
+        #{
+          #single_line => true,
+          #template => #(
+            #msg,
+            (Binary fromIolist: " id=") toBytes,
+            #workflowId,
+            (Binary fromIolist: " class=") toBytes,
+            #workflowType,
+            (Binary fromIolist: "\n") toBytes
+          )
+        }
+      }
+    }
+    handler := #executionRecoveryTest
+    ((Erlang logger) add_handler: handler module: #logger_std_h config: config) unwrap
+    self engine restart
+    self engine await: "wf-1"
+    (Erlang logger_std_h) filesync: handler
+    (Erlang logger) remove_handler: handler
+    logged := (File readAll: log) unwrap
+    self assert: (logged includesSubstring: "Workflow class NoSuchWorkflow not found id=<<""wf-1"">> class=<<""NoSuchWorkflow"">>"
+    )
+    self assert: (logged includesSubstring: "id=<<""wf-2"">> class=<<""ScriptedWorkflow"">>")
+
+  // Its body computes, and does not come to a step.
+  testAnExecutionThatIsSlowToReplayHoldsUpNothing -> Nil =>
+    self given: "a-slow" steps: #({#hold, "a"}) after: #()
+    self given: "b-fast" steps: #({#sleep, 1}) after: #()
+    self engine restart
+    self assert: (self resultOf: "b-fast") equals: #(nil)
+    self engine run: "c-new" steps: #({#sleep, 1})
+    self assert: (self resultOf: "c-new") equals: #(nil)
+    self assert: (self engine core getExecution: "a-slow") status equals: #running
+    self engine release: "a"
+    self assert: (self resultOf: "a-slow") equals: #(#held)
+
+  // === Files ===
+  testAStartThatWasCutShortLeavesNoExecution -> Nil =>
+    frame := EventFrame encode: #(self started: "wf-1" steps: #())
+    #(0, 5, 12, frame size - 1) do: [:size |
+      (File writeBinary: (self path: "wf-1.etf") contents: (frame part: 0 size: size)) unwrap
+      self engine restart
+      self
+        assert: (ScratchStore reasonFrom: [self engine core getExecution: "wf-1"])
+        equals: {#unknownExecution, "wf-1"}
+      self deny: (File exists: (self path: "wf-1.etf"))
+    ]
+    torn := (File readBinary: (self path: "wf-1.etf.torn")) unwrap
+    self assert: torn size equals: 5 + 12 + frame size - 1
+
+  testATornTailIsMovedAsideAndTheExecutionGoesOn -> Nil =>
+    self given: "wf-1" steps: #({#sleep, 1}) after: #()
+    timer := ScratchStore event: #TimerStarted payload: #{#duration => 1, #fireAt => 1}
+    frame := EventFrame encode: #(timer withEventId: 2)
+    (File appendBinary: (self path: "wf-1.etf") contents: (frame part: 0 size: 30)) unwrap
+    self engine restart
+    self
+      assert: (self resultOf: "wf-1")
+      equals: #(nil)
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #TimerStarted, #TimerFired, #WorkflowCompleted)
+    self
+      assert: (File readBinary: (self path: "wf-1.etf.torn")) unwrap
+      equals: (frame part: 0 size: 30)
+
+  // The second leftover is a directory with a file in it, which cannot be
+  // deleted like a file.
+  testLeftoversAreDeleted -> Nil =>
+    (File writeBinary: (self path: "a.etf.new") contents: <<1>>) unwrap
+    self block: "b.etf.new"
+    (File writeBinary: (self path: "c.cancelled.new") contents: <<1>>) unwrap
+    self given: "wf-1" steps: #({#sleep, 1}) after: #()
+    self engine restart
+    self assert: (self resultOf: "wf-1") equals: #(nil)
+    self deny: (File exists: (self path: "a.etf.new"))
+    self deny: (File exists: (self path: "c.cancelled.new"))
+
+  // The next run cannot be written.
+  testASwapThatCannotBeFinishedSuspends -> Nil =>
+    next := ScratchStore
+      event: #WorkflowContinuedAsNew
+      payload: #{#args => #((self engine script: #({#sleep, 1})))}
+    self given: "wf-1" steps: #() after: #(next)
+    self given: "wf-2" steps: #({#sleep, 1}) after: #()
+    BlockableStore block: (self path: "wf-1.etf")
+    before := (ScratchStore framesAt: (self path: "wf-1.etf"))
+    self engine restart
+    self assert: ((self suspensionOf: "wf-1") includesSubstring: "wf-1.etf.new")
+    self assert: (ScratchStore framesAt: (self path: "wf-1.etf")) equals: before
+    self assert: (self resultOf: "wf-2") equals: #(nil)
+    BlockableStore unblock: (self path: "wf-1.etf")
+    self engine restart
+    self assert: (self resultOf: "wf-1") equals: #(nil)
+
+  // It is not begun again from its arguments, which would repeat its steps.
+  testAResumedExecutionWhoseHistoryIsGoneIsSuspended -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    self engine restart
+    process := self engine processOf: "wf-1"
+    self engine core query: "wf-1" name: "status"
+    (File delete: (self path: "wf-1.etf")) unwrap
+    process kill
+    self engine await: "wf-1"
+    self assert: (self suspensionOf: "wf-1") equals: "It has no history"
+
+  // === Crashes ===
+
+  // The supervisor starts the four parts again, and nobody else is told.
+  testACrashOfTheRegistryResumesEverything -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    self engine run: "wf-2" steps: #()
+    self engine await: "wf-2"
+    core := self engine core
+    crashed := core registry pid
+    core registry kill
+    ScratchCore
+      waitFor: "another registry"
+      until: [(Result tryDo: [core registry pid =/= crashed]) valueOr: false]
+    core signal: "wf-1" name: "go" payload: 1
+    self assert: (self resultOf: "wf-1") equals: #(1)
+    self assert: (self resultOf: "wf-2") equals: #()
+
+  // The engine is stopped again and again, at any moment.
+  testAnyNumberOfRestartsGivesTheSameResult -> Nil =>
+    steps := #(
+      {#child, #c, #({#sleep, 1}, {#activity, "x"}), #{}},
+      {#sleep, 2},
+      {#version, "v", 1, 1},
+      {#result, #c, #infinity},
+      {#sleep, 1}
+    )
+    ids := (1 to: 10) asList collect: [:n | "wf-{n}"]
+    self engine open
+    ids do: [:id | self engine run: id steps: steps]
+    (1 to: 8) do: [:_ | self engine restart]
+    ids do: [:id |
+      #[childId :: String, slept, version, _, again] := (self resultOf: id) asArray
+      self assert: #(slept, version, again) equals: #(nil, 1, nil)
+      types := self engine typesOf: id
+      self
+        assert: (types reject: [:type | type =:= #ChildWorkflowCompleted])
+        equals: #(
+          #WorkflowStarted, #ChildWorkflowStarted, #TimerStarted, #TimerFired, #VersionMarker,
+          #TimerStarted, #TimerFired, #WorkflowCompleted
+        )
+      self
+        assert: types size
+        equals: 9
+      self
+        assert: (self engine typesOf: childId)
+        equals: #(
+          #WorkflowStarted, #TimerStarted, #TimerFired, #ActivityScheduled, #ActivityCompleted,
+          #WorkflowCompleted
+        )
+    ]

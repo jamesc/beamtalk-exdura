@@ -1,0 +1,25 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+typed TestCase subclass: ReloadLossesTest
+
+  // Another test's load would move the mark.
+  class serial -> Boolean => true
+
+  testNothingIsPutDownToAReloadWithoutOne -> Nil =>
+    self deny: ReloadLosses new started mayBeReload
+
+  testAnUnknownStartWasBeforeAReload -> Nil =>
+    self assert: ReloadLosses new mayBeReload
+
+  testItIsSpentAtTheLimit -> Nil =>
+    losses := (1 to: ReloadLosses limit - 1)
+      inject: ReloadLosses new
+      into: [:sum :: ReloadLosses :_n | sum counted]
+    self deny: losses isSpent
+    self assert: losses counted isSpent
+
+  testOldLossesDoNotCount -> Nil =>
+    old := (Time monotonic: #millisecond) - ReloadLosses window
+    losses := ReloadLosses new withTimes: ((1 to: ReloadLosses limit) collect: [:_n | old])
+    self deny: losses isSpent

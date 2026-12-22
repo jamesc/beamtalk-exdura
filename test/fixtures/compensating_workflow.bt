@@ -1,0 +1,23 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Runs one activity, and another to undo it if the workflow is cancelled, as
+/// the example in SPEC.md §4.8 does. The input is that of `ScriptedWorkflow`,
+/// for its table.
+///
+/// ## Examples
+/// ```beamtalk
+/// core start: CompensatingWorkflow id: "wf-1" args: #(#{#table => #my_table})
+/// ```
+Workflow subclass: CompensatingWorkflow
+
+  /// Run `GateActivity pass:` as "charge", then as "refund" if cancelled.
+  class run: input :: Object ctx: ctx :: WorkflowContext -> Object =>
+    script :: Dictionary := input
+    table := script at: #table
+    [ctx runActivity: GateActivity method: #pass: with: #(table, "charge")]
+      on: CancellationError
+      do: [:e |
+        ctx runActivity: GateActivity method: #pass: with: #(table, "refund")
+        e signal
+      ]

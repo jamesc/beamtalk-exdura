@@ -1,0 +1,95 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The options of one `runActivity:` step (SPEC.md §4.2), checked.
+///
+/// They are read from the dictionary the workflow passed. That dictionary
+/// is what the history records, so a replay reads the same options again.
+///
+/// ## Examples
+/// ```beamtalk
+/// options := ActivityOptions fromDictionary: #{#startToCloseTimeout => 60000}
+/// options startToCloseTimeout   // => 60000
+/// options retryPolicy           // => nil
+/// ```
+typed Value subclass: ActivityOptions
+  field: startToCloseTimeout :: Integer | Nil = nil
+  field: retryPolicy :: RetryPolicy | Nil = nil
+  field: heartbeatTimeout :: Integer | Nil = nil
+
+  /// Read options from a dictionary. Raises an `Error` naming the first key
+  /// or value that is not allowed, so a misspelt option is never ignored.
+  ///
+  ///   ActivityOptions fromDictionary: #{#retryPolicy => #{#maximumAttempts => 3}}
+  class fromDictionary: options :: Dictionary -> ActivityOptions =>
+    self
+      check: options
+      has: #(#startToCloseTimeout, #heartbeatTimeout, #retryPolicy)
+      in: "activity option"
+    timeout := options at: #startToCloseTimeout ifAbsent: [nil]
+    timeout isNil ifFalse: [self require: #startToCloseTimeout is: timeout atLeast: 1]
+    heartbeat := options at: #heartbeatTimeout ifAbsent: [nil]
+    heartbeat isNil ifFalse: [self require: #heartbeatTimeout is: heartbeat atLeast: 1]
+    self
+      startToCloseTimeout: timeout
+      retryPolicy: (self policyFrom: (options at: #retryPolicy ifAbsent: [nil]))
+      heartbeatTimeout: heartbeat
+
+  // --- Private ---
+  class policyFrom: policy :: Object -> RetryPolicy | Nil =>
+    policy isNil ifTrue: [^nil]
+    given := policy match: [
+      d :: Dictionary -> d;
+      _ -> self error: "#retryPolicy must be a Dictionary, not {policy printString}"
+    ]
+    self
+      check: given
+      has: #(
+        #maximumAttempts, #initialInterval, #backoffCoefficient, #maximumInterval,
+        #nonRetryableErrors
+      )
+      in: "retry policy key"
+    #(#maximumAttempts, #initialInterval, #maximumInterval) do: [:key |
+      value := given at: key ifAbsent: [nil]
+      value isNil ifFalse: [self require: key is: value atLeast: 0]
+    ]
+    coefficient := given at: #backoffCoefficient ifAbsent: [2.0]
+    ((coefficient isKindOf: Number) and: [coefficient >= 0])
+      ifFalse: [self error: "#backoffCoefficient must be a Number, 0 or more"]
+    names :: List(Symbol) := given at: #nonRetryableErrors ifAbsent: [#()]
+    (names isKindOf: List)
+      ifFalse: [self error: "#nonRetryableErrors must be a List of class names"]
+    RetryPolicy new: (given at: #nonRetryableErrors put: (names collect: [:name | name asString]))
+
+  class check: options :: Dictionary has: allowed :: List(Symbol) in: what :: String -> Nil =>
+    options keys
+      do: [:key | (allowed includes: key) ifFalse: [self error: "Unknown {what} {key printString}"]]
+
+  class require: key :: Symbol is: value :: Object atLeast: minimum :: Integer -> Nil =>
+    ((value isKindOf: Integer) and: [value >= minimum])
+      ifFalse: [self error: "#{key} must be an Integer, {minimum} or more, not {value printString}"]
+    nil
+
+  /// Whether a failed attempt is followed by another one.
+  ///
+  /// `errorClass` is the class name of the error, or nil for a timeout. With
+  /// no policy there is one attempt. A policy without `#maximumAttempts`
+  /// retries without limit (SPEC.md §4.2).
+  ///
+  ///   options retriesAfter: 1 errorClass: "Error"   // => true
+  retriesAfter: attempt :: Integer errorClass: errorClass :: String | Nil -> Boolean =>
+    self.retryPolicy match: [
+      policy :: RetryPolicy ->
+        (policy retriesExhausted: attempt) not
+          and: [(policy nonRetryableErrors includes: errorClass) not];
+      _ -> false
+    ]
+
+  /// Milliseconds to wait after failed attempt number `attempt`.
+  ///
+  ///   options backoffAfter: 2   // => 2000
+  backoffAfter: attempt :: Integer -> Integer =>
+    self.retryPolicy match: [
+      policy :: RetryPolicy -> policy intervalForAttempt: attempt;
+      _ -> 0
+    ]

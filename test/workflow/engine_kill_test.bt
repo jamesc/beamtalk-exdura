@@ -1,0 +1,114 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The `ExduraCore` process itself is killed, under a supervisor that starts
+/// it again. Its parts then end by themselves, and the next engine must wait
+/// until their names are free.
+typed TestCase subclass: EngineKillTest
+  field: app :: OuterSupervisor | Nil = nil
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    dir := ScratchStore freshDirectory: "engineKillTest"
+    HistoryStore openAt: dir
+    app := OuterSupervisor spawnWith: #{
+      #name => #engineKillTest,
+      #store => (BlockableStore new: #{#dataDir => dir})
+    }
+    self.app := app
+    table := "bench_{System uniqueId}" asAtom
+    Ets new: table type: #set
+    self.bench := EngineBench name: "engineKillTest" table: table
+    self findCore
+    self
+
+  tearDown -> Nil =>
+    app :: OuterSupervisor := self.app
+    app stop
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  /// Have the bench use the engine that runs now.
+  findCore -> Nil =>
+    app :: OuterSupervisor := self.app
+    (Ets named: self engine table) at: #core put: (app which: ExduraCore) unwrap
+    nil
+
+  pidOf: part :: String -> Pid | Nil =>
+    found :: Object := (Erlang erlang) whereis: "engineKillTest{part}" asAtom
+    found match: [
+      pid :: Pid -> pid;
+      _ -> nil
+    ]
+
+  corePid -> Pid =>
+    registry :: Pid := self pidOf: "Registry"
+    {_, core :: Pid} := (Erlang erlang) process_info: registry with: #parent
+    core
+
+  /// Kill the engine's process, and wait for the next engine.
+  killCore -> Nil =>
+    registry := self pidOf: "Registry"
+    self corePid kill
+    ScratchCore
+      waitFor: "another engine"
+      until: [
+        now := self pidOf: "Registry"
+        now notNil and: [now =/= registry]
+      ]
+    self findCore
+
+  // The supervisor gives up at more than ten restarts in a minute.
+  testKillsWhileChildrenStart -> Nil =>
+    self engine open
+    steps := (1 to: 40) asList collect: [:_ | {#childOf, ChildDoubler, #run:, #(1)}]
+    ids := (1 to: 24) asList collect: [:n | "wf-{n}"]
+    ids do: [:id | self engine run: id steps: steps]
+    (1 to: 8) do: [:_ |
+      Timer sleep: (Random nextInteger: 25)
+      self killCore
+    ]
+    ids do: [:id |
+      record := self engine await: id
+      self assert: record suspended equals: nil
+      self assert: record status equals: #completed
+    ]
+
+  // The registry waits for the supervisor of the executions, which has not
+  // stopped yet.
+  testTheRegistryDiesWithTheEngine -> Nil =>
+    executions :: Pid := self pidOf: "Executions"
+    registry :: Pid := self pidOf: "Registry"
+    core := self engine core
+    (Erlang erlang) suspend_process: executions
+    (Erlang erlang) spawn: [Result tryDo: [core start: ScriptedWorkflow id: "wf-1" args: #()]]
+    ScratchCore waitFor: #start_child inMailboxOf: executions
+    self corePid kill
+    ScratchCore waitFor: "the registry to die" until: [registry isAlive not]
+    self assert: executions isAlive
+    (Erlang erlang) resume_process: executions
+    ScratchCore waitFor: "another engine" until: [(self pidOf: "Registry") notNil]
+
+  // A process that does not stop is killed after 5 seconds.
+  testTheNextEngineWaitsForTheOldOne -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    old := self engine processOf: "wf-1"
+    (Erlang erlang) suspend_process: old pid
+    self killCore
+    self deny: old isAlive
+    self engine core signal: "wf-1" name: "go" payload: 1
+    self assert: (self engine await: "wf-1") result equals: #(1)
+
+  // It must not wait for that one to end.
+  testAnEngineWithATakenNameFailsAtOnce -> Nil =>
+    started := Time monotonic: #millisecond
+    outcome := Result tryDo: [
+      ExduraCore start: #{
+        #dataDir => (ScratchCore storeOf: "engineKillTest") dataDir,
+        #name => #engineKillTest
+      }
+    ]
+    self assert: outcome isError
+    self assert: (Time monotonic: #millisecond) - started < 5000

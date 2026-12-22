@@ -1,0 +1,69 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A query handler: given a snapshot that answers each field of the query
+/// state by name, it answers the query.
+type QueryHandler = Block(ActorSnapshot, Object)
+
+/// The query state of an execution and its query handlers (SPEC.md §4.6).
+///
+/// The execution process answers from it while the execution runs. When it
+/// closes, the registry keeps the last one, and callers evaluate it
+/// themselves.
+///
+/// ## Examples
+/// ```beamtalk
+/// queries := QueryState new
+///   set: #status to: "pending"
+///   |> onQuery: "getStatus" do: [:snap | snap status]
+/// queries answer: "getStatus" for: "order-123"   // => "pending"
+/// ```
+typed Value subclass: QueryState
+  field: fields :: Dictionary(Symbol, Dynamic) = #{}
+  field: handlers :: Dictionary(String, QueryHandler) = #{}
+
+  /// This query state with one field set.
+  ///
+  ///   queries set: #status to: "pending"
+  set: name :: Symbol to: value :: Object -> QueryState =>
+    self withFields: (self.fields at: name put: value)
+
+  /// This query state with a handler, in place of an earlier one of that
+  /// name.
+  ///
+  ///   queries onQuery: "getStatus" do: [:snap | snap status]
+  onQuery: name :: String do: block :: QueryHandler -> QueryState =>
+    self withHandlers: (self.handlers at: name put: block)
+
+  /// Run the handler of a query, and answer what it answers.
+  ///
+  /// Raises an `EventStoreError` with reason `{#unknownQuery, workflowId,
+  /// name}` if there is no such handler, `{#queryStateNotAvailable,
+  /// workflowId}` if reloads removed the handler's code, or `{#queryFailed,
+  /// workflowId, name}` if it raises.
+  ///
+  ///   queries answer: "getStatus" for: "order-123"   // => "pending"
+  answer: name :: String for: workflowId :: String -> Dynamic =>
+    handler := self.handlers at: name ifAbsent: [nil]
+    handler isNil ifTrue: [
+      EventStoreError
+        signal: "Workflow {workflowId} has no query {name printString}"
+        reason: {#unknownQuery, workflowId, name}
+    ]
+    snapshot := ActorSnapshot spawnWith: #{#fields => self.fields}
+    outcome := [Result tryDo: [handler value: snapshot]] ensure: [snapshot stop]
+    outcome match: [
+      Result ok: answer -> answer;
+      Result error: e -> self raise: e from: name for: workflowId
+    ]
+
+  // --- Private ---
+  raise: problem :: Exception from: name :: String for: workflowId :: String -> Never =>
+    (LoadedCode isMissingFor: problem) ifTrue: [
+      EventStoreError
+        signal: "Query {name printString} of workflow {workflowId} has no code: its class was reloaded after the handler was registered, and the old code is gone"
+        reason: {#queryStateNotAvailable, workflowId}
+    ]
+    EventStoreError
+      signal: "Query {name printString} of workflow {workflowId} failed: {problem message}"
+      reason: {#queryFailed, workflowId, name}

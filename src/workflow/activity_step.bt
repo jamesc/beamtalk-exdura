@@ -1,0 +1,56 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The `runActivity:` step an execution is parked in: the recorded command,
+/// and the attempt that is running or due.
+///
+/// `token` names the current attempt, or the wait before the next one.
+/// `task` is the attempt's process once it has started.
+///
+/// The rest is about the attempt's heartbeats. Times are milliseconds of the
+/// monotonic clock. `unwritten` holds the details that are not recorded yet,
+/// in a List of one, because they can be nil. `cancel` is the error that the
+/// step raises once an attempt that was asked to stop has ended.
+///
+/// ## Examples
+/// ```beamtalk
+/// ActivityStep new: #{#commandId => 2, #attempt => 1, ...}
+/// ```
+typed Value subclass: ActivityStep
+  field: commandId :: Integer
+  field: activityClass :: String
+  field: selector :: Symbol
+  field: args :: List
+  field: options :: ActivityOptions
+  field: caller :: ReplyTo
+  field: attempt :: Integer
+  field: token :: Reference
+  field: task :: Pid | Nil = nil
+  field: lastBeat :: Integer = 0
+  field: unwritten :: List | Nil = nil
+  field: writtenAt :: Integer | Nil = nil
+  field: flushDue :: Boolean = false
+  field: cancel :: Error | Nil = nil
+
+  /// This step, with a new token for its attempt number `attempt`.
+  ///
+  ///   step forAttempt: 2
+  forAttempt: attempt :: Integer -> ActivityStep =>
+    self withAttempt: attempt
+      |> withToken: Reference new
+      |> withTask: nil
+      |> withUnwritten: nil
+      |> withWrittenAt: nil
+      |> withFlushDue: false
+      |> withCancel: nil
+
+  /// The events that tell what became of this step.
+  ///
+  ///   step outcomeTypes includes: #ActivityCompleted   // => true
+  outcomeTypes -> List(Symbol) =>
+    #(#ActivityAttemptFailed, #ActivityCompleted, #ActivityFailed, #ActivityTimedOut)
+
+  /// What the step waits for, for a non-determinism report.
+  ///
+  ///   step awaited   // => "the outcome of OrderActivities>>chargePayment:"
+  awaited -> String => "the outcome of {self.activityClass}>>{self.selector}"

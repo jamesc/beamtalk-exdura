@@ -1,0 +1,453 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Signals, waits and workflow variables on the v0.3.0 engine (SPEC.md §4.5,
+/// §5.2). Each test that lets a workflow finish also replays its history, and
+/// the replay must reach the same result.
+typed TestCase subclass: ExecutionSignalTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "executionSignalTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  signal: name :: String payload: payload :: Object -> Nil =>
+    self engine core signal: "wf-1" name: name payload: payload
+
+  /// Check how "wf-1" ended, and that replaying it ends the same way.
+  results: expected :: List events: types :: List(Symbol) -> Nil =>
+    self assert: (self engine await: "wf-1") suspended isNil
+    self assert: (self engine await: "wf-1") result equals: expected
+    all := (types addFirst: #WorkflowStarted) add: #WorkflowCompleted
+    self assert: (self engine typesOf: "wf-1") equals: all
+    replayed := self engine replay: "wf-1" as: "wf-1-again"
+    self assert: replayed suspended isNil
+    self assert: replayed result equals: expected
+    self assert: (self engine typesOf: "wf-1-again") equals: all
+
+  received: name :: String payload: payload :: Object -> ExduraEvent =>
+    ScratchStore event: #SignalReceived payload: #{#signalName => name, #payload => payload}
+
+  // === Waiting for a signal ===
+  testASignalWakesAParkedWait -> Nil =>
+    self engine run: "wf-1" steps: #({#hold, "a"}, {#signal, "go", #infinity})
+    self engine awaitHold: "a"
+    self engine release: "a"
+    self signal: "go" payload: #{#user => "alice"}
+    self results: #(#held, #{#user => "alice"}) events: #(#SignalReceived)
+    self
+      assert: ((self engine history: "wf-1") at: 2) payload
+      equals: #{#signalName => "go", #payload => #{#user => "alice"}}
+
+  testASignalSentBeforeTheWaitIsKept -> Nil =>
+    self engine run: "wf-1" steps: #({#hold, "a"}, {#signal, "go", #infinity})
+    self engine awaitHold: "a"
+    // It answers although the body computes on.
+    self signal: "go" payload: 1
+    self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted, #SignalReceived)
+    self engine release: "a"
+    self results: #(#held, 1) events: #(#SignalReceived)
+
+  testEachWaitTakesTheOldestSignalOfItsName -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        {#hold, "a"},
+        {#signal, "y", #infinity},
+        {#signal, "x", #infinity},
+        {#signal, "x", #infinity}
+      )
+    self engine awaitHold: "a"
+    self signal: "x" payload: 1
+    self signal: "x" payload: 2
+    self signal: "y" payload: 3
+    self engine release: "a"
+    self results: #(#held, 3, 1, 2) events: #(#SignalReceived, #SignalReceived, #SignalReceived)
+
+  testASignalDuringAnActivityDoesNotDisturbIt -> Nil =>
+    self engine run: "wf-1" steps: #({#activity, "a"}, {#signal, "go", #infinity})
+    self engine awaitActivity: "a"
+    self signal: "go" payload: 1
+    self engine open
+    self results: #(1, 1) events: #(#ActivityScheduled, #SignalReceived, #ActivityCompleted)
+    self assert: (self engine attemptsOf: "a") equals: 1
+
+  // === Deadlines ===
+  testAWaitWithADeadlineIsRecorded -> Nil =>
+    before := Time nowMs
+    self engine run: "wf-1" steps: #({#signal, "go", 60000})
+    self engine await: "wf-1" event: #WaitStarted
+    self signal: "go" payload: 1
+    self results: #(1) events: #(#WaitStarted, #SignalReceived)
+    waiting := ((self engine history: "wf-1") at: 2) payload
+    self assert: (waiting at: #kind) equals: #signal
+    self assert: (waiting at: #name) equals: "go"
+    deadline :: Integer := waiting at: #deadline
+    self assert: (deadline between: before + 60000 and: Time nowMs + 60000)
+
+  testAWaitThatIsSatisfiedAtOnceIsStillRecorded -> Nil =>
+    self engine run: "wf-1" steps: #({#hold, "a"}, {#signal, "go", 60000})
+    self engine awaitHold: "a"
+    self signal: "go" payload: 1
+    self engine release: "a"
+    self results: #(#held, 1) events: #(#SignalReceived, #WaitStarted)
+
+  testADeadlineThatPassesRaisesWaitTimeoutError -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", 20}, {#condition, #x, 0})
+    self
+      results: #(
+        {#raised, #WaitTimeoutError, "Timed out waiting for signal ""go"""},
+        {#raised, #WaitTimeoutError, "Timed out waiting for a condition"}
+      )
+      events: #(#WaitStarted, #WaitTimedOut, #WaitStarted, #WaitTimedOut)
+    self assert: ((self engine history: "wf-1") at: 3) payload equals: #{#commandId => 2}
+
+  // A deadline can be in the mailbox when a signal ends its wait. It must not
+  // end the wait that comes next.
+  testTheDeadlineOfAnotherWaitIsIgnored -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", 3600000})
+    self engine await: "wf-1" event: #WaitStarted
+    (self engine processOf: "wf-1") pid send: {#later, 0, {#stepDue, Reference new}}
+    self signal: "go" payload: 1
+    self results: #(1) events: #(#WaitStarted, #SignalReceived)
+
+  testAReplayWaitsOnlyForTheTimeLeft -> Nil =>
+    waiting := ScratchStore
+      event: #WaitStarted
+      payload: #{#kind => #signal, #name => "go", #deadline => Time nowMs - 1}
+    record := self engine resume: "wf-1" steps: #({#signal, "go", 3600000}) after: #(waiting)
+    self
+      assert: record result
+      equals: #({#raised, #WaitTimeoutError, "Timed out waiting for signal ""go"""})
+
+  // What was recorded before the restart counts, though the time has passed.
+  testARecordedSignalBeatsADeadlineThatPassed -> Nil =>
+    waiting := ScratchStore
+      event: #WaitStarted
+      payload: #{#kind => #signal, #name => "go", #deadline => Time nowMs - 1}
+    record := self engine
+      resume: "wf-1"
+      steps: #({#signal, "go", 3600000})
+      after: #(waiting, self received: "go" payload: 7)
+    self assert: record result equals: #(7)
+
+  testATimeoutThatIsNoTimeRaisesAndRecordsNothing -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", -1}, {#condition, #x, nil}, {#sleep, 1.5})
+    record := self engine await: "wf-1"
+    results :: List := record result
+    self assert: (results collect: [:r :: Tuple | r at: 1]) equals: #(#raised, #raised, #raised)
+    self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted, #WorkflowCompleted)
+
+  // === Conditions and handlers ===
+  testAHandlerSatisfiesAParkedCondition -> Nil =>
+    self engine run: "wf-1" steps: #({#on, "go", #x}, {#condition, #x, 60000}, {#get, #x})
+    self engine await: "wf-1" event: #WaitStarted
+    self signal: "other" payload: 0
+    self signal: "go" payload: 1
+    self results: #(nil, nil, #(1)) events: #(#WaitStarted, #SignalReceived, #SignalReceived)
+
+  testAConditionThatHoldsAlreadyDoesNotWait -> Nil =>
+    self engine run: "wf-1" steps: #({#set, #x, 1}, {#condition, #x, #infinity}, {#get, #x})
+    self results: #(nil, nil, 1) events: #()
+
+  testAHandlerRunsOnceAndInOrderOfArrival -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#on, "go", #x}, {#activity, "a"}, {#get, #x}, {#sleep, 1}, {#get, #x})
+    self engine awaitActivity: "a"
+    #(1, 2, 3) do: [:n | self signal: "go" payload: n]
+    self engine open
+    self
+      results: #(nil, 1, #(1, 2, 3), nil, #(1, 2, 3))
+      events: #(
+        #ActivityScheduled, #SignalReceived, #SignalReceived, #SignalReceived, #ActivityCompleted,
+        #TimerStarted, #TimerFired
+      )
+
+  testNoHandlerRunsWhileTheBodyComputes -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#on, "go", #x}, {#hold, "a"}, {#get, #x}, {#sleep, 1}, {#get, #x})
+    self engine awaitHold: "a"
+    self signal: "go" payload: 1
+    self engine release: "a"
+    self
+      results: #(nil, #held, nil, nil, #(1))
+      events: #(#SignalReceived, #TimerStarted, #TimerFired)
+
+  // The handler is looked up at delivery, not on arrival.
+  testAHandlerRegisteredBeforeDeliveryRuns -> Nil =>
+    self engine run: "wf-1" steps: #({#hold, "a"}, {#on, "go", #x}, {#sleep, 1}, {#get, #x})
+    self engine awaitHold: "a"
+    self signal: "go" payload: 1
+    self engine release: "a"
+    self results: #(#held, nil, nil, #(1)) events: #(#SignalReceived, #TimerStarted, #TimerFired)
+
+  testAHandlerDoesNotConsumeTheSignal -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#on, "go", #x}, {#hold, "a"}, {#signal, "go", #infinity}, {#get, #x})
+    self engine awaitHold: "a"
+    self signal: "go" payload: 1
+    self engine release: "a"
+    self results: #(nil, #held, 1, #(1)) events: #(#SignalReceived)
+
+  // Both runs leave the same history, so the body must see the same in both.
+  testAnUnrecordedWaitLeavesLaterSignalsToTheNextStep -> Nil =>
+    steps := #(
+      {#on, "b", #x},
+      {#hold, "a"},
+      {#signal, "a", #infinity},
+      {#get, #x},
+      {#hold, "c"},
+      {#get, #x},
+      {#sleep, 1},
+      {#get, #x}
+    )
+    events := #(#SignalReceived, #SignalReceived, #TimerStarted, #TimerFired)
+    // Both signals are there before the wait.
+    self engine run: "wf-1" steps: steps
+    self engine awaitHold: "a"
+    self signal: "a" payload: 1
+    self signal: "b" payload: 2
+    self engine release: "a"
+    self engine release: "c"
+    self results: #(nil, #held, 1, nil, #held, nil, nil, #(2)) events: events
+
+  testAnUnrecordedConditionLeavesLaterSignalsToTheNextStep -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        {#on, "a", #x},
+        {#on, "b", #y},
+        {#hold, "a"},
+        {#condition, #x, #infinity},
+        {#get, #y},
+        {#sleep, 1},
+        {#get, #y}
+      )
+    self engine awaitHold: "a"
+    self signal: "a" payload: 1
+    self signal: "b" payload: 2
+    self engine release: "a"
+    self
+      results: #(nil, nil, #held, nil, nil, nil, #(2))
+      events: #(#SignalReceived, #SignalReceived, #TimerStarted, #TimerFired)
+
+  // The signals arrive wherever they happen to: before a wait, in it, or
+  // between two steps. Whatever the body saw, its replay must see.
+  testARaceBetweenSignalsAndStepsReplaysTheSame -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    self engine open
+    ids do: [:id |
+      self engine
+        run: id
+        steps: #(
+          {#on, "a", #x},
+          {#on, "b", #y},
+          {#signal, "a", #infinity},
+          {#get, #x},
+          {#get, #y},
+          {#condition, #y, #infinity},
+          {#get, #x},
+          {#get, #y},
+          {#signal, "a", 5},
+          {#get, #x},
+          {#activity, id},
+          {#get, #x},
+          {#get, #y},
+          {#sleep, 1},
+          {#get, #x},
+          {#get, #y}
+        )
+    ]
+    #("a", "b", "a", "b", "a", "a", "b") eachWithIndex: [:name :n |
+      ids do: [:id | ScratchStore reasonFrom: [self engine core signal: id name: name payload: n]]
+    ]
+    ids do: [:id |
+      self assert: (self engine await: id) status equals: #completed
+      self assert: (self engine replayedOutcomeOf: id) equals: (self engine outcomeOf: id)
+    ]
+
+  testASignalAfterAnUnrecordedWaitIsLeftToTheNextStep -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        {#on, "b", #x},
+        {#hold, "a"},
+        {#signal, "a", #infinity},
+        {#get, #x},
+        {#hold, "c"},
+        {#get, #x},
+        {#sleep, 1},
+        {#get, #x}
+      )
+    self engine release: "a"
+    self engine awaitHold: "a"
+    self signal: "a" payload: 1
+    self engine awaitHold: "c"
+    self signal: "b" payload: 2
+    self engine release: "c"
+    self
+      results: #(nil, #held, 1, nil, #held, nil, nil, #(2))
+      events: #(#SignalReceived, #SignalReceived, #TimerStarted, #TimerFired)
+
+  // === User code that raises ===
+  testAHandlerThatRaisesInterruptsTheParkedStep -> Nil =>
+    self engine run: "wf-1" steps: #({#on, "go", #x}, {#activity, "a"}, {#sleep, 1})
+    self engine awaitActivity: "a"
+    self signal: "go" payload: #bad
+    self
+      results: #(nil, {#raised, #Error, "bad payload"}, nil)
+      events: #(#ActivityScheduled, #SignalReceived, #TimerStarted, #TimerFired)
+    // The activity it was waiting for was stopped.
+    tasks := (ActivityTaskSupervisor named: #executionSignalTestTasks) unwrap
+    ScratchCore waitFor: "the task to be gone" until: [tasks count =:= 0]
+
+  testAHandlerThatRaisesInterruptsTheNextStep -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#on, "go", #x}, {#hold, "a"}, {#activity, "a"}, {#sleep, 1}, {#get, #x})
+    self engine awaitHold: "a"
+    self signal: "go" payload: #bad
+    self signal: "go" payload: 2
+    self engine release: "a"
+    self
+      results: #(nil, #held, {#raised, #Error, "bad payload"}, nil, #(2))
+      events: #(#SignalReceived, #SignalReceived, #TimerStarted, #TimerFired)
+    self assert: (self engine attemptsOf: "a") equals: 0
+
+  testAHandlerThatAnswersNoDictionaryRaises -> Nil =>
+    self engine run: "wf-1" steps: #({#on, "go", #x}, {#condition, #x, 60000}, {#get, #x})
+    self engine await: "wf-1" event: #WaitStarted
+    self signal: "go" payload: #junk
+    record := self engine await: "wf-1"
+    #[_, raised, variable] := record result
+    {#raised, errorClass, message} := raised
+    self assert: errorClass equals: #Error
+    self assert: (message includesSubstring: "The handler of signal ""go"" must answer")
+    self assert: variable isNil
+
+  testAConditionThatRaisesInterruptsTheWait -> Nil =>
+    self engine run: "wf-1" steps: #({#set, #x, #bad}, {#condition, #x, 60000})
+    self results: #(nil, {#raised, #Error, "bad condition"}) events: #(#WaitStarted)
+
+  // === Signals that are not delivered, or not recorded ===
+  testASignalAfterTheLastStepIsNeverDelivered -> Nil =>
+    self engine run: "wf-1" steps: #({#on, "go", #x}, {#hold, "a"}, {#get, #x})
+    self engine awaitHold: "a"
+    self signal: "go" payload: 1
+    self engine release: "a"
+    self results: #(nil, #held, nil) events: #(#SignalReceived)
+
+  testASignalToAClosedExecutionIsAnError -> Nil =>
+    self engine run: "wf-1" steps: #()
+    self engine await: "wf-1"
+    before := self engine history: "wf-1"
+    self
+      assert: (ScratchStore reasonFrom: [self signal: "go" payload: 1])
+      equals: {#notRunning, "wf-1"}
+    self
+      assert: (self engine history: "wf-1")
+      equals: before
+
+  testASignalToAnUnknownExecutionIsAnError -> Nil =>
+    self
+      assert: (ScratchStore reasonFrom: [self signal: "go" payload: 1])
+      equals: {#unknownExecution, "wf-1"}
+
+  testASignalToASuspendedExecutionIsAnError -> Nil =>
+    fired := ScratchStore event: #TimerFired payload: #{#commandId => 9, #duration => 1}
+    record := self engine resume: "wf-1" steps: #({#sleep, 1}) after: #(fired)
+    self assert: record suspended notNil
+    self
+      assert: (ScratchStore reasonFrom: [self signal: "go" payload: 1])
+      equals: {#notRunning, "wf-1"}
+
+  // Every signal that is acknowledged is in the history, and no other is.
+  testSignalsThatRaceWithTheEndAreRecordedOrRefused -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    outcomes := (1 to: 20) asList
+      collect: [:n | ScratchStore reasonFrom: [self signal: "go" payload: n]]
+    self engine await: "wf-1"
+    accepted := outcomes select: [:reason | reason isNil]
+    self assert: (outcomes reject: [:reason | reason isNil]) unique equals: #({#notRunning, "wf-1"})
+    recorded := (self engine typesOf: "wf-1") select: [:type | type =:= #SignalReceived]
+    self assert: recorded size equals: accepted size
+    self assert: (self engine replayedOutcomeOf: "wf-1") equals: (self engine outcomeOf: "wf-1")
+
+  testASignalThatCannotBeWrittenHasAnUnknownOutcome -> Nil =>
+    System osPlatform =:= "linux" ifFalse: [^self skip: "needs Linux device files"]
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    path := "{(ScratchCore storeOf: self engine name) dataDir}/events/wf-1.etf"
+    BlockableStore fill: path
+    self
+      assert: (ScratchStore reasonFrom: [self signal: "go" payload: 1])
+      equals: {#outcomeUnknown, "wf-1"}
+    self assert: ((self engine await: "wf-1") suspended includesSubstring: "enospc")
+    self
+      assert: (ScratchStore reasonFrom: [self signal: "go" payload: 1])
+      equals: {#notRunning, "wf-1"}
+
+  testASignalToAProcessThatDiesHasAnUnknownOutcome -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    process := self engine processOf: "wf-1"
+    // Suspended, it takes the signal into its mailbox and dies with it.
+    (Erlang sys) suspend: process pid
+    Timer after: 50 do: [process pid kill]
+    self
+      assert: (ScratchStore reasonFrom: [self signal: "go" payload: 1])
+      equals: {#outcomeUnknown, "wf-1"}
+
+  // === Code that does not match the history ===
+  testAWaitForAnotherSignalSuspends -> Nil =>
+    waiting := ScratchStore
+      event: #WaitStarted
+      payload: #{#kind => #signal, #name => "go", #deadline => Time nowMs + 60000}
+    record := self engine resume: "wf-1" steps: #({#signal, "stop", 60000}) after: #(waiting)
+    self assert: (record suspended includesSubstring: "event 2: recorded WaitStarted,")
+    self assert: (record suspended includesSubstring: "a wait for signal ""stop""")
+
+  testAnUnrecordedWaitThatMeetsACommandSuspends -> Nil =>
+    timer := ScratchStore event: #TimerStarted payload: #{#duration => 1, #fireAt => 1}
+    record := self engine
+      resume: "wf-1"
+      steps: #({#signal, "go", #infinity})
+      after: #(self received: "stop" payload: 1, timer)
+    self assert: (record suspended includesSubstring: "event 3: recorded TimerStarted,")
+
+  // === Resuming ===
+  testAReplayGoesOnWaitingWithoutADeadline -> Nil =>
+    self engine
+      begin: "wf-1"
+      steps: #({#on, "go", #x}, {#signal, "stop", #infinity}, {#get, #x})
+      after: #(self received: "go" payload: 1)
+    self signal: "go" payload: 2
+    self signal: "stop" payload: 3
+    self results: #(nil, 3, #(1, 2)) events: #(#SignalReceived, #SignalReceived, #SignalReceived)
+
+  testACrashWhileParkedLosesNothing -> Nil =>
+    self engine run: "wf-1" steps: #({#on, "go", #x}, {#signal, "stop", 60000}, {#get, #x})
+    self engine await: "wf-1" event: #WaitStarted
+    self signal: "go" payload: 1
+    crashed := self engine processOf: "wf-1"
+    crashed kill
+    ScratchCore
+      waitFor: "the execution to start again"
+      until: [(self engine processOf: "wf-1") =/= crashed]
+    self signal: "stop" payload: 2
+    self results: #(nil, 2, #(1)) events: #(#WaitStarted, #SignalReceived, #SignalReceived)
+
+  testTheApprovalWorkflowOfTheSpec -> Nil =>
+    self engine core start: ApprovalWorkflow id: "wf-1" args: #("req-1")
+    self signal: "approve" payload: #{#approver => "alice"}
+    record := self engine await: "wf-1"
+    self assert: record result equals: #{#status => "approved", #approver => "alice"}

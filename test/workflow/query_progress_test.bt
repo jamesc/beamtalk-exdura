@@ -1,0 +1,23 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+typed TestCase subclass: QueryProgressTest
+
+  testNoQueryIsAnsweredBeforeTheHandlersAreRegistered -> Nil =>
+    self deny: QueryProgress new changed isReady
+    self assert: QueryProgress new changed registered isReady
+
+  testANewBodyMustGetAsFarAsTheOldOne -> Nil =>
+    next := QueryProgress new registered changed changed restarted registered
+    self deny: next isReady
+    self deny: next changed isReady
+    self assert: next changed changed isReady
+
+  testABodyThatIsLostEarlyDoesNotLowerTheMark -> Nil =>
+    third := QueryProgress new registered changed changed restarted changed restarted registered
+    self deny: third changed isReady
+    self assert: third changed changed isReady
+
+  testABodyThatHasCaughtUpIsReady -> Nil =>
+    next := QueryProgress new registered changed changed restarted registered
+    self assert: next caughtUp isReady

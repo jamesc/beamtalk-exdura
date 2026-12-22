@@ -325,8 +325,7 @@ typed Actor subclass: ExduraHttpServer
       self.port := config at: #port
       // Durable config stores class NAMES (Symbols), never class objects
       // directly — a Beamtalk class is itself a live actor process, not
-      // serializable data; `Binary deserialize:` refuses to reconstruct an
-      // atom it doesn't already recognize from arbitrary stored bytes.
+      // serializable data.
       self.workflowClasses := self resolveWorkflowClassNames: (config at: #workflowClasses)
     ]
 

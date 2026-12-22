@@ -1,0 +1,54 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A signal handler: given the payload and the variables, it answers the new
+/// variables.
+type SignalHandler = Block(Dynamic, Dictionary(Symbol, Dynamic), Dictionary(Symbol, Dynamic))
+
+/// The signals delivered to an execution, its signal handlers, and the
+/// workflow variables that the handlers change (SPEC.md §4.5).
+///
+/// A signal stays here until a `waitForSignal:timeout:` takes it, whether or
+/// not a handler ran for it.
+///
+/// ## Examples
+/// ```beamtalk
+/// inbox := SignalInbox new keep: (Signal name: "approve" payload: 42)
+/// {signal, rest} := inbox take: "approve"
+/// signal payload               // => 42
+/// rest take: "approve"         // => nil
+/// ```
+typed Value subclass: SignalInbox
+  field: signals :: List(Signal) = #()
+  field: handlers :: Dictionary(String, SignalHandler) = #{}
+  field: variables :: Dictionary(Symbol, Dynamic) = #{}
+
+  /// This inbox with one more signal, the newest.
+  ///
+  ///   inbox keep: (Signal name: "approve" payload: 42)
+  keep: signal :: Signal -> SignalInbox =>
+    self withSignals: (self.signals add: signal)
+
+  /// This inbox after the handler for `signal`, if there is one, changed the
+  /// variables. Raises what the handler raises, or an `Error` if it does not
+  /// answer a dictionary.
+  ///
+  ///   inbox handle: (Signal name: "approve" payload: 42)
+  handle: signal :: Signal -> SignalInbox =>
+    handler := self.handlers at: signal name ifAbsent: [nil]
+    handler isNil ifTrue: [^self]
+    (handler value: signal payload value: self.variables) match: [
+      changed :: Dictionary -> self withVariables: changed;
+      other ->
+        self error: "The handler of signal {signal name printString} must answer the variables, a Dictionary, not {other printString}"
+    ]
+
+  /// The oldest signal with a name, and this inbox without it, or nil if
+  /// there is none.
+  ///
+  ///   {signal, rest} := inbox take: "approve"
+  take: name :: String -> Tuple | Nil =>
+    before := self.signals takeWhile: [:signal | signal name =/= name]
+    before size =:= self.signals size ifTrue: [^nil]
+    after := self.signals drop: before size
+    {after first, self withSignals: before ++ after rest}

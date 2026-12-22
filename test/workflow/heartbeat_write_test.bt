@@ -1,0 +1,64 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The write interval of heartbeat details (SPEC.md §4.3), set short.
+typed TestCase subclass: HeartbeatWriteTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "heartbeatWriteTest" heartbeatWriteInterval: 200
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  detailsOfFirstRun -> List =>
+    (self engine history: "wf-1") select: [:e | e eventType =:= #ActivityHeartbeat]
+      |> collect: [:e | e payload at: #details]
+
+  command: number :: Integer is: command :: Object -> Nil =>
+    (Ets named: self engine table) at: {#command, "a", 1, number} put: command
+
+  // Details that were held back are written when the interval is over, with
+  // the attempt still running and silent.
+  testDetailsHeldBackAreWrittenAfterTheInterval -> Nil =>
+    self engine run: "wf-1" steps: #({#drive, "a", #{}})
+    started := Time monotonic: #millisecond
+    self command: 1 is: {#burst, 100}
+    ScratchCore waitFor: "two writes" until: [self detailsOfFirstRun size >= 2]
+    self assert: (Time monotonic: #millisecond) - started >= 200
+    self assert: self detailsOfFirstRun equals: #(1, 100)
+    self command: 2 is: {#finish, 1}
+    self engine await: "wf-1"
+    // Nothing was held back, so the end of the attempt writes nothing more.
+    self assert: self detailsOfFirstRun equals: #(1, 100)
+
+  testWritesAreNoCloserThanTheInterval -> Nil => self checkGapsOfWrites
+
+  // The second heartbeat is written late. The interval to the third counts from
+  // the end of that write.
+  testAfterASlowWriteTheyAreNoCloserThanTheInterval -> Nil =>
+    path := "{(ScratchCore storeOf: self engine name) dataDir}/events/wf-1.etf"
+    BlockableStore slow: path after: 3
+    self checkGapsOfWrites
+
+  checkGapsOfWrites -> Nil =>
+    self engine run: "wf-1" steps: #({#drive, "a", #{}})
+    self command: 1 is: {#beat, "a"}
+    self command: 2 is: {#beat, "b"}
+    ScratchCore waitFor: "two writes" until: [self detailsOfFirstRun size >= 2]
+    self command: 3 is: {#beat, "c"}
+    ScratchCore waitFor: "three writes" until: [self detailsOfFirstRun size >= 3]
+    times := (self engine history: "wf-1") select: [:e | e eventType =:= #ActivityHeartbeat]
+      |> collect: [:e | e timestamp]
+    // The timestamps are of the wall clock, to the millisecond.
+    self assert: (times at: 2) - (times at: 1) >= 190
+    self assert: (times at: 3) - (times at: 2) >= 190
+    self command: 4 is: {#finish, 1}
+    self engine await: "wf-1"
+    self assert: self detailsOfFirstRun equals: #("a", "b", "c")

@@ -1,0 +1,127 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A workflow whose steps are its input: `#{#table => name, #steps => list}`.
+/// It answers the list of what each step answered. An error that a step
+/// raises is caught, and is answered as `{#raised, className, message}`.
+///
+/// The steps:
+///
+/// - `{#sleep, ms}`, `{#signal, name, timeout}`: the `ctx` call.
+/// - `{#condition, var, timeout}`: wait until `var` is not nil. If it is
+///   `#bad`, the condition raises.
+/// - `{#on, name, var}`: handle a signal by adding its payload to the list
+///   `var`. The payload `#bad` makes the handler raise, and `#junk` makes it
+///   answer no dictionary.
+/// - `{#set, var, value}`, `{#get, var}`: the variables.
+/// - `{#state, field, value}`: set a field of the query state.
+/// - `{#query, name, field}`: register a query that answers the field.
+/// - `{#activity, key}`: run `GateActivity pass:`.
+/// - `{#drive, key, options}`: run `HeartbeatActivity drive:`.
+/// - `{#onHold, name, key}`: handle a signal by holding, inside the execution
+///   process, until the test releases `key`.
+/// - `{#now}`, `{#random}`, `{#version, name, default, max}`: the `ctx` call.
+/// - `{#child, var, steps, options}`: start a child `ScriptedWorkflow` with
+///   these steps, put its handle in `var`, and answer its workflow id.
+/// - `{#childOf, class, method, args}`: start a child of any class.
+/// - `{#result, var, timeout}`: wait for the result of that child.
+/// - `{#again, steps}`: continue as new with these steps. It must be the last
+///   step, and the body answers it instead of the list.
+/// - `{#hold, key}`: compute, outside any step, until the test releases it.
+/// - `{#fail, message}`: raise, uncaught.
+/// - `{#uncaught, step}`: take a step, and let its error leave the body.
+///
+/// `registerQueries:` sets the field `#status` to "new", and registers the
+/// queries "status", which answers it, and "broken", which raises.
+///
+/// ## Examples
+/// ```beamtalk
+/// core start: ScriptedWorkflow id: "wf-1" args: #(
+///   #{#table => #my_table, #steps => #({#sleep, 50}, {#signal, "go", #infinity})}
+/// )
+/// ```
+Workflow subclass: ScriptedWorkflow
+
+  /// Register the queries "status" and "broken".
+  class registerQueries: ctx :: WorkflowContext -> Nil =>
+    ctx setState: #status to: "new";
+      onQuery: "status" do: [:snap | snap status];
+      onQuery: "broken" do: [:_snap | self error: "bad query"]
+
+  /// Run the steps in order.
+  class run: input :: Object ctx: ctx :: WorkflowContext -> Object =>
+    script :: Dictionary := input
+    steps :: List(Tuple) := script at: #steps
+    table :: Symbol := script at: #table
+    answers := steps collect: [:step :: Tuple |
+      step match: [
+        {#fail, message} -> self error: message;
+        {#uncaught, inner} -> self take: inner ctx: ctx table: table;
+        _ ->
+          [self take: step ctx: ctx table: table]
+            on: Error
+            do: [:e | {#raised, e class name, e message}]
+      ]
+    ]
+    answers isEmpty ifTrue: [^answers]
+    answers last match: [
+      next :: ContinueAsNewRequest -> next;
+      _ -> answers
+    ]
+
+  class take: step :: Tuple ctx: ctx :: Dynamic table: table :: Symbol -> Object =>
+    step match: [
+      {#sleep, ms} -> ctx sleep: ms;
+      {#signal, name, timeout} -> ctx waitForSignal: name timeout: timeout;
+      {#condition, var, timeout} ->
+        ctx waitForCondition: [:vars | self holds: (vars at: var ifAbsent: [nil])] timeout: timeout;
+      {#on, name, var} ->
+        ctx onSignal: name do: [:payload :vars | self add: payload to: var in: vars];
+      {#set, var, value} -> ctx setVar: var to: value;
+      {#get, var} -> ctx getVar: var;
+      {#state, field, value} -> ctx setState: field to: value;
+      {#query, name, field} -> ctx onQuery: name do: [:snap | snap perform: field];
+      {#activity, key} -> ctx runActivity: GateActivity method: #pass: with: #(table, key);
+      {#drive, key, options} ->
+        ctx runActivity: HeartbeatActivity method: #drive: with: #(table, key) options: options;
+      {#onHold, name, key} -> ctx
+        onSignal: name
+        do: [:_payload :vars |
+          self hold: key in: table
+          vars
+        ];
+      {#now} -> ctx now;
+      {#random} -> ctx random;
+      {#version, name, default, max} -> ctx version: name defaultVersion: default maxVersion: max;
+      {#child, var, childSteps, options} -> [
+        script := #{#table => table, #steps => childSteps}
+        handle := ctx
+          startChildWorkflow: ScriptedWorkflow
+          method: #run:
+          with: #(script)
+          options: options
+        ctx setVar: var to: handle
+        handle childWorkflowId
+      ] value;
+      {#childOf, class, method, args} ->
+        (ctx startChildWorkflow: class method: method with: args) childWorkflowId;
+      {#again, nextSteps} -> ctx continueAsNew: #(#{#table => table, #steps => nextSteps});
+      {#result, var, timeout} -> (ctx getVar: var) result: timeout;
+      {#hold, key} -> self hold: key in: table
+    ]
+
+  class holds: value :: Object -> Boolean =>
+    value =:= #bad ifTrue: [self error: "bad condition"]
+    value notNil
+
+  class add: payload :: Object to: var :: Symbol in: vars :: Dictionary -> Object =>
+    payload =:= #bad ifTrue: [self error: "bad payload"]
+    payload =:= #junk ifTrue: [^#junk]
+    earlier :: List := vars at: var ifAbsent: [#()]
+    vars at: var put: (earlier add: payload)
+
+  class hold: key :: String in: tableName :: Symbol -> Symbol =>
+    table := Ets named: tableName
+    table at: {#holding, key} put: true
+    [(table at: {#released, key} ifAbsent: [false])] whileFalse: [Timer sleep: 2]
+    #held

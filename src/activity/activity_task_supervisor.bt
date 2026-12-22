@@ -1,0 +1,12 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Supervises the `ActivityTask` processes of one `ExduraCore`.
+///
+/// ## Examples
+/// ```beamtalk
+/// tasks startChild: #{#dispatch => aDispatch}
+/// ```
+typed DynamicSupervisor(ActivityTask) subclass: ActivityTaskSupervisor
+
+  childClass -> Class => ActivityTask

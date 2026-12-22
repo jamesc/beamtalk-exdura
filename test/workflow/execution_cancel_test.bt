@@ -1,0 +1,245 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Cancellation on the v0.3.0 engine (SPEC.md §4.8, §5.2). A cancelled
+/// execution answers no result, so the tests read how far a body came from
+/// its history. Each one that lets a body end also replays the history.
+typed TestCase subclass: ExecutionCancelTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "executionCancelTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  cancel -> Nil => self engine core cancel: "wf-1"
+
+  requested -> ExduraEvent => ScratchStore event: #CancelRequested payload: #{}
+
+  /// Check that "wf-1" closed cancelled with these events, and that a replay
+  /// does too.
+  cancelled: types :: List(Symbol) -> Nil =>
+    record := self engine await: "wf-1"
+    self assert: record suspended isNil
+    self assert: record status equals: #cancelled
+    all := (types addFirst: #WorkflowStarted) add: #WorkflowCancelled
+    self assert: (self engine typesOf: "wf-1") equals: all
+    self assert: (self engine history: "wf-1") last payload equals: #{#workflowId => "wf-1"}
+    self assert: (self engine replayedOutcomeOf: "wf-1") equals: (self engine outcomeOf: "wf-1")
+
+  taskIsGone -> Nil =>
+    tasks := (ActivityTaskSupervisor named: #executionCancelTestTasks) unwrap
+    ScratchCore waitFor: "the task to be gone" until: [tasks count =:= 0]
+
+  // === Delivery ===
+  testACancelStopsAParkedActivity -> Nil =>
+    self engine run: "wf-1" steps: #({#uncaught, {#activity, "a"}}, {#sleep, 1})
+    self engine awaitActivity: "a"
+    self cancel
+    self cancelled: #(#ActivityScheduled, #CancelRequested)
+    self taskIsGone
+    self assert: (self engine attemptsOf: "a") equals: 1
+
+  testACancelEndsASleep -> Nil =>
+    self engine run: "wf-1" steps: #({#uncaught, {#sleep, 3600000}})
+    self engine await: "wf-1" event: #TimerStarted
+    self cancel
+    self cancelled: #(#TimerStarted, #CancelRequested)
+
+  testACancelEndsAWaitWithADeadline -> Nil =>
+    self engine run: "wf-1" steps: #({#uncaught, {#condition, #x, 3600000}})
+    self engine await: "wf-1" event: #WaitStarted
+    self cancel
+    self cancelled: #(#WaitStarted, #CancelRequested)
+
+  testACancelEndsAWaitWithoutADeadline -> Nil =>
+    self engine run: "wf-1" steps: #({#sleep, 1}, {#uncaught, {#signal, "go", #infinity}})
+    self engine await: "wf-1" event: #TimerFired
+    self cancel
+    self cancelled: #(#TimerStarted, #TimerFired, #CancelRequested)
+
+  // The step it lands in records nothing, and the activity never starts.
+  testACancelBetweenStepsRaisesInTheNextStep -> Nil =>
+    self engine run: "wf-1" steps: #({#hold, "a"}, {#uncaught, {#activity, "b"}})
+    self engine awaitHold: "a"
+    self cancel
+    self engine release: "a"
+    self cancelled: #(#CancelRequested)
+    self assert: (self engine attemptsOf: "b") equals: 0
+
+  // A signal that came first is delivered first, and one that came later is
+  // delivered later.
+  testACancelKeepsItsPlaceAmongTheSignals -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        {#hold, "a"},
+        {#signal, "go", #infinity},
+        {#activity, "b"},
+        {#uncaught, {#signal, "stop", 0}},
+        {#sleep, 1}
+      )
+    self engine awaitHold: "a"
+    self engine core signal: "wf-1" name: "go" payload: 1
+    self cancel
+    self engine core signal: "wf-1" name: "stop" payload: 2
+    self engine release: "a"
+    self cancelled: #(
+      #SignalReceived, #CancelRequested, #SignalReceived, #WaitStarted, #TimerStarted, #TimerFired
+    )
+    self assert: (self engine attemptsOf: "b") equals: 0
+
+  // === Cleanup ===
+  testCleanupStepsAreNotCancelled -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", 3600000}, {#activity, "refund"}, {#sleep, 1})
+    self engine open
+    self engine await: "wf-1" event: #WaitStarted
+    self cancel
+    self cancelled: #(
+      #WaitStarted, #CancelRequested, #ActivityScheduled, #ActivityCompleted, #TimerStarted,
+      #TimerFired
+    )
+    self assert: (self engine attemptsOf: "refund") equals: 1
+
+  testASecondCancelIsIgnored -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", 3600000}, {#activity, "refund"})
+    self engine await: "wf-1" event: #WaitStarted
+    self cancel
+    self engine awaitActivity: "refund"
+    self cancel
+    self engine open
+    self cancelled: #(#WaitStarted, #CancelRequested, #ActivityScheduled, #ActivityCompleted)
+
+  testABodyThatFailsAfterACancelIsCancelled -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", 3600000}, {#fail, "cleanup failed"})
+    self engine await: "wf-1" event: #WaitStarted
+    self cancel
+    self cancelled: #(#WaitStarted, #CancelRequested)
+    self assert: (self engine core getExecution: "wf-1") error isNil
+
+  // === A request that no step delivers ===
+  testACancelAfterTheLastStepStillCancels -> Nil =>
+    self engine run: "wf-1" steps: #({#hold, "a"})
+    self engine awaitHold: "a"
+    self cancel
+    self engine release: "a"
+    self cancelled: #(#CancelRequested)
+
+  // Each request is in the history or was refused, and the status agrees.
+  testACancelThatRacesWithTheEndIsRecordedOrRefused -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    ids do: [:id | self engine run: id steps: #({#set, #x, 1})]
+    ids do: [:id |
+      reason := ScratchStore reasonFrom: [self engine core cancel: id]
+      reason isNil ifFalse: [self assert: reason equals: {#notRunning, id}]
+      expected := reason isNil ifTrue: [#cancelled] ifFalse: [#completed]
+      self assert: (self engine await: id) status equals: expected
+      self assert: ((self engine typesOf: id) includes: #CancelRequested) equals: reason isNil
+      self assert: (self engine replayedOutcomeOf: id) equals: (self engine outcomeOf: id)
+    ]
+
+  // The request arrives wherever it happens to, among signals. The value set
+  // last, and so the cleanup that runs, depends on where.
+  testARaceBetweenACancelAndStepsReplaysTheSame -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    self engine open
+    ids do: [:id |
+      self engine
+        run: id
+        steps: #(
+          {#on, "a", #x},
+          {#signal, "a", #infinity},
+          {#condition, #y, 2},
+          {#activity, id},
+          {#sleep, 2},
+          {#uncaught, {#signal, "a", #infinity}},
+          {#sleep, 1}
+        )
+    ]
+    ids eachWithIndex: [:id :n |
+      ScratchStore reasonFrom: [self engine core signal: id name: "a" payload: 1]
+      // Another number of earlier calls for each one spreads the moments out.
+      (1 to: n) do: [:_ | self engine core getExecution: id]
+      self engine core cancel: id
+      ScratchStore reasonFrom: [self engine core signal: id name: "a" payload: 2]
+    ]
+    ids do: [:id |
+      self assert: (self engine await: id) status equals: #cancelled
+      self assert: (self engine replayedOutcomeOf: id) equals: (self engine outcomeOf: id)
+    ]
+
+  // === Requests that are refused ===
+  testACancelOfAClosedExecutionIsAnError -> Nil =>
+    self engine run: "wf-1" steps: #()
+    self engine await: "wf-1"
+    self assert: (ScratchStore reasonFrom: [self cancel]) equals: {#notRunning, "wf-1"}
+    self assert: (self engine core getExecution: "wf-1") status equals: #completed
+
+  testACancelOfAnUnknownExecutionIsAnError -> Nil =>
+    self assert: (ScratchStore reasonFrom: [self cancel]) equals: {#unknownExecution, "wf-1"}
+
+  // === Resuming ===
+  testARequestRecordedBeforeARestartIsDelivered -> Nil =>
+    scheduled := ScratchStore
+      event: #ActivityScheduled
+      payload: #{
+        #activityClass => "GateActivity",
+        #selector => #pass:,
+        #args => #(#(self engine table, "a")),
+        #options => #{}
+      }
+    self engine
+      resume: "wf-1"
+      steps: #({#activity, "a"}, {#sleep, 1})
+      after: #(scheduled, self requested)
+    self cancelled: #(#ActivityScheduled, #CancelRequested, #TimerStarted, #TimerFired)
+    // The activity in flight was not dispatched again.
+    self assert: (self engine attemptsOf: "a") equals: 0
+
+  testARequestIsRememberedAfterARestart -> Nil =>
+    self engine
+      begin: "wf-1"
+      steps: #({#signal, "go", #infinity}, {#signal, "stop", #infinity})
+      after: #(self requested)
+    self cancel
+    self engine core signal: "wf-1" name: "stop" payload: 1
+    self cancelled: #(#CancelRequested, #SignalReceived)
+
+  testACrashDuringCleanupDoesNotCancelIt -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", 3600000}, {#signal, "stop", 3600000})
+    self engine await: "wf-1" event: #WaitStarted
+    self cancel
+    ScratchCore
+      waitFor: "the second wait"
+      until: [(self engine typesOf: "wf-1") last =:= #WaitStarted]
+    crashed := self engine processOf: "wf-1"
+    crashed kill
+    ScratchCore
+      waitFor: "the execution to start again"
+      until: [(self engine processOf: "wf-1") =/= crashed]
+    self engine core signal: "wf-1" name: "stop" payload: 1
+    self cancelled: #(#WaitStarted, #CancelRequested, #WaitStarted, #SignalReceived)
+
+  // === The example of the spec ===
+  testCompensationRunsAndTheErrorLeavesTheBody -> Nil =>
+    self engine core start: CompensatingWorkflow id: "wf-1" args: #(self engine script: #())
+    self engine awaitActivity: "charge"
+    self cancel
+    self engine awaitActivity: "refund"
+    self engine open
+    self
+      assert: (self engine await: "wf-1") status
+      equals: #cancelled
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #CancelRequested, #ActivityScheduled,
+        #ActivityCompleted, #WorkflowCancelled
+      )

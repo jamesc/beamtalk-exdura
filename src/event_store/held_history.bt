@@ -1,0 +1,15 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// What an operation of the `HistoryStore` read or wrote, and the file that its
+/// caller now owns. The caller passes `file` to its next operation, which fails
+/// if the history has another file by then. `file` is nil if there is none.
+///
+/// ## Examples
+/// ```beamtalk
+/// held := store take: "wf-1"
+/// store append: "wf-1" after: held events size events: #(event) to: held file
+/// ```
+typed Value subclass: HeldHistory
+  field: events :: List(ExduraEvent) = #()
+  field: file :: FileIdentity | Nil = nil

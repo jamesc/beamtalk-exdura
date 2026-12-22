@@ -1,0 +1,61 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Activities whose effects a test can watch and hold back, through a named
+/// ETS table.
+///
+/// ## Examples
+/// ```beamtalk
+/// GateActivity pass: #(#my_table, "a")
+/// ```
+typed Activity subclass: GateActivity
+
+  /// Note the start of this attempt under `{#started, key}`, then wait until
+  /// the table has `#open`, and answer how many attempts have started. The
+  /// highest number of attempts waiting at once is kept under `#peak`.
+  ///
+  ///   GateActivity pass: #(#my_table, "a")
+  class pass: args :: List -> Integer =>
+    #[tableName, key] := args
+    started := self count: {#started, key} in: tableName by: 1
+    inside := self count: #inside in: tableName by: 1
+    table := Ets named: tableName
+    inside > (table at: #peak ifAbsent: [0]) ifTrue: [table at: #peak put: inside]
+    [(table at: #open ifAbsent: [false])] whileFalse: [Timer sleep: 5]
+    self count: #inside in: tableName by: -1
+    started
+
+  /// Fail until `failures` attempts were made, then answer the attempt's
+  /// number. The time of each attempt is kept under `{#at, number}`.
+  ///
+  ///   GateActivity flaky: #(#my_table, "a", 2)
+  class flaky: args :: List -> Integer =>
+    #[tableName, key, failures] := args
+    attempt := self count: {#started, key} in: tableName by: 1
+    (Ets named: tableName) at: {#at, attempt} put: Time nowMs
+    attempt <= failures ifTrue: [self error: "attempt {attempt} failed"]
+    attempt
+
+  /// Wait in the calling process until the test puts `{#released, key}`.
+  ///
+  ///   GateActivity hold: "a" in: #my_table
+  class hold: key :: String in: tableName :: Symbol -> Nil =>
+    table := Ets named: tableName
+    self count: {#holding, key} in: tableName by: 1
+    [(table at: {#released, key} ifAbsent: [false])] whileFalse: [Timer sleep: 2]
+    nil
+
+  /// Kill the calling process, so that nothing in it can catch the error.
+  ///
+  ///   GateActivity die: #()
+  class die: _args :: List -> Nil =>
+    @expect class_method_process_resource
+    (Erlang erlang) exit: (Erlang erlang) self with: #kill
+    Timer sleep: 1000
+
+  /// Add `change` to the counter `key`, which starts at 0, and answer it.
+  ///
+  ///   GateActivity count: #bodies in: #my_table by: 1
+  class count: key :: Object in: tableName :: Symbol by: change :: Integer -> Integer =>
+    count :: Integer := (Erlang ets) update_counter: tableName with: key with: change with: {key, 0}
+    count

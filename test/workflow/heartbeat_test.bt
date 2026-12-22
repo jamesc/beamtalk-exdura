@@ -1,0 +1,554 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Activity heartbeats on the v0.3.0 engine (SPEC.md §4.3).
+///
+/// The engine here writes heartbeat details at most once a minute, so that
+/// which events a history holds does not depend on timing. The tests of the
+/// write interval itself are in `HeartbeatWriteTest`.
+typed TestCase subclass: HeartbeatTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "heartbeatTest" heartbeatWriteInterval: 60000
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  table -> Ets => Ets named: self engine table
+
+  // === Driving the activity ===
+  awaitAttempt: attempt :: Integer of: key :: String -> Nil =>
+    ScratchCore
+      waitFor: "attempt {attempt} of {key}"
+      until: [self table includesKey: {#attempt, key, attempt}]
+
+  /// Give an attempt its next command.
+  tell: key :: String attempt: attempt :: Integer to: command :: Object -> Integer =>
+    number := GateActivity count: {#told, key, attempt} in: self engine table by: 1
+    self table at: {#command, key, attempt, number} put: command
+    number
+
+  /// Give an attempt a command, and wait until it has carried it out.
+  have: key :: String attempt: attempt :: Integer do: command :: Object -> Nil =>
+    number := self tell: key attempt: attempt to: command
+    ScratchCore
+      waitFor: "{command printString} of {key}"
+      until: [(self table at: {#done, key, attempt} ifAbsent: [0]) >= number]
+
+  saw: key :: String attempt: attempt :: Integer -> Object =>
+    self table at: {#saw, key, attempt}
+
+  drive: options :: Dictionary -> Tuple => {#drive, "a", options}
+
+  // === Reading the history ===
+  typesOf: id :: String -> List(Symbol) => self engine typesOf: id
+
+  payloadsOf: type :: Symbol in: id :: String -> List(Dictionary(Symbol, Dynamic)) =>
+    (self engine history: id) select: [:e | e eventType =:= type] |> collect: [:e | e payload]
+
+  detailsIn: id :: String -> List =>
+    (self payloadsOf: #ActivityHeartbeat in: id) collect: [:payload | payload at: #details]
+
+  /// Wait for "wf-1" to complete, check that replays of it end the same way,
+  /// with its heartbeats and without them, and answer what its steps answered.
+  answers -> Object =>
+    record := self engine await: "wf-1"
+    self assert: record suspended isNil
+    self assert: record status equals: #completed
+    self assert: (self engine replayedOutcomeOf: "wf-1") equals: (self engine outcomeOf: "wf-1")
+    self assert: (self replayedWithoutHeartbeats: "wf-1") equals: record result
+    record result
+
+  /// The result of a replay of `id` from its history less the heartbeats and
+  /// the closing event. It has no heartbeats, so its command ids are moved.
+  replayedWithoutHeartbeats: id :: String -> Object =>
+    history := self engine history: id
+    copy := "{id}-bare"
+    kept := history take: history size - 1
+    ids := kept reject: [:e | e eventType =:= #ActivityHeartbeat] |> collect: [:e | e eventId]
+    renumbered := kept reject: [:e | e eventType =:= #ActivityHeartbeat]
+      |> collect: [:e |
+        command :: Integer | Nil := e payload at: #commandId ifAbsent: [nil]
+        command isNil
+          ifTrue: [e]
+          ifFalse: [e withPayload: (e payload at: #commandId put: (ids indexOf: command))]
+      ]
+    self engine write: copy history: renumbered
+    ScratchCore resume: copy in: self engine core named: self engine name
+    (self engine await: copy) result
+
+  // === Timeouts ===
+  testHeartbeatsKeepAnActivityRunningPastItsTimeout -> Nil =>
+    self engine run: "wf-1" steps: #((self drive: #{#heartbeatTimeout => 600}))
+    self awaitAttempt: 1 of: "a"
+    started := Time monotonic: #millisecond
+    self have: "a" attempt: 1 do: {#work, 1500, 5}
+    self assert: (Time monotonic: #millisecond) - started >= 1500
+    self tell: "a" attempt: 1 to: {#finish, 42}
+    self
+      assert: self answers
+      equals: #(42)
+    // Heartbeats without details write nothing.
+    self
+      assert: (self typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #WorkflowCompleted)
+
+  testASilentActivityTimesOutWithItsOwnReason -> Nil =>
+    self engine run: "wf-1" steps: #((self drive: #{#heartbeatTimeout => 100}))
+    self
+      assert: self answers
+      equals: #({#raised, #Error, "Activity timed out: no heartbeat"})
+    self
+      assert: (self typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityTimedOut, #WorkflowCompleted)
+    self
+      assert: (self payloadsOf: #ActivityTimedOut in: "wf-1")
+      equals: #(#{#commandId => 2, #reason => #heartbeatTimeout})
+    tasks := (ActivityTaskSupervisor named: #heartbeatTestTasks) unwrap
+    ScratchCore waitFor: "the task to be gone" until: [tasks count =:= 0]
+
+  // The process is held as by a slow sync. The timeout falls due, and then a
+  // heartbeat comes, before it goes on.
+  testAHeartbeatThatWaitsForTheProcessCounts -> Nil =>
+    self engine run: "wf-1" steps: #((self drive: #{#heartbeatTimeout => 400}))
+    execution := self engine processOf: "wf-1"
+    ScratchCore
+      waitFor: "the timeout to be set"
+      until: [
+        step :: ActivityStep | Nil := execution fieldAt: #step
+        step notNil and: [step task notNil]
+      ]
+    process := execution pid
+    (Erlang erlang) suspend_process: process
+    ScratchCore waitFor: #heartbeatDue inMailboxOf: process
+    self tell: "a" attempt: 1 to: {#beat, 1}
+    ScratchCore waitFor: #activityHeartbeat inMailboxOf: process
+    (Erlang erlang) resume_process: process
+    self tell: "a" attempt: 1 to: {#finish, 1}
+    self assert: self answers equals: #(1)
+
+  testTheTimeLimitKeepsItsOwnReason -> Nil =>
+    options := #{#startToCloseTimeout => 150, #heartbeatTimeout => 60000}
+    self engine run: "wf-1" steps: #((self drive: options))
+    self awaitAttempt: 1 of: "a"
+    self tell: "a" attempt: 1 to: {#work, 60000, 5}
+    self
+      assert: self answers
+      equals: #({#raised, #Error, "Activity timed out"})
+    self
+      assert: (self payloadsOf: #ActivityTimedOut in: "wf-1")
+      equals: #(#{#commandId => 2, #reason => #timeout})
+
+  // A history written before the field has no reason.
+  testATimeoutWithoutAReasonIsTheTimeLimit -> Nil =>
+    self
+      assert: (self engine
+        resume: "wf-1"
+        steps: #((self drive: #{}))
+        after: #(
+          (ScratchStore
+            event: #ActivityScheduled
+            payload: #{
+              #activityClass => "HeartbeatActivity",
+              #selector => #drive:,
+              #args => #(self engine table, "a"),
+              #options => #{}
+            }
+          ),
+          (ScratchStore event: #ActivityTimedOut payload: #{#commandId => 2})
+        )
+      ) result
+      equals: #({#raised, #Error, "Activity timed out"})
+
+  testARecordedHeartbeatTimeoutIsRaisedAgain -> Nil =>
+    self engine run: "wf-1" steps: #((self drive: #{#heartbeatTimeout => 100}))
+    self engine await: "wf-1"
+    history := self engine history: "wf-1"
+    self engine write: "wf-2" history: (history take: 3)
+    ScratchCore resume: "wf-2" in: self engine core named: self engine name
+    self
+      assert: (self engine await: "wf-2") result
+      equals: #({#raised, #Error, "Activity timed out: no heartbeat"})
+    self
+      assert: (self engine attemptsOf: "a")
+      equals: 1
+
+  testAMissedHeartbeatIsRetried -> Nil =>
+    options := #{
+      #heartbeatTimeout => 600,
+      #retryPolicy => #{#initialInterval => 1, #maximumAttempts => 2}
+    }
+    self engine run: "wf-1" steps: #((self drive: options))
+    self awaitAttempt: 1 of: "a"
+    self have: "a" attempt: 1 do: {#beat, "half"}
+    self awaitAttempt: 2 of: "a"
+    self assert: (self saw: "a" attempt: 2) equals: "half"
+    self tell: "a" attempt: 2 to: {#finish, "done"}
+    self assert: self answers equals: #("done")
+    failures := self payloadsOf: #ActivityAttemptFailed in: "wf-1"
+    self assert: (failures collect: [:f | f at: #error]) equals: #("No heartbeat for 600 ms")
+
+  testWithoutATimeoutHeartbeatsChangeNothing -> Nil =>
+    self engine run: "wf-1" steps: #((self drive: #{}))
+    self awaitAttempt: 1 of: "a"
+    self have: "a" attempt: 1 do: #beat
+    self tell: "a" attempt: 1 to: {#finish, 7}
+    self
+      assert: self answers
+      equals: #(7)
+    self
+      assert: (self typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #WorkflowCompleted)
+
+  // === Details ===
+  testARetryReadsTheDetailsOfTheAttemptBefore -> Nil =>
+    options := #{#retryPolicy => #{#initialInterval => 1, #maximumAttempts => 4}}
+    self engine run: "wf-1" steps: #((self drive: options))
+    self awaitAttempt: 1 of: "a"
+    self assert: (self saw: "a" attempt: 1) equals: nil
+    self have: "a" attempt: 1 do: {#beat, "one"}
+    self have: "a" attempt: 1 do: {#beat, "two"}
+    self tell: "a" attempt: 1 to: {#fail, "boom"}
+    self awaitAttempt: 2 of: "a"
+    self assert: (self saw: "a" attempt: 2) equals: "two"
+    // An attempt that stores none leaves what was stored.
+    self tell: "a" attempt: 2 to: {#fail, "boom"}
+    self awaitAttempt: 3 of: "a"
+    self assert: (self saw: "a" attempt: 3) equals: "two"
+    self tell: "a" attempt: 3 to: {#finish, 1}
+    self
+      assert: self answers
+      equals: #(1)
+    self
+      assert: (self typesOf: "wf-1")
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #ActivityHeartbeat, #ActivityHeartbeat,
+        #ActivityAttemptFailed, #ActivityAttemptFailed, #ActivityCompleted, #WorkflowCompleted
+      )
+    self
+      assert: (self detailsIn: "wf-1")
+      equals: #("one", "two")
+
+  testDetailsOfOneStepAreNotReadByTheNext -> Nil =>
+    self engine run: "wf-1" steps: #((self drive: #{}), {#drive, "b", #{}})
+    self awaitAttempt: 1 of: "a"
+    self have: "a" attempt: 1 do: {#beat, "of a"}
+    self tell: "a" attempt: 1 to: {#finish, 1}
+    self awaitAttempt: 1 of: "b"
+    self assert: (self saw: "b" attempt: 1) equals: nil
+    self tell: "b" attempt: 1 to: {#finish, 2}
+    self assert: self answers equals: #(1, 2)
+
+  testManyHeartbeatsWriteAFirstAndALast -> Nil =>
+    self engine run: "wf-1" steps: #((self drive: #{}))
+    self awaitAttempt: 1 of: "a"
+    self have: "a" attempt: 1 do: {#burst, 500}
+    self tell: "a" attempt: 1 to: {#finish, 1}
+    self assert: self answers equals: #(1)
+    self assert: (self detailsIn: "wf-1") equals: #(1, 500)
+
+  // The execution process runs a signal handler, so it takes no message while
+  // the handler holds.
+  testAHeartbeatDoesNotWaitForTheEngine -> Nil =>
+    self engine run: "wf-1" steps: #({#onHold, "block", "h"}, (self drive: #{}))
+    self awaitAttempt: 1 of: "a"
+    self engine core signal: "wf-1" name: "block" payload: 1
+    self engine awaitHold: "h"
+    self have: "a" attempt: 1 do: {#beat, 1}
+    self have: "a" attempt: 1 do: #beat
+    self engine release: "h"
+    self tell: "a" attempt: 1 to: {#finish, 1}
+    self assert: (self engine await: "wf-1") result equals: #(nil, 1)
+
+  testALateHeartbeatDoesNotTouchTheNextAttempt -> Nil =>
+    options := #{
+      #heartbeatTimeout => 600,
+      #retryPolicy => #{#initialInterval => 1, #maximumAttempts => 2}
+    }
+    self engine run: "wf-1" steps: #((self drive: options))
+    self awaitAttempt: 1 of: "a"
+    old :: RunningActivity := self table at: {#attempt, "a", 1}
+    self tell: "a" attempt: 1 to: {#fail, "boom"}
+    self awaitAttempt: 2 of: "a"
+    process := self engine processOf: "wf-1"
+    // The second attempt is silent. Only the first one's token heartbeats,
+    // until the engine has given the step up all the same.
+    ScratchCore
+      waitFor: "the step to end"
+      until: [
+        process activityHeartbeat: old token details: "stale"!
+        (self engine core getExecution: "wf-1") isClosed
+      ]
+    self assert: self answers equals: #({#raised, #Error, "Activity timed out: no heartbeat"})
+    self assert: (self detailsIn: "wf-1") equals: #()
+
+  // The second beat of each is held back by the interval, and written when the
+  // attempt ends.
+  testTheLastDetailsAreWrittenWhenAHeartbeatIsMissed -> Nil =>
+    self engine run: "wf-1" steps: #((self drive: #{#heartbeatTimeout => 600}))
+    self awaitAttempt: 1 of: "a"
+    self have: "a" attempt: 1 do: {#burst, 2}
+    self engine await: "wf-1"
+    self
+      assert: (self typesOf: "wf-1")
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #ActivityHeartbeat, #ActivityHeartbeat,
+        #ActivityTimedOut, #WorkflowCompleted
+      )
+    self
+      assert: (self detailsIn: "wf-1")
+      equals: #(1, 2)
+
+  testTheLastDetailsAreWrittenWhenACancelKillsTheAttempt -> Nil =>
+    self engine run: "wf-1" steps: #({#uncaught, (self drive: #{})})
+    self awaitAttempt: 1 of: "a"
+    self have: "a" attempt: 1 do: {#burst, 2}
+    self cancel
+    self cancelled: #(#ActivityScheduled, #ActivityHeartbeat, #CancelRequested, #ActivityHeartbeat)
+    self assert: (self detailsIn: "wf-1") equals: #(1, 2)
+
+  testTheLastDetailsAreWrittenWhenTheParentCloses -> Nil =>
+    childSteps := #((self drive: #{}))
+    self engine run: "wf-1" steps: #({#child, #c, childSteps, #{}}, {#hold, "p"})
+    self awaitAttempt: 1 of: "a"
+    self have: "a" attempt: 1 do: {#burst, 2}
+    child := (self engine awaitChildren: 1 of: "wf-1") first
+    self engine release: "p"
+    self assert: (self engine await: child) status equals: #failed
+    self assert: (self detailsIn: child) equals: #(1, 2)
+
+  // === Restarts ===
+  testAnExecutionThatStartsOnAHistoryHandsOverTheDetails -> Nil =>
+    scheduled := ScratchStore
+      event: #ActivityScheduled
+      payload: #{
+        #activityClass => "HeartbeatActivity",
+        #selector => #drive:,
+        #args => #(self engine table, "a"),
+        #options => #{#heartbeatTimeout => 60000}
+      }
+    self engine
+      begin: "wf-1"
+      steps: #((self drive: #{#heartbeatTimeout => 60000}))
+      after: #(
+        scheduled,
+        (ScratchStore event: #ActivityHeartbeat payload: #{#commandId => 2, #details => "p1"}),
+        (ScratchStore event: #ActivityHeartbeat payload: #{#commandId => 2, #details => "p2"})
+      )
+    self awaitAttempt: 1 of: "a"
+    self assert: (self saw: "a" attempt: 1) equals: "p2"
+    self tell: "a" attempt: 1 to: {#finish, 3}
+    self assert: self answers equals: #(3)
+
+  testACrashedExecutionKeepsWhatWasWritten -> Nil =>
+    self engine run: "wf-1" steps: #((self drive: #{}))
+    self awaitAttempt: 1 of: "a"
+    self have: "a" attempt: 1 do: {#beat, "kept"}
+    self have: "a" attempt: 1 do: {#beat, "lost"}
+    self engine await: "wf-1" event: #ActivityHeartbeat
+    (self engine processOf: "wf-1") kill
+    self awaitAttempt: 2 of: "a"
+    self assert: (self saw: "a" attempt: 2) equals: "kept"
+    self tell: "a" attempt: 2 to: {#finish, 1}
+    self assert: self answers equals: #(1)
+
+  testAnEngineRestartHandsTheDetailsToTheRunAgain -> Nil =>
+    self engine run: "wf-1" steps: #((self drive: #{#heartbeatTimeout => 60000}))
+    self awaitAttempt: 1 of: "a"
+    self have: "a" attempt: 1 do: {#beat, "kept"}
+    self engine await: "wf-1" event: #ActivityHeartbeat
+    self engine restart
+    self awaitAttempt: 2 of: "a"
+    self assert: (self saw: "a" attempt: 2) equals: "kept"
+    self tell: "a" attempt: 2 to: {#finish, 1}
+    self assert: self answers equals: #(1)
+
+  // === Cancellation ===
+  cancel -> Nil => self engine core cancel: "wf-1"
+
+  /// Check that "wf-1" closed cancelled with these events, and that a replay
+  /// does too.
+  cancelled: types :: List(Symbol) -> Nil =>
+    record := self engine await: "wf-1"
+    self assert: record suspended isNil
+    self assert: record status equals: #cancelled
+    all := (types addFirst: #WorkflowStarted) add: #WorkflowCancelled
+    self assert: (self typesOf: "wf-1") equals: all
+    self assert: (self engine replayedOutcomeOf: "wf-1") equals: (self engine outcomeOf: "wf-1")
+
+  testAHeartbeatAfterACancelRaisesAndCleanupFollows -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #((self drive: #{#heartbeatTimeout => 60000}), {#activity, "cleanup"})
+    self awaitAttempt: 1 of: "a"
+    self have: "a" attempt: 1 do: {#beat, "half"}
+    self tell: "a" attempt: 1 to: #untilCancelled
+    self cancel
+    self engine awaitActivity: "cleanup"
+    self assert: (self table at: {#cancelled, "a", 1}) equals: "Workflow cancelled"
+    self engine open
+    self cancelled: #(
+      #ActivityScheduled, #ActivityHeartbeat, #CancelRequested, #ActivityFailed, #ActivityScheduled,
+      #ActivityCompleted
+    )
+    // The body ran the cleanup after the cancellation was raised in it.
+    self assert: (self engine attemptsOf: "cleanup") equals: 1
+
+  // A signal that comes while the activity stops is delivered by the next
+  // step, live as on a replay. Its handler raises here, which shows where it
+  // ran: in the sleep, which then records nothing.
+  testTheStepRaisesOnlyOnceTheActivityHasEnded -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#on, "go", #seen}, (self drive: #{#heartbeatTimeout => 60000}), {#sleep, 1})
+    self awaitAttempt: 1 of: "a"
+    self cancel
+    self engine core signal: "wf-1" name: "go" payload: #bad
+    // Neither the cancel request nor the signal has reached the body.
+    self
+      assert: (self typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #CancelRequested, #SignalReceived)
+    self
+      assert: (self engine core getExecution: "wf-1") status
+      equals: #running
+    self tell: "a" attempt: 1 to: {#finish, "too late"}
+    self cancelled: #(#ActivityScheduled, #CancelRequested, #SignalReceived, #ActivityCompleted)
+
+  testAnActivityThatIgnoresACancelIsKilledByItsTimeout -> Nil =>
+    options := #{
+      #heartbeatTimeout => 500,
+      #retryPolicy => #{#initialInterval => 1, #maximumAttempts => 3}
+    }
+    self engine run: "wf-1" steps: #({#uncaught, (self drive: options)})
+    self awaitAttempt: 1 of: "a"
+    self tell: "a" attempt: 1 to: #ignoreCancel
+    self cancel
+    self cancelled: #(#ActivityScheduled, #CancelRequested, #ActivityTimedOut)
+    self assert: (self table at: {#cancelled, "a", 1}) equals: "Workflow cancelled"
+    self assert: (self engine attemptsOf: "a") equals: 1
+
+  testACancelledAttemptThatFailsIsNotRetried -> Nil =>
+    options := #{
+      #heartbeatTimeout => 60000,
+      #retryPolicy => #{#initialInterval => 1, #maximumAttempts => 3}
+    }
+    self engine run: "wf-1" steps: #({#uncaught, (self drive: options)})
+    self awaitAttempt: 1 of: "a"
+    self tell: "a" attempt: 1 to: #untilCancelled
+    self cancel
+    self cancelled: #(#ActivityScheduled, #CancelRequested, #ActivityFailed)
+    self assert: (self engine attemptsOf: "a") equals: 1
+
+  // The body would go on to the sleep if the step answered the result.
+  testAResultAfterACancelIsRecordedAndTheStepStillRaises -> Nil =>
+    options := #{#heartbeatTimeout => 60000}
+    self engine run: "wf-1" steps: #({#uncaught, (self drive: options)}, {#sleep, 1})
+    self awaitAttempt: 1 of: "a"
+    self cancel
+    self tell: "a" attempt: 1 to: {#finish, "paid"}
+    self cancelled: #(#ActivityScheduled, #CancelRequested, #ActivityCompleted)
+    self
+      assert: (self payloadsOf: #ActivityCompleted in: "wf-1")
+      equals: #(#{#commandId => 2, #result => "paid"})
+
+  testAnotherErrorAfterACancelIsRecordedAndNotRetried -> Nil =>
+    options := #{
+      #heartbeatTimeout => 60000,
+      #retryPolicy => #{#initialInterval => 1, #maximumAttempts => 3}
+    }
+    self engine run: "wf-1" steps: #({#uncaught, (self drive: options)}, {#sleep, 1})
+    self awaitAttempt: 1 of: "a"
+    self cancel
+    self tell: "a" attempt: 1 to: {#fail, "declined"}
+    self cancelled: #(#ActivityScheduled, #CancelRequested, #ActivityFailed)
+    self
+      assert: (self payloadsOf: #ActivityFailed in: "wf-1")
+      equals: #(#{#commandId => 2, #error => "declined"})
+    self
+      assert: (self engine attemptsOf: "a")
+      equals: 1
+
+  testTheTimeLimitStillAppliesWhileAnActivityStops -> Nil =>
+    options := #{
+      #startToCloseTimeout => 1000,
+      #heartbeatTimeout => 60000,
+      #retryPolicy => #{#initialInterval => 1, #maximumAttempts => 3}
+    }
+    self engine run: "wf-1" steps: #({#uncaught, (self drive: options)})
+    self awaitAttempt: 1 of: "a"
+    self cancel
+    self cancelled: #(#ActivityScheduled, #CancelRequested, #ActivityTimedOut)
+    self
+      assert: (self payloadsOf: #ActivityTimedOut in: "wf-1")
+      equals: #(#{#commandId => 2, #reason => #timeout})
+    self
+      assert: (self engine attemptsOf: "a")
+      equals: 1
+
+  // The child is already stopping, with a minute to do it in.
+  testAParentThatTerminatesDoesNotWaitForTheActivity -> Nil =>
+    childSteps := #((self drive: #{#heartbeatTimeout => 60000}))
+    self engine run: "wf-1" steps: #({#child, #c, childSteps, #{}}, {#hold, "p"})
+    self awaitAttempt: 1 of: "a"
+    child := (self engine awaitChildren: 1 of: "wf-1") first
+    self engine core cancel: child
+    self assert: (self engine core getExecution: child) status equals: #running
+    self engine release: "p"
+    self
+      assert: (self engine await: child) status
+      equals: #cancelled
+    self
+      assert: (self typesOf: child)
+      equals: #(#WorkflowStarted, #ActivityScheduled, #CancelRequested, #WorkflowCancelled)
+    self
+      assert: (self engine replayedOutcomeOf: child)
+      equals: (self engine outcomeOf: child)
+
+  testACrashWhileAnActivityStopsDoesNotRunItAgain -> Nil =>
+    options := #{#heartbeatTimeout => 60000}
+    self engine run: "wf-1" steps: #({#uncaught, (self drive: options)})
+    self awaitAttempt: 1 of: "a"
+    self cancel
+    self engine await: "wf-1" event: #CancelRequested
+    (self engine processOf: "wf-1") kill
+    self cancelled: #(#ActivityScheduled, #CancelRequested)
+    self assert: (self engine attemptsOf: "a") equals: 1
+
+  testACancelKillsAnActivityWithoutAHeartbeatTimeoutAtOnce -> Nil =>
+    self engine run: "wf-1" steps: #({#uncaught, (self drive: #{})})
+    self awaitAttempt: 1 of: "a"
+    self cancel
+    self cancelled: #(#ActivityScheduled, #CancelRequested)
+
+  // The new engine resumes the workflow itself, with the cancel request in its
+  // history and no outcome for the activity.
+  testAnEngineRestartWhileAnActivityStopsDoesNotRunItAgain -> Nil =>
+    self engine run: "wf-1" steps: #({#uncaught, (self drive: #{#heartbeatTimeout => 60000})})
+    self awaitAttempt: 1 of: "a"
+    self cancel
+    self engine await: "wf-1" event: #CancelRequested
+    self assert: (self engine core getExecution: "wf-1") status equals: #running
+    self engine restart
+    self cancelled: #(#ActivityScheduled, #CancelRequested)
+    self assert: (self engine attemptsOf: "a") equals: 1
+
+  // === Outside an activity ===
+  testOutsideAnActivityTheyRaise -> Nil =>
+    #([Activity heartbeat], [Activity heartbeat: 1], [Activity lastHeartbeatDetails]) do: [:send |
+      outcome := Result tryDo: send
+      self assert: outcome isError
+      self assert: outcome error class name equals: #ActivityContextError
+    ]
+
+  testTheTimeoutMustBeAPositiveInteger -> Nil =>
+    #(0, "1", -5) do: [:bad |
+      outcome := Result tryDo: [ActivityOptions fromDictionary: #{#heartbeatTimeout => bad}]
+      self assert: outcome isError
+    ]

@@ -67,6 +67,10 @@ typed TestCase subclass: DurableFileTest
       )
       equals: {1, 2}
 
+  testATakeOverIsOneWriteAndSyncsTheFileAndTheDirectory -> Nil =>
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    self assert: (self countIn: [self.store takeOver: "wf-1"]) equals: {1, 2}
+
   testReadingNeitherWritesNorSyncs -> Nil =>
     self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
     self
@@ -114,6 +118,253 @@ typed TestCase subclass: DurableFileTest
     reason := ScratchStore reasonFrom: [self.store startNextRun: "wf-1" events: #(self event)]
     {#io, failedPath, _} := reason
     self assert: failedPath equals: path
+
+  // A directory cannot be replaced by a file.
+  testAReplaceThatFailsLeavesNoStagingFile -> Nil =>
+    path := self pathOf: "wf-1.etf"
+    (File mkdir: path) unwrap
+    staging := self pathOf: "wf-1.etf.1.new"
+    ScratchStore reasonFrom: [DurableFile replace: path contents: <<1:8>> staging: staging]
+    self deny: (File exists: staging)
+
+  testEveryStagingFileHasItsOwnName -> Nil =>
+    path := self pathOf: "wf-1.etf"
+    names := (1 to: 3) asList collect: [:_ | self.store stagingFor: path]
+    self assert: names unique size equals: 3
+
+  // The process that closed it may have died before its sync.
+  testRecoveryOfAClosedHistorySyncsIt -> Nil =>
+    closing := ScratchStore event: #WorkflowCompleted payload: #{#result => 1}
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1", closing)
+    self assert: (self countIn: [self.store recover: "wf-1"]) equals: {0, 2}
+
+  // Each of the two files is synced, and the directory after each.
+  testATornTailIsSyncedWithItsDirectory -> Nil =>
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    #(1, 2) do: [:_ |
+      DurableFile append: (self pathOf: "wf-1.etf") contents: <<0:8>>
+      self assert: (self countIn: [self.store takeOver: "wf-1"]) equals: {2, 4}
+    ]
+    self assert: (DurableFile sizeOf: (self pathOf: "wf-1.etf.torn")) equals: 2
+
+  // === Permissions ===
+  modeOf: name :: String -> Integer =>
+    info := ((Erlang file) read_file_info: (self pathOf: name)) unwrap
+    mode :: Integer := (Erlang erlang) element: 8 with: info
+    mode bitAnd: 511
+
+  testNewFilesArePrivate -> Nil =>
+    System osPlatform =:= "win32" ifTrue: [^self skip: "needs file modes"]
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    DurableFile append: (self pathOf: "wf-1.etf") contents: <<0:8>>
+    self.store takeOver: "wf-1"
+    self.store markCancelled: (ExecutionRecord new: #{#workflowId => "wf-1"})
+    #("wf-1.etf", "wf-1.etf.torn", "wf-1.cancelled")
+      do: [:name | self assert: (self modeOf: name) equals: 384]
+
+  testAHistoryKeepsItsPermissions -> Nil =>
+    System osPlatform =:= "win32" ifTrue: [^self skip: "needs file modes"]
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    #(416, 384) do: [:mode |
+      ((Erlang file) change_mode: (self pathOf: "wf-1.etf") mode: mode) unwrap
+      self.store takeOver: "wf-1"
+      self assert: (self modeOf: "wf-1.etf") equals: mode
+      self.store startNextRun: "wf-1" events: #(ScratchStore started: "wf-1")
+      self assert: (self modeOf: "wf-1.etf") equals: mode
+    ]
+
+  // === An owner that has been replaced ===
+  testItCanChangeNothing -> Nil =>
+    path := self pathOf: "wf-1.etf"
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    old := (self.store take: "wf-1") file
+    self.store takeOver: "wf-1"
+    before := ScratchStore contentsUnder: self.dir
+    #(
+      [self.store append: "wf-1" after: 1 events: #(self event) to: old],
+      [self.store startNextRun: "wf-1" events: #(self event) to: old]
+    )
+      do: [:change | self assert: (ScratchStore reasonFrom: change) equals: {#io, path, #estale}]
+    self assert: (ScratchStore contentsUnder: self.dir) equals: before
+
+  // The new owner has finished when the old one writes, so that is lost, and
+  // must not be acknowledged.
+  testAWriteToAFileThatWasJustReplacedFails -> Nil =>
+    path := self pathOf: "wf-1.etf"
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    held :: FileIdentity := (self.store take: "wf-1") file
+    self
+      assert: (ScratchStore reasonFrom: [OvertakenFile append: path contents: <<1:8>> to: held])
+      equals: {#io, path, #estale}
+    self
+      assert: (self.store read: "wf-1") size
+      equals: 1
+
+  testAnOwnerGoesOnWithTheFileItWrote -> Nil =>
+    first := self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1") to: nil
+    second := self.store append: "wf-1" after: 1 events: #(self event) to: first file
+    run := self.store startNextRun: "wf-1" events: #(ScratchStore started: "wf-1") to: second file
+    self.store append: "wf-1" after: 1 events: #(self event) to: run file
+    self assert: (self.store read: "wf-1") size equals: 2
+
+  // The new owner has read the history, and has not replaced it. What comes now
+  // would be lost, so it must not be acknowledged.
+  testAnOwnerCanChangeNothingDuringATakeOver -> Nil =>
+    path := self pathOf: "wf-1.etf"
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    held := (self.store take: "wf-1") file
+    reasons := DurableFile
+      rewrite: path
+      staging: "{path}.1.new"
+      by: [:bytes |
+        {
+          bytes,
+          #(
+            ScratchStore
+              reasonFrom: [self.store append: "wf-1" after: 1 events: #(self event) to: held],
+            ScratchStore
+              reasonFrom: [self.store startNextRun: "wf-1" events: #(self event) to: held]
+          )
+        }
+      ]
+    self assert: reasons equals: #({#io, path, #estale}, {#io, path, #estale})
+    self assert: (self.store read: "wf-1") size equals: 1
+
+  // With no append in between, the third file has the size of the first, and on
+  // many file systems its inode number.
+  testAnOwnerIsShutOutAfterAnyNumberOfTakeOvers -> Nil =>
+    path := self pathOf: "wf-1.etf"
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    (1 to: 20) do: [:_ |
+      old := (self.store take: "wf-1") file
+      self.store take: "wf-1"
+      self.store take: "wf-1"
+      self
+        assert: (ScratchStore
+          reasonFrom: [self.store append: "wf-1" after: 1 events: #(self event) to: old]
+        )
+        equals: {#io, path, #estale}
+    ]
+    self assert: (self.store read: "wf-1") size equals: 1
+
+  // The old owner had made sure that the history was its own, and starts the next
+  // run just before the new one replaces the file.
+  testATakeOverKeepsARunThatStartsMeanwhile -> Nil =>
+    path := self pathOf: "wf-1.etf"
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1", self event)
+    passes := DurableFile
+      rewrite: path
+      staging: "{path}.1.new"
+      by: [:bytes |
+        first := (self.store read: "wf-1") size =:= 2
+        first ifTrue: [self.store startNextRun: "wf-1" events: #(ScratchStore started: "wf-1")]
+        {bytes, first}
+      ]
+    self assert: passes equals: false
+    self assert: (self.store read: "wf-1") size equals: 1
+    self deny: (File exists: "{path}.1.new")
+
+  // An earlier build could leave an empty file. Its owner is checked too.
+  testTheFirstAppendToAnEmptyFileChecksTheOwner -> Nil =>
+    path := self pathOf: "wf-1.etf"
+    (File writeBinary: path contents: Binary empty) unwrap
+    old := (self.store take: "wf-1") file
+    held := (self.store take: "wf-1") file
+    first := #(ScratchStore started: "wf-1")
+    self
+      assert: (ScratchStore reasonFrom: [self.store append: "wf-1" after: 0 events: first to: old])
+      equals: {#io, path, #estale}
+    self.store append: "wf-1" after: 0 events: first to: held
+    self assert: (self.store read: "wf-1") size equals: 1
+
+  // Files under /proc/self have fixed permissions, as on a file system without
+  // any.
+  testPermissionsThatCannotBeSetAreNoError -> Nil =>
+    System osPlatform =:= "linux" ifFalse: [^self skip: "needs /proc"]
+    refused := (Erlang file) change_mode: "/proc/self/stat" mode: 384
+    self
+      assert: (refused match: [
+        Result error: e -> e reason;
+        _ -> nil
+      ]
+      )
+      equals: #eperm
+    DurableFile setMode: 384 of: "/proc/self/stat"
+    self
+      assert: (ScratchStore reasonFrom: [DurableFile setMode: 384 of: (self pathOf: "none")])
+      equals: {#io, self pathOf: "none", #enoent}
+
+  /// Append events until one fails, and answer how many the history had then.
+  appendTo: id :: String after: count :: Integer to: held :: FileIdentity | Nil -> Integer =>
+    count >= 200 ifTrue: [^count]
+    (Result tryDo: [self.store append: id after: count events: #(self event) to: held]) match: [
+      Result ok: next -> self appendTo: id after: count + 1 to: next file;
+      Result error: _ -> count
+    ]
+
+  // One process appends for as long as it owns the history, and two others take
+  // it over at a random time. What was acknowledged is there, once.
+  testNothingAcknowledgedIsLostToTakeOvers -> Nil =>
+    (1 to: 300) do: [:n |
+      id := "race-{n}"
+      first := self.store append: id after: 0 events: #(ScratchStore started: id) to: nil
+      results := Parallel all: #(
+        [self appendTo: id after: 1 to: first file],
+        [self takeSoon: id],
+        [self takeSoon: id]
+      )
+      acknowledged :: Integer := results first unwrap
+      taken := (results drop: 1) collect: [:result | result unwrap]
+      size := (self.store read: id) size
+      self assert: size >= acknowledged
+      self assert: (taken includes: size)
+    ]
+
+  takeSoon: id :: String -> Integer =>
+    Timer sleep: (Random nextInteger: 3) - 1
+    (self.store take: id) events size
+
+  // === Renames of a process that has died ===
+
+  /// Run `write` in a process that is killed while its rename waits in the file
+  /// server. Meanwhile another process takes over "wf-1". Answers what that one
+  /// read.
+  takeOverDuring: write :: Block(Object) -> Object =>
+    store := self.store
+    table := Ets new: "taken{System uniqueId}" asAtom type: #set
+    (Erlang sys) suspend: #file_server_2
+    [
+      writer := (Erlang erlang) spawn: write
+      ScratchCore waitFor: "the rename to be asked for" until: [self waitingForFileServer >= 1]
+      writer kill
+      (Erlang erlang) spawn: [table at: #events put: (store takeOver: "wf-1")]
+      ScratchCore
+        waitFor: "the other process to wait or end"
+        until: [self waitingForFileServer >= 2 or: [table includesKey: #events]]
+    ] ensure: [(Erlang sys) resume: #file_server_2]
+    ScratchCore waitFor: "the history to be taken over" until: [table includesKey: #events]
+    DurableFile settle
+    table at: #events
+
+  waitingForFileServer -> Integer =>
+    server := (Erlang erlang) whereis: #file_server_2
+    {_, length} := (Erlang erlang) process_info: server with: #message_queue_len
+    length
+
+  testATakeOverWaitsForTheSwapOfADeadProcess -> Nil =>
+    store := self.store
+    store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1", self event)
+    taken := self
+      takeOverDuring: [store startNextRun: "wf-1" events: #(ScratchStore started: "wf-1")]
+    self assert: taken equals: (store read: "wf-1")
+    self assert: (store read: "wf-1") size equals: 1
+
+  testATakeOverWaitsForTheFirstAppendOfADeadProcess -> Nil =>
+    store := self.store
+    taken := self
+      takeOverDuring: [store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")]
+    self assert: taken equals: (store read: "wf-1")
+    self assert: (store read: "wf-1") size equals: 1
 
   // One history is a pipe that nobody reads, so its append cannot finish.
   // The other append must not wait for it.

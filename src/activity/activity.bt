@@ -26,4 +26,81 @@
 /// ```beamtalk
 /// ctx runActivity: OrderActivities method: #reserveInventory: with: args
 /// ```
+///
+/// ## Heartbeats
+///
+/// A long activity of `ExduraCore` can say that it is alive, and store how
+/// far it got (SPEC.md §4.3). With `#heartbeatTimeout` in its options, an
+/// attempt that is silent for that long is killed and counts as timed out.
+/// A later attempt reads the stored details and goes on from there.
+///
+/// ```beamtalk
+/// Activity subclass: ImportActivities
+///
+///   class importRows: args :: List -> Integer =>
+///     rows := args at: 1
+///     done := Activity lastHeartbeatDetails ifNil: [0]
+///     (rows drop: done) do: [:row |
+///       self importRow: row
+///       done := done + 1
+///       Activity heartbeat: done
+///     ]
+///     done
+///
+/// ctx
+///   runActivity: ImportActivities
+///   method: #importRows:
+///   with: #(rows)
+///   options: #{#heartbeatTimeout => 30000, #retryPolicy => #{#maximumAttempts => 3}}
+/// ```
+///
+/// These messages are for the process that runs the activity. In any other
+/// process, one that the activity starts included, they raise an
+/// `ActivityContextError`. So they do in an activity of the v0.2.0 engine.
+///
+/// ## Reloading
+///
+/// A running activity of `ExduraCore` goes on through one reload of its class.
+/// The second kills it, because the runtime keeps two versions of a class. That
+/// is not a failure: the attempt runs again with the new code, under the same
+/// number and without using a retry, and can read the last details it sent.
+/// Reloading the workflow's class does not affect the activity.
 typed Object subclass: Activity
+
+  /// Say that this attempt is alive, which starts its `#heartbeatTimeout`
+  /// again. It does not wait for the engine.
+  ///
+  /// Raises a `CancellationError` if the workflow was cancelled and this
+  /// attempt has a `#heartbeatTimeout`.
+  ///
+  ///   Activity heartbeat
+  class sealed heartbeat -> Nil =>
+    attempt := RunningActivity current: "heartbeat"
+    attempt owner activityHeartbeat: attempt token!
+    self raiseIfCancelled: attempt
+
+  /// Like `heartbeat`, and store `details` for a later attempt to read. They
+  /// must survive `term_to_binary`.
+  ///
+  /// Not every one is written: at most one in 5 seconds while the attempt
+  /// runs, and the last when it ends. If the node dies, those of up to the
+  /// last 5 seconds can be lost.
+  ///
+  ///   Activity heartbeat: #{#rowsDone => 500}
+  class sealed heartbeat: details :: Object -> Nil =>
+    attempt := RunningActivity current: "heartbeat:"
+    attempt owner activityHeartbeat: attempt token details: details!
+    self raiseIfCancelled: attempt
+
+  /// The details stored last by an earlier attempt of this activity, or nil
+  /// if none were. They are the same for as long as this attempt runs. A run
+  /// again after a node restart reads the last ones that were written.
+  ///
+  ///   Activity lastHeartbeatDetails ifNil: [0]
+  class sealed lastHeartbeatDetails -> Dynamic =>
+    (RunningActivity current: "lastHeartbeatDetails") lastDetails
+
+  // --- Private ---
+  class raiseIfCancelled: attempt :: RunningActivity -> Nil =>
+    attempt isCancelled ifTrue: [CancellationError signal: "Workflow cancelled"]
+    nil

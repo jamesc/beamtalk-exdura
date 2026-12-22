@@ -1,0 +1,130 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The limit on activities that run at once (SPEC.md §7).
+typed TestCase subclass: ActivityPoolTest
+  field: core :: ExduraCore | Nil = nil
+  field: table :: Symbol = #none
+
+  setUp -> Self =>
+    self.table := "gate_{System uniqueId}" asAtom
+    Ets new: self.table type: #set
+    self.core := ScratchCore start: "activityPoolTest" limit: 2
+    self
+
+  tearDown -> Nil =>
+    self.core stop
+    (Ets named: self.table) delete
+    nil
+
+  store -> HistoryStore => ScratchCore storeOf: "activityPoolTest"
+
+  /// Start a workflow of one activity.
+  run: id :: String
+      activity: activity :: Class
+      method: selector :: Symbol
+      with: args :: List
+      options: options :: Dictionary -> String =>
+    self.core
+      start: OneActivityWorkflow
+      id: id
+      args: #(#{#activity => activity, #method => selector, #with => args, #options => options})
+
+  await: id :: String -> ExecutionRecord =>
+    ScratchCore await: id in: self engine
+
+  engine -> ExduraCore =>
+    core :: ExduraCore := self.core
+    core
+
+  typesOf: id :: String -> List(Symbol) =>
+    (self store read: id) collect: [:e | e eventType]
+
+  attemptsOf: key :: String -> Integer =>
+    (Ets named: self.table) at: {#started, key} ifAbsent: [0]
+
+  waitForAttempt: number :: Integer of: key :: String -> Nil =>
+    ScratchCore waitFor: "attempt {number} of {key}" until: [(self attemptsOf: key) >= number]
+
+  open -> Nil => (Ets named: self.table) at: #open put: true
+
+  testNoMoreThanTheLimitRunAtOnce -> Nil =>
+    ids := (1 to: 6) asList collect: [:n | "wf-{n}"]
+    ids do: [:id |
+      self run: id activity: GateActivity method: #pass: with: #(self.table, id) options: #{}
+    ]
+    table := Ets named: self.table
+    ScratchCore waitFor: "two activities" until: [(table at: #inside ifAbsent: [0]) =:= 2]
+    // The others get every chance to start too.
+    Timer sleep: 100
+    self assert: (table at: #inside) equals: 2
+    self open
+    ids do: [:id | self assert: (self await: id) result equals: 1]
+    self assert: (table at: #peak) equals: 2
+
+  // With both places taken, a timeout would pass before the third activity
+  // starts, if waiting for a place counted.
+  testWaitingForAPlaceIsNotPartOfTheTimeout -> Nil =>
+    self occupy
+    self
+      run: "wf-3"
+      activity: TestActivities
+      method: #doubleIt:
+      with: #(4)
+      options: #{#startToCloseTimeout => 1000}
+    Timer sleep: 1200
+    self assert: (self.core getExecution: "wf-3") status equals: #running
+    self open
+    self assert: (self await: "wf-3") result equals: 8
+
+  occupy -> Nil =>
+    #("wf-1", "wf-2") do: [:id |
+      self run: id activity: GateActivity method: #pass: with: #(self.table, id) options: #{}
+      self waitForAttempt: 1 of: id
+    ]
+
+  // One place is taken for good. Both workflows below need the other.
+  testAnActivityThatWaitsForARetryHoldsNoPlace -> Nil =>
+    self run: "wf-1" activity: GateActivity method: #pass: with: #(self.table, "a") options: #{}
+    self waitForAttempt: 1 of: "a"
+    self
+      run: "wf-2"
+      activity: GateActivity
+      method: #flaky:
+      with: #(self.table, "b", 1)
+      options: #{#retryPolicy => #{#initialInterval => 60000}}
+    self waitForAttempt: 1 of: "b"
+    self run: "wf-3" activity: TestActivities method: #doubleIt: with: #(4) options: #{}
+    self assert: (self await: "wf-3") result equals: 8
+    self assert: (self.core getExecution: "wf-2") status equals: #running
+
+  testAKilledActivityGivesItsPlaceBack -> Nil =>
+    (1 to: 5)
+      do: [:n | self run: "wf-{n}" activity: GateActivity method: #die: with: #() options: #{}]
+    (1 to: 5) do: [:n | self assert: (self await: "wf-{n}") status equals: #failed]
+
+  // The third activity has no place when its step is interrupted.
+  testAQueuedActivityThatIsGivenUpNeverRuns -> Nil =>
+    self occupy
+    self.core
+      start: ScriptedWorkflow
+      id: "wf-3"
+      args: #(
+        #{#table => self.table, #steps => #({#on, "go", #x}, {#activity, "c"}, {#hold, "after"})}
+      )
+    ScratchCore
+      waitFor: "the activity to be scheduled"
+      until: [(self typesOf: "wf-3") includes: #ActivityScheduled]
+    // The body goes on, so the pool can't skip the activity for a dead owner.
+    self.core signal: "wf-3" name: "go" payload: #bad
+    // The signal is answered before it is acted on. Wait for the body to go
+    // on, or the activity could still get a place that is free.
+    table := Ets named: self.table
+    ScratchCore waitFor: "the next step" until: [table includesKey: {#holding, "after"}]
+    self open
+    // The queue has moved on when an activity that came later is done.
+    self run: "wf-4" activity: TestActivities method: #doubleIt: with: #(4) options: #{}
+    self assert: (self await: "wf-4") result equals: 8
+    table at: {#released, "after"} put: true
+    self assert: (self await: "wf-3") result equals: #(nil, {#raised, #Error, "bad payload"}, #held)
+    self assert: (self attemptsOf: "c") equals: 0

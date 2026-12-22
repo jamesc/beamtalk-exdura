@@ -51,10 +51,13 @@ typed Value subclass: WorkflowExecution
   /// are missing keep their defaults. Signals an Error if it does not
   /// decode to a dictionary.
   ///
+  /// Decoded without `safe` mode, so only for files the store wrote itself:
+  /// right after a restart an atom in a record may not exist yet.
+  ///
   ///   WorkflowExecution fromStoredBinary: (Binary serialize: exec asStoredDictionary)
   ///   // => WorkflowExecution(wf-1 running)
   class fromStoredBinary: content :: Binary -> WorkflowExecution =>
-    decoded := Binary deserialize: content
+    decoded := (Erlang erlang) binary_to_term: content
     decoded match: [
       d :: Dictionary -> self new: d;
       _ -> Error signal: "execution record binary does not contain a dictionary"
@@ -85,14 +88,14 @@ typed Value subclass: WorkflowExecution
           started := evt
           tail := #()
         ]
-        ifFalse: [tail := tail add: evt]
+        ifFalse: [tail := tail addFirst: evt]
     ]
     started isNil ifTrue: [^nil]
     payload := started payload
     status := #running
     result := nil
     closedAt := nil
-    tail do: [:evt |
+    tail reversed do: [:evt |
       type := evt eventType
       closes := #(#WorkflowCompleted, #WorkflowFailed, #WorkflowCancelled, #WorkflowContinuedAsNew)
         includes: type

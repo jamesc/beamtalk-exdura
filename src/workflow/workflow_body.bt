@@ -1,0 +1,38 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Runs a workflow's `registerQueries:` and `run:ctx:`, and reports how the
+/// body ended.
+///
+/// The execution process runs this in a process linked to itself
+/// (SPEC.md §7). If that process dies without a report, the execution process
+/// sees the exit and replays.
+///
+/// ## Examples
+/// ```beamtalk
+/// WorkflowBody run: OrderWorkflow input: order for: execution
+/// ```
+typed Object subclass: WorkflowBody
+
+  /// Run a body in the calling process, then send `execution` its result,
+  /// or the message of the error that left it.
+  ///
+  ///   WorkflowBody run: OrderWorkflow input: order for: execution
+  class run: workflowClass :: Class
+      input: input :: Object
+      for: execution :: ExecutionProcess -> Nil =>
+    ctx := ExecutionContext execution: execution
+    outcome := Result tryDo: [
+      workflowClass perform: #registerQueries: withArguments: #(ctx)
+      execution queriesRegistered!
+      workflowClass perform: #run:ctx: withArguments: #(input, ctx)
+    ]
+    outcome isOk
+      ifTrue: [execution bodyReturned: outcome value!]
+      ifFalse: [
+        e := outcome error
+        (LoadedCode isMissingFor: e)
+          ifTrue: [execution bodyLostCode: e message!]
+          ifFalse: [execution bodyFailed: e message!]
+      ]
+    nil

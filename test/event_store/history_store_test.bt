@@ -30,10 +30,15 @@ typed TestCase subclass: HistoryStoreTest
     self assert: (self.store read: "wf-1") equals: first ++ more
     self assert: (more first payload at: #commandId) equals: 2
 
-  testTheFileIsFramesInOrder -> Nil =>
+  testTheFileIsAHeaderAndFramesInOrder -> Nil =>
     stored := self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
     more := self.store append: "wf-1" after: 1 events: #(self fired: 2)
-    self assert: (self bytesOf: "wf-1.etf") equals: (EventFrame encode: stored ++ more)
+    bytes := self bytesOf: "wf-1.etf"
+    parts := bytes match: [
+      <<"EXDU", _:128, claimed:8, frames/binary>> -> {claimed, frames};
+      _ -> nil
+    ]
+    self assert: parts equals: {0, EventFrame encode: stored ++ more}
 
   testReadingAnUnknownIdAnswersNoEvents -> Nil =>
     self assert: (self.store read: "wf-1") isEmpty
@@ -67,7 +72,7 @@ typed TestCase subclass: HistoryStoreTest
         [self.store hasHistory: id],
         [self.store hasExecution: id],
         [self.store requireUnusedId: id],
-        [self.store repair: id],
+        [self.store takeOver: id],
         [self.store deleteEmpty: id],
         [self.store startNextRun: id events: #(ScratchStore started: id)],
         [self.store recordFor: id],
@@ -101,7 +106,7 @@ typed TestCase subclass: HistoryStoreTest
     self.store append: "b" after: 0 events: #(ScratchStore started: "b")
     self.store markCancelled: (ExecutionRecord new: #{#workflowId => "b"})
     self.store markCancelled: (ExecutionRecord new: #{#workflowId => "a"})
-    #("c.etf.torn", "d.etf.new", "e.cancelled.tmp", "not an id.etf")
+    #("c.etf.torn", "d.etf.new", "e.cancelled.new", "not an id.etf")
       do: [:name | (File writeAll: (self pathOf: name) contents: "x") unwrap]
     self assert: self.store workflowIds equals: #("a", "b")
 
@@ -109,7 +114,8 @@ typed TestCase subclass: HistoryStoreTest
   testAHistoryIsAtLeastOneCompleteFrame -> Nil =>
     self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
     whole := self bytesOf: "wf-1.etf"
-    #(0, 1, 11, 12, whole size - 1) do: [:length :: Integer |
+    header := FileIdentity headerSize
+    #(0, header, header + 1, header + 12, whole size - 1) do: [:length :: Integer |
       cut := whole part: 0 size: length
       (File writeBinary: (self pathOf: "wf-2.etf") contents: cut) unwrap
       self deny: (self.store hasHistory: "wf-2")
@@ -189,20 +195,18 @@ typed TestCase subclass: HistoryStoreTest
     self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1", self fired: 2)
     continued := ScratchStore event: #WorkflowContinuedAsNew payload: #{#args => #()}
     self.store append: "wf-1" after: 2 events: #(continued)
-    // What a crash during an earlier swap left behind is overwritten.
-    (File writeAll: (self pathOf: "wf-1.etf.new") contents: "left over") unwrap
     next := self.store startNextRun: "wf-1" events: #(ScratchStore started: "wf-1")
     self assert: (next collect: [:e | e eventId]) equals: #(1)
     self assert: (self.store read: "wf-1") equals: next
-    self deny: (File exists: (self pathOf: "wf-1.etf.new"))
+    self assert: (File listDirectory: "{self.dir}/events") unwrap equals: #("wf-1.etf")
     more := self.store append: "wf-1" after: 1 events: #(self fired: 1)
     self assert: (self.store read: "wf-1") equals: next ++ more
 
   testAnUnfinishedSwapLeavesTheOldRun -> Nil =>
     stored := self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
-    (File writeAll: (self pathOf: "wf-1.etf.new") contents: "half") unwrap
-    (File writeAll: (self pathOf: "wf-2.cancelled.tmp") contents: "half") unwrap
+    (File writeAll: (self pathOf: "wf-1.etf.7.new") contents: "half") unwrap
+    (File writeAll: (self pathOf: "wf-2.cancelled.8.new") contents: "half") unwrap
     self assert: (self.store read: "wf-1") equals: stored
-    self assert: self.store deleteLeftovers sort equals: #("wf-1.etf.new", "wf-2.cancelled.tmp")
+    self assert: self.store deleteLeftovers sort equals: #("wf-1.etf.7.new", "wf-2.cancelled.8.new")
     self assert: self.store deleteLeftovers isEmpty
     self assert: (self.store read: "wf-1") equals: stored

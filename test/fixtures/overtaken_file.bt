@@ -1,0 +1,15 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A `DurableFile` whose file always gets a new owner just before a write to
+/// it, after every check that comes before the write.
+///
+/// ## Examples
+/// ```beamtalk
+/// OvertakenFile append: path contents: bytes to: held   // raises, with #estale
+/// ```
+typed DurableFile subclass: OvertakenFile
+
+  class write: contents :: Binary on: fd :: Object of: path :: String -> Nil =>
+    DurableFile rewrite: path staging: "{path}.1.new" by: [:bytes | {bytes, nil}]
+    super write: contents on: fd of: path

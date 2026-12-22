@@ -1,0 +1,40 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whether queries can be answered from what the workflow body has set so far
+/// (SPEC.md §4.6).
+///
+/// They cannot before `registerQueries:` is done. When a body is replaced
+/// because a reload took its code, they also cannot before the new body has
+/// changed the query state as often as the old one had. A query would see an
+/// earlier state otherwise.
+///
+/// ## Examples
+/// ```beamtalk
+/// progress := QueryProgress new registered changed
+/// progress isReady            // => true
+/// progress restarted isReady  // => false
+/// ```
+typed Value subclass: QueryProgress
+  field: isRegistered :: Boolean = false
+  field: changes :: Integer = 0
+  field: replaced :: Integer = 0
+
+  /// `registerQueries:` is done.
+  registered -> QueryProgress => self withIsRegistered: true
+
+  /// The body has changed the query state.
+  changed -> QueryProgress => self withChanges: self.changes + 1
+
+  /// The body is replaced. One that is lost while it still replays was not as
+  /// far as the one before it.
+  restarted -> QueryProgress =>
+    furthest := self.changes > self.replaced ifTrue: [self.changes] ifFalse: [self.replaced]
+    QueryProgress new withReplaced: furthest
+
+  /// The new body is as far as the old one, however often it changed the state:
+  /// changed code may do so less often.
+  caughtUp -> QueryProgress => self withReplaced: 0
+
+  /// Whether queries can be answered.
+  isReady -> Boolean => self.isRegistered and: [self.changes >= self.replaced]
