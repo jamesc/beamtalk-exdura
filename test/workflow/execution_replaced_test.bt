@@ -243,7 +243,7 @@ typed TestCase subclass: ExecutionReplacedTest
     self start: "wf-1" mode: #wait
     self reload: ReloadedParts
     process := self process
-    leftover := "{(ScratchCore storeOf: self engine name) dataDir}/events/wf-1.etf.7.new"
+    leftover := "{(ScratchCore storeOf: self engine name) dataDir}/events/staging/wf-1.etf.7.new"
     (File writeAll: leftover contents: "x") unwrap
     process kill
     ScratchCore

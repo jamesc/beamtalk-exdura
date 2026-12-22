@@ -198,15 +198,51 @@ typed TestCase subclass: HistoryStoreTest
     continued := ScratchStore event: #WorkflowContinuedAsNew payload: #{#args => #()}
     self.store append: "wf-1" after: 2 events: #(continued)
     next := self.store startNextRun: "wf-1" events: #(ScratchStore started: "wf-1")
-    self assert: (next collect: [:e | e eventId]) equals: #(1)
-    self assert: (self.store read: "wf-1") equals: next
-    self assert: (File listDirectory: "{self.dir}/events") unwrap equals: #("wf-1.etf")
+    self
+      assert: (next collect: [:e | e eventId])
+      equals: #(1)
+    self
+      assert: (self.store read: "wf-1")
+      equals: next
+    self
+      assert: (File listDirectory: "{self.dir}/events") unwrap sort
+      equals: #("staging", "wf-1.etf")
+    self
+      assert: (File listDirectory: "{self.dir}/events/staging") unwrap
+      equals: #()
     more := self.store append: "wf-1" after: 1 events: #(self fired: 1)
     self assert: (self.store read: "wf-1") equals: next ++ more
 
+  // As in a directory of an earlier build.
+  testAMissingStagingDirectoryIsMadeWhenTheStoreIsOpened -> Nil =>
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    (File deleteAll: (self pathOf: "staging")) unwrap
+    store := HistoryStore openAt: self.dir
+    self assert: (store takeOver: "wf-1") size equals: 1
+
+  // A file can only be renamed within one file system.
+  testTheEventsCanBeOnAnotherFileSystem -> Nil =>
+    (File isDirectory: "/dev/shm") ifFalse: [^self skip: "needs /dev/shm"]
+    other := "/dev/shm/exdura-test-{System uniqueId}"
+    dir := ScratchStore freshDirectory: "history-store-link"
+    [
+      (File mkdirAll: other) unwrap
+      (File mkdirAll: dir) unwrap
+      ((Erlang file) make_symlink: other with: "{dir}/events") unwrap
+      store := HistoryStore openAt: dir
+      store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+      self assert: (store takeOver: "wf-1") size equals: 1
+      self assert: (File listDirectory: other) unwrap sort equals: #("staging", "wf-1.etf")
+    ]
+      ensure: [
+        File deleteAll: other
+        File deleteAll: dir
+      ]
+
   testAnUnfinishedSwapLeavesTheOldRun -> Nil =>
     stored := self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
-    (File writeAll: (self pathOf: "wf-1.etf.7.new") contents: "half") unwrap
+    (File writeAll: (self pathOf: "staging/wf-1.etf.7.new") contents: "half") unwrap
+    // An earlier build had them next to the histories.
     (File writeAll: (self pathOf: "wf-2.cancelled.8.new") contents: "half") unwrap
     self assert: (self.store read: "wf-1") equals: stored
     self assert: self.store deleteLeftovers sort equals: #("wf-1.etf.7.new", "wf-2.cancelled.8.new")

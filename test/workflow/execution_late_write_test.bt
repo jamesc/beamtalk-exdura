@@ -370,9 +370,10 @@ typed TestCase subclass: ExecutionLateWriteTest
   // === What a killed process leaves ===
   testTheNextProcessDeletesTheLeftovers -> Nil =>
     self waitFor: 2
-    (File writeAll: "{self path}.7.new" contents: "x") unwrap
+    leftover := self path replaceAll: "/wf-1.etf" with: "/staging/wf-1.etf.7.new"
+    (File writeAll: leftover contents: "x") unwrap
     self replaceProcess
-    self deny: (File exists: "{self path}.7.new")
+    self deny: (File exists: leftover)
     self go: 1
     self go: 2
     self endsWithoutTheStaleWrite
