@@ -430,10 +430,26 @@ typed Server subclass: ExecutionRegistry
     self update: record
 
   /// An execution's process stops, and the execution stays open
-  /// (SPEC.md §6.3). Sent with `!`. The crashes so far no longer count, so
-  /// that it can be resumed at once.
+  /// (SPEC.md §6.3). Sent with `!`.
   ///
-  ///   registry suspended: "order-123" reason: "..."!
+  /// A process that outlived its engine may report that too, because a write
+  /// of its own failed. It is ignored unless it is the one admitted last: the
+  /// execution runs in another process, or this registry does not know it.
+  ///
+  ///   registry suspended: "order-123" reason: "..." process: self!
+  suspended: workflowId :: String
+      reason: reason :: String
+      process: process :: ExecutionProcess -> Nil =>
+    entry := self.entries at: (WorkflowId caseKey: workflowId) ifAbsent: [nil]
+    current := entry ifNil: [nil] ifNotNil: [:known :: RegistryEntry | known process]
+    current =:= process ifTrue: [^self suspended: workflowId reason: reason]
+    Logger
+      warning: "exdura: an earlier process of {workflowId} gave up: {reason}"
+      metadata: #{#workflowId => workflowId}
+    nil
+
+  /// Suspend an execution that has no process, or whose process has stopped. The
+  /// crashes so far no longer count, so that it can be resumed at once.
   suspended: workflowId :: String reason: reason :: String -> Nil =>
     key := WorkflowId caseKey: workflowId
     entry := self.entries

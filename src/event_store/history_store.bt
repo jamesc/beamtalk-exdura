@@ -17,12 +17,15 @@
 ///
 /// An earlier owner may even live. It names the file it holds with every
 /// change, which then raises with reason `{#io, path, #estale}`. An event that
-/// it has acknowledged is in the new file.
+/// it has acknowledged is in the new file. One case is left: a file that comes
+/// between the last look at the old one and the rename, two system calls apart,
+/// is replaced with what it holds.
 ///
 /// The files, for a workflow id `<id>`:
 ///
 /// - `FORMAT`: `exdura-3`, written before any event file.
-/// - `events/<id>.etf`: the history of the current run, as `EventFrame`s.
+/// - `events/<id>.etf`: the history of the current run: the header of
+///   `FileIdentity`, and then `EventFrame`s.
 /// - `events/<id>.etf.<n>.new`: a new file for the history, until it is
 ///   renamed over the old one. `<n>` is another number each time, so a late
 ///   write or open never touches the file of another process.
@@ -132,32 +135,49 @@ typed Value subclass: HistoryStore
     events isEmpty ifTrue: [^HeldHistory events: #() file: held]
     stamped := self stamp: events after: lastEventId
     frames := EventFrame encode: stamped
-    file := lastEventId =:= 0
-      ifTrue: [
-        ((DurableFile sizeOf: path) ifNil: [0]) =:= 0 ifFalse: [
-          EventStoreError
-            signal: "There is a history of {workflowId} already"
-            reason: {#io, path, #eexist}
+    lastEventId =:= 0 ifTrue: [
+      self requireNew: workflowId
+      // It appears whole or not at all, so a process that is killed here
+      // leaves nothing in the way of the next one.
+      ^self
+        replace: workflowId
+        with: stamped
+        after: [
+          self requireNew: workflowId
+          held isNil ifFalse: [DurableFile require: held at: path]
         ]
-        // It appears whole or not at all, so a process that is killed here
-        // leaves nothing in the way of the next one.
-        DurableFile replace: path contents: frames staging: (self stagingFor: path)
-      ]
-      ifFalse: [
-        (DurableFile sizeOf: path) isNil ifTrue: [
-          EventStoreError
-            signal: "Cannot append to {workflowId}: it has no history"
-            reason: {#noHistory, workflowId}
-        ]
-        held match: [
-          nil -> [
-            DurableFile append: path contents: frames
-            nil
-          ] value;
-          known -> DurableFile append: path contents: frames to: known
-        ]
-      ]
+    ]
+    (DurableFile sizeOf: path) isNil ifTrue: [
+      EventStoreError
+        signal: "Cannot append to {workflowId}: it has no history"
+        reason: {#noHistory, workflowId}
+    ]
+    file := held match: [
+      nil -> [
+        DurableFile append: path contents: frames
+        nil
+      ] value;
+      known -> DurableFile append: path contents: frames to: known
+    ]
     HeldHistory events: stamped file: file
+
+  /// Answer `workflowId`, or raise if it has a history already.
+  requireNew: workflowId :: String -> String =>
+    (self isBlank: workflowId) ifFalse: [
+      EventStoreError
+        signal: "There is a history of {workflowId} already"
+        reason: {#io, self historyPath: workflowId, #eexist}
+    ]
+    workflowId
+
+  /// Give a history a new file with these events, if `check` does not raise.
+  replace: workflowId :: String
+      with: stamped :: List(ExduraEvent)
+      after: check :: Block(Object) -> HeldHistory =>
+    path := self historyPath: workflowId
+    contents := FileIdentity headed: (EventFrame encode: stamped)
+    DurableFile replace: path contents: contents staging: (self stagingFor: path) after: check
+    HeldHistory events: stamped file: (FileIdentity of: contents)
 
   /// Read a history. An execution with no history has no events.
   ///
@@ -176,10 +196,25 @@ typed Value subclass: HistoryStore
   ///
   ///   store hasHistory: "wf-1"   // => true
   hasHistory: workflowId :: String -> Boolean =>
-    start := DurableFile startOf: (self historyPath: workflowId) count: EventFrame headerSize
+    start := DurableFile
+      startOf: (self historyPath: workflowId)
+      count: FileIdentity headerSize + EventFrame headerSize
     start match: [
-      {header, size} -> EventFrame isWhole: header available: size;
+      {bytes :: Binary, size :: Integer} -> [
+        skipped := FileIdentity headerSizeIn: bytes
+        EventFrame
+          isWhole: (bytes part: skipped size: bytes size - skipped)
+          available: size - skipped
+      ] value;
       _ -> false
+    ]
+
+  /// Whether a history has no file, or one with no frame and no part of one.
+  isBlank: workflowId :: String -> Boolean =>
+    start := DurableFile startOf: (self historyPath: workflowId) count: FileIdentity headerSize
+    start match: [
+      {bytes :: Binary, size} -> size =:= (FileIdentity headerSizeIn: bytes);
+      _ -> true
     ]
 
   /// Whether an id has an execution on disk: a history or a `.cancelled`
@@ -237,8 +272,10 @@ typed Value subclass: HistoryStore
   /// logged; that can leave an empty file (see `deleteEmpty:`).
   ///
   /// Raises an `EventStoreError` if the history is damaged in any other way, or
-  /// if a file operation fails. The history is then as it was, but `.torn` may
-  /// have the torn frame already, and gets it again next time.
+  /// if a file operation fails. The history then has the same frames, in a file
+  /// that is marked as claimed. `.torn` may have the torn frame already, and gets
+  /// it again next time. It also gets it again if another process replaces the
+  /// history meanwhile.
   ///
   ///   store takeOver: "wf-1"   // => #(ExduraEvent(1: WorkflowStarted), ...)
   takeOver: workflowId :: String -> List(ExduraEvent) =>
@@ -260,10 +297,12 @@ typed Value subclass: HistoryStore
         scan ending =:= #torn ifTrue: [
           self keepTorn: (bytes part: kept size: bytes size - kept) of: workflowId at: kept
         ]
-        {bytes part: 0 size: kept, scan events}
+        skipped := FileIdentity headerSizeIn: bytes
+        contents := FileIdentity headed: (bytes part: skipped size: kept - skipped)
+        {contents, HeldHistory events: scan events file: (FileIdentity of: contents)}
       ]
     taken match: [
-      {events, file} -> HeldHistory events: events file: file;
+      held :: HeldHistory -> held;
       _ -> HeldHistory new
     ]
 
@@ -291,16 +330,16 @@ typed Value subclass: HistoryStore
       select: [:name | name matchesRegex: pattern]
     )
 
-  /// Delete a history file that holds no bytes, as `takeOver:` leaves it when
+  /// Delete a history file that holds no part of a frame, as `takeOver:` leaves it when
   /// the first append of an execution was cut short. Answers whether it did.
-  /// A file with a `.cancelled` marker is kept, and so is one with any bytes
-  /// in it.
+  /// A file with a `.cancelled` marker is kept, and so is one with any part of a
+  /// frame in it.
   ///
   ///   store deleteEmpty: "wf-1"   // => false
   deleteEmpty: workflowId :: String -> Boolean =>
     path := self historyPath: workflowId
-    ((DurableFile sizeOf: path) =:= 0 and: [(self isMarkedCancelled: workflowId) not])
-      ifFalse: [^false]
+    ((DurableFile sizeOf: path) isNil or: [(self isBlank: workflowId) not]) ifTrue: [^false]
+    (self isMarkedCancelled: workflowId) ifTrue: [^false]
     DurableFile delete: path
     true
 
@@ -363,8 +402,12 @@ typed Value subclass: HistoryStore
       ^record
     ]
     last eventType =:= #WorkflowContinuedAsNew ifFalse: [^record]
-    next := record startOfNextRun: last
-    ExecutionRecord fromHistory: workflowId events: (self startNextRun: workflowId events: #(next))
+    // An earlier process may be about to do the same, and must not after this.
+    held := self take: workflowId
+    held events last eventType =:= #WorkflowContinuedAsNew
+      ifFalse: [^ExecutionRecord fromHistory: workflowId events: held events]
+    next := self startNextRun: workflowId events: #(record startOfNextRun: last) to: held file
+    ExecutionRecord fromHistory: workflowId events: next events
 
   // === Continue-as-new ===
 
@@ -387,13 +430,10 @@ typed Value subclass: HistoryStore
       events: events :: List(ExduraEvent)
       to: held :: FileIdentity | Nil -> HeldHistory =>
     path := self historyPath: workflowId
-    stamped := self stamp: events after: 0
-    file := DurableFile
-      replace: path
-      contents: (EventFrame encode: stamped)
-      staging: (self stagingFor: path)
-      held: held
-    HeldHistory events: stamped file: file
+    self
+      replace: workflowId
+      with: (self stamp: events after: 0)
+      after: [held isNil ifFalse: [DurableFile require: held at: path]]
 
   // === Records ===
 
@@ -427,6 +467,11 @@ typed Value subclass: HistoryStore
   ///
   /// The marker is written once and wins over the history from then on. If
   /// there is one already it is kept, and its record answered.
+  ///
+  /// It does not check who owns the execution. If a process is killed while it
+  /// writes the marker, that may appear later. The execution is then closed at the
+  /// next start of the engine, although the caller of `cancel:` was told that the
+  /// outcome is unknown.
   ///
   ///   (store markCancelled: record) status   // => #cancelled
   markCancelled: record :: ExecutionRecord -> ExecutionRecord =>

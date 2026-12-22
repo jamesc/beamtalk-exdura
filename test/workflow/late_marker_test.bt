@@ -30,8 +30,9 @@ typed TestCase subclass: LateMarkerTest
   // The next process could append again, but must see that the execution is
   // closed.
   testAMarkerThatIsWrittenLateCounts -> Nil =>
-    path := "_build/bt-test-tmp/lateMarkerTest/events/wf-1.etf"
-    marker := "_build/bt-test-tmp/lateMarkerTest/events/wf-1.cancelled"
+    events := "{(ScratchCore storeOf: self engine name) dataDir}/events"
+    path := "{events}/wf-1.etf"
+    marker := "{events}/wf-1.cancelled"
     self engine run: "wf-1" steps: #({#signal, "go", #infinity})
     BlockableStore block: path
     (self engine processOf: "wf-1") kill

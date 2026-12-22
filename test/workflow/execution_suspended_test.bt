@@ -246,18 +246,19 @@ typed TestCase subclass: ExecutionSuspendedTest
       given: "wf-1"
       steps: #()
       after: #(ScratchStore event: #WorkflowCompleted payload: #{#result => 7})
+    frames := ScratchStore framesAt: (self path: "wf-1.etf")
     whole := self damage: "wf-1"
     self engine restart
     self put: whole for: "wf-1"
     self assert: (self reasonOf: [self engine core cancel: "wf-1"]) equals: {#notRunning, "wf-1"}
     self assert: (self record: "wf-1") status equals: #completed
     self assert: (self record: "wf-1") result equals: 7
-    self assert: (self bytesOf: "wf-1") equals: whole
+    self assert: (ScratchStore framesAt: (self path: "wf-1.etf")) equals: frames
 
   // === Cancelling with a history that cannot be read ===
   testCancelMarksAnExecutionWhoseHistoryIsDamaged -> Nil =>
     whole := self givenDamaged: #({#activity, "a"})
-    damaged := self bytesOf: "wf-1"
+    damaged := ScratchStore framesAt: (self path: "wf-1.etf")
     before := self record: "wf-1"
     self engine core cancel: "wf-1"
     record := self record: "wf-1"
@@ -276,7 +277,7 @@ typed TestCase subclass: ExecutionSuspendedTest
       assert: (self store recordFor: "wf-1")
       equals: record
     self
-      assert: (self bytesOf: "wf-1")
+      assert: (ScratchStore framesAt: (self path: "wf-1.etf"))
       equals: damaged
     // It stays closed, even if the history can be read again.
     self put: whole for: "wf-1"

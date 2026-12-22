@@ -37,6 +37,13 @@ typed HistoryStore subclass: BlockableStore
   ///   BlockableStore empty: "{dir}/events/wf-1.etf"
   class empty: path :: String -> Nil => (File deleteAll: "{path}.full") unwrap
 
+  /// Have every append to the history `path` raise with reason `{#io, path,
+  /// posix}`.
+  ///
+  ///   BlockableStore fail: "{dir}/events/wf-1.etf" with: #eio
+  class fail: path :: String with: posix :: Symbol -> Nil =>
+    (File writeAll: "{path}.fail" contents: posix asString) unwrap
+
   /// Stop OTP's file server as soon as the marker `path` is about to be written,
   /// so that its rename waits. The test must let the server go on.
   ///
@@ -57,6 +64,12 @@ typed HistoryStore subclass: BlockableStore
     // It opens, and then refuses every write.
     (File isDirectory: "{self historyPath: workflowId}.full")
       ifTrue: [DurableFile append: "/dev/full" contents: <<0:8>>]
+    path := self historyPath: workflowId
+    (File readAll: "{path}.fail") match: [
+      Result ok: posix ->
+        EventStoreError signal: "Failed to sync {path}: {posix}" reason: {#io, path, posix asAtom};
+      _ -> nil
+    ]
     (File isDirectory: "{self historyPath: workflowId}.slow{lastEventId}")
       ifTrue: [Timer sleep: 100]
     super append: workflowId after: lastEventId events: events to: held

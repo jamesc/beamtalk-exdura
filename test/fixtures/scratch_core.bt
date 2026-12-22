@@ -99,9 +99,10 @@ typed Object subclass: ScratchCore
       waitFor: "{selector} in the mailbox"
       until: [
         {_, messages :: List} := (Erlang erlang) process_info: pid with: #messages
-        messages anySatisfy: [:message :: Object |
-          message printString includesSubstring: selector asString
-        ]
+        // The runtime of some builds cannot print the tag of a call, which is an
+        // improper list.
+        printed := (Erlang io_lib) format: "~0p" with: #(messages)
+        (Binary fromIolist: printed) asString unwrap includesSubstring: selector asString
       ]
 
   /// Evaluate `condition` every few milliseconds until it is true. Fails

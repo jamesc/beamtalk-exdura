@@ -39,10 +39,13 @@ typed Object subclass: DurableFile
   /// Add `contents` to the end of the file `held`, if `path` still leads to it,
   /// and answer what it is then.
   ///
-  /// Raises with reason `{#io, path, #estale}` if `path` leads to another file.
-  /// It looks before the write, which then has not happened, and again after the
-  /// sync. The write has then gone to the old file. Whoever replaced that one
-  /// with `rewrite:staging:by:` has kept the contents or not, as after a crash.
+  /// Raises with reason `{#io, path, #estale}` if another process has the file
+  /// now, or if `path` leads to another file. It looks before the write, which
+  /// then has not happened, and after the sync at whether the open file has been
+  /// claimed. If it raises only then, the
+  /// contents are in the next file or not, as after a crash. If it answers, they
+  /// are: a process that takes the file over with `rewrite:staging:by:` after
+  /// that reads them.
   ///
   ///   held := DurableFile append: path contents: frames to: held
   class append: path :: String
@@ -51,13 +54,23 @@ typed Object subclass: DurableFile
     grown := held grownBy: contents size
     self
       withOpen: path
-      modes: #(#append, #raw, #binary)
+      modes: #(#read, #append, #raw, #binary)
       do: [:fd :: Object |
-        self require: held at: fd of: path
+        self require: held on: fd of: path
         self write: contents on: fd of: path
-        self require: grown at: path of: path
+        self require: grown on: fd of: path
       ]
     grown
+
+  /// Raise with reason `{#io, path, #estale}` unless `path` leads to the file
+  /// `held`, and nobody has taken that over.
+  ///
+  ///   DurableFile require: held at: path
+  class require: held :: FileIdentity at: path :: String -> Nil =>
+    self
+      withOpen: path
+      modes: #(#read, #raw, #binary)
+      do: [:fd :: Object | self require: held on: fd of: path]
 
   /// Replace `path` with `contents` atomically, through the temporary file
   /// `staging` in the same directory. A crash leaves the old file or the
@@ -67,34 +80,33 @@ typed Object subclass: DurableFile
   /// dead or alive, can no longer change what `path` holds.
   ///
   ///   DurableFile replace: "data/FORMAT" contents: bytes staging: "data/FORMAT.tmp"
-  class replace: path :: String
-      contents: contents :: Binary
-      staging: staging :: String -> FileIdentity =>
-    self replace: path contents: contents staging: staging held: nil
+  class replace: path :: String contents: contents :: Binary staging: staging :: String -> Nil =>
+    self replace: path contents: contents staging: staging after: [nil]
 
-  /// Like `replace:contents:staging:`, if `path` still leads to the file `held`.
-  /// Otherwise it raises with reason `{#io, path, #estale}`. It looks right
-  /// before the rename, but a file that comes between the two is replaced. With
-  /// `held` nil it does not look. Answers the new file.
+  /// Like `replace:contents:staging:`, but evaluates `check` right before the
+  /// rename. If that raises, `path` stays as it is. A file that comes between the
+  /// two is replaced.
   ///
-  ///   held := DurableFile replace: path contents: bytes staging: "{path}.1.new" held: held
+  ///   DurableFile
+  ///     replace: path
+  ///     contents: bytes
+  ///     staging: "{path}.1.new"
+  ///     after: [DurableFile require: held at: path]
   class replace: path :: String
       contents: contents :: Binary
       staging: staging :: String
-      held: held :: FileIdentity | Nil -> FileIdentity =>
+      after: check :: Block(Object) -> Nil =>
     mode := self modeOf: path
-    written := [
-      made := self
+    [
+      self
         withOpen: staging
         modes: #(#write, #raw, #binary)
         do: [:fd :: Object |
           self setMode: mode of: staging
           self write: contents on: fd of: staging
-          self identityOf: fd of: staging
         ]
-      held isNil ifFalse: [self require: held at: path of: path]
+      check value
       self check: (File rename: staging to: path) doing: "rename" to: path
-      made
     ]
       on: Error
       do: [:e |
@@ -102,26 +114,46 @@ typed Object subclass: DurableFile
         e pass
       ]
     self syncDirectory: (self directoryOf: path)
-    written
 
-  /// Give `path` a new file with what `block` makes of the old one, and answer
-  /// `{answer, file}`. `block` takes the contents and answers `{contents,
-  /// answer}`. Answers nil if there is no file.
+  /// Take `path` from its owner, and give it a new file with what `block` makes
+  /// of the old one. `block` takes the contents and answers `{contents, answer}`.
+  /// Answers that answer, or nil if there is no file.
   ///
-  /// Another process may still append to the old file with
-  /// `append:contents:to:`. If that succeeds, what it wrote is in the new file:
-  /// this looks at the old one again after the rename, and starts again if it has
-  /// grown.
+  /// It first marks the old file as claimed (`FileIdentity`), and then reads it.
+  /// So what its owner has written with `append:contents:to:` is in the contents,
+  /// or that raises. If another process replaces the file before this one does,
+  /// this starts again with that file, and evaluates `block` again.
   ///
   ///   DurableFile rewrite: path staging: "{path}.1.new" by: [:bytes | {bytes, bytes size}]
   class rewrite: path :: String
       staging: staging :: String
-      by: block :: Block(Binary, Tuple) -> Tuple | Nil =>
+      by: block :: Block(Binary, Tuple) -> Object | Nil =>
     (self sizeOf: path) isNil ifTrue: [^nil]
-    self
+    bytes := self
       withOpen: path
-      modes: #(#read, #raw, #binary)
-      do: [:fd :: Object | self rewrite: path from: fd staging: staging by: block]
+      modes: #(#read, #write, #raw, #binary)
+      do: [:fd :: Object |
+        self claim: fd of: path
+        self read: (self sizeOn: fd of: path) from: fd of: path
+      ]
+    {contents :: Binary, answer} := block value: bytes
+    // Its size may have changed: a process that was killed can still write.
+    claimed := (FileIdentity of: bytes) header
+    replaced := [
+      self
+        replace: path
+        contents: contents
+        staging: staging
+        after: [
+          (self identityAt: path) header =:= claimed
+            ifFalse: [self fail: "take over" path: path posix: #estale]
+        ]
+      true
+    ]
+      on: EventStoreError
+      do: [:e | e reason =:= {#io, path, #estale} ifTrue: [false] ifFalse: [e pass]]
+    replaced ifFalse: [^self rewrite: path staging: staging by: block]
+    answer
 
   /// Flush a file's data to stable storage, whoever wrote it.
   ///
@@ -226,18 +258,6 @@ typed Object subclass: DurableFile
     self check: (File listDirectory: path) doing: "list" to: path
 
   // --- Private ---
-  class rewrite: path :: String
-      from: fd :: Object
-      staging: staging :: String
-      by: block :: Block(Binary, Tuple) -> Tuple =>
-    size := (self identityOf: fd of: path) size
-    bytes := self read: size from: fd of: path
-    {contents :: Binary, answer} := block value: bytes
-    file := self replace: path contents: contents staging: staging
-    (self identityOf: fd of: path) size > size
-      ifTrue: [self rewrite: path from: fd staging: staging by: block]
-      ifFalse: [{answer, file}]
-
   class write: contents :: Binary on: fd :: Object of: path :: String -> Nil =>
     self check: ((Erlang file) write: fd with: contents) doing: "write" to: path
     self check: ((Erlang file) sync: fd) doing: "sync" to: path
@@ -252,19 +272,36 @@ typed Object subclass: DurableFile
       Result error: e -> self fail: "read" path: path posix: e reason
     ]
 
-  /// Raise unless `place`, a descriptor or a path, leads to the file `held`.
-  class require: held :: FileIdentity at: place :: Object of: path :: String -> Nil =>
-    (self identityOf: place of: path) =:= held
+  class require: held :: FileIdentity on: fd :: Object of: path :: String -> Nil =>
+    (self identityOn: fd of: path) =:= held
       ifFalse: [self fail: "go on with" path: path posix: #estale]
     nil
 
-  class identityOf: place :: Object of: path :: String -> FileIdentity =>
-    info := self infoOf: place of: path
-    FileIdentity
-      inode: ((Erlang erlang) element: 12 with: info)
-      size: ((Erlang erlang) element: 2 with: info)
+  class identityAt: path :: String -> FileIdentity =>
+    self
+      withOpen: path
+      modes: #(#read, #raw, #binary)
+      do: [:fd :: Object | self identityOn: fd of: path]
 
-  // A `#file_info{}`: size is its element 2, mode 8 and inode 12.
+  class identityOn: fd :: Object of: path :: String -> FileIdentity =>
+    size := self sizeOn: fd of: path
+    FileIdentity start: (self read: FileIdentity headerSize from: fd of: path) size: size
+
+  /// Tell the owner of an open file that it is no longer its own. This needs no
+  /// sync, since no owner outlives the node.
+  class claim: fd :: Object of: path :: String -> Nil =>
+    start := self read: FileIdentity headerSize from: fd of: path
+    (FileIdentity headerSizeIn: start) =:= 0 ifTrue: [^nil]
+    self
+      check: ((Erlang file) pwrite: fd location: FileIdentity headerSize - 1 bytes: <<1:8>>)
+      doing: "claim"
+      to: path
+    nil
+
+  class sizeOn: fd :: Object of: path :: String -> Integer =>
+    (Erlang erlang) element: 2 with: (self infoOf: fd of: path)
+
+  // A `#file_info{}`: size is its element 2 and mode 8.
   class infoOf: place :: Object of: path :: String -> Tuple =>
     self
       check: ((Erlang file) read_file_info: place with: #(#raw, {#time, #posix}))
@@ -277,16 +314,26 @@ typed Object subclass: DurableFile
     mode :: Integer := (Erlang erlang) element: 8 with: (self infoOf: path of: path)
     mode bitAnd: 4095
 
+  // Some file systems have no permissions, and refuse to set any. The file is
+  // then as private as the file system makes it.
   class setMode: mode :: Integer of: path :: String -> Nil =>
     nothing := (Erlang erlang) make_tuple: 14 with: #undefined
     info := (Erlang erlang)
       setelement: 8
       with: ((Erlang erlang) setelement: 1 with: nothing with: #file_info)
       with: mode
-    self
-      check: ((Erlang file) write_file_info: path with: info with: #(#raw))
-      doing: "set the permissions of"
-      to: path
+    set := (Erlang file) write_file_info: path with: info with: #(#raw)
+    refused := set match: [
+      Result error: e -> #(#eperm, #enotsup) includes: e reason;
+      _ -> false
+    ]
+    refused
+      ifTrue: [
+        Logger
+          warning: "exdura: this file system does not let {path} have permissions of its own"
+          metadata: #{#file => path}
+      ]
+      ifFalse: [self check: set doing: "set the permissions of" to: path]
     nil
 
   /// Run `block` on a descriptor for `path`, closing it whatever happens. A

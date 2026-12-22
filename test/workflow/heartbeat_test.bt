@@ -114,6 +114,26 @@ typed TestCase subclass: HeartbeatTest
     tasks := (ActivityTaskSupervisor named: #heartbeatTestTasks) unwrap
     ScratchCore waitFor: "the task to be gone" until: [tasks count =:= 0]
 
+  // The process is held as by a slow sync. The timeout falls due, and then a
+  // heartbeat comes, before it goes on.
+  testAHeartbeatThatWaitsForTheProcessCounts -> Nil =>
+    self engine run: "wf-1" steps: #((self drive: #{#heartbeatTimeout => 400}))
+    execution := self engine processOf: "wf-1"
+    ScratchCore
+      waitFor: "the timeout to be set"
+      until: [
+        step :: ActivityStep | Nil := execution fieldAt: #step
+        step notNil and: [step task notNil]
+      ]
+    process := execution pid
+    (Erlang erlang) suspend_process: process
+    ScratchCore waitFor: #heartbeatDue inMailboxOf: process
+    self tell: "a" attempt: 1 to: {#beat, 1}
+    ScratchCore waitFor: #activityHeartbeat inMailboxOf: process
+    (Erlang erlang) resume_process: process
+    self tell: "a" attempt: 1 to: {#finish, 1}
+    self assert: self answers equals: #(1)
+
   testTheTimeLimitKeepsItsOwnReason -> Nil =>
     options := #{#startToCloseTimeout => 150, #heartbeatTimeout => 60000}
     self engine run: "wf-1" steps: #((self drive: options))

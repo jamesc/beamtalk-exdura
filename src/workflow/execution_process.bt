@@ -616,6 +616,7 @@ typed Server subclass: ExecutionProcess
       {#later, 0, {#attemptTimedOut, token}} -> self attemptTimedOut: token;
       {#later, 0, {#backoffOver, token}} -> self backoffOver: token;
       {#later, 0, {#heartbeatDue, token}} -> self heartbeatDue: token;
+      {#later, 0, {#heartbeatMissed, token}} -> self heartbeatMissed: token;
       {#later, 0, {#flushDue, token}} -> self flushDue: token;
       {#later, 0, {#stepDue, token}} -> self stepDue: token;
       {#later, 0, _} -> nil;
@@ -969,7 +970,7 @@ typed Server subclass: ExecutionProcess
   suspend: reason :: String -> Nil =>
     self.ended := true
     self stopWork
-    self registryProcess suspended: self.workflowId reason: reason!
+    self registryProcess suspended: self.workflowId reason: reason process: self!
     self stopWith: #normal
     nil
 
@@ -1121,6 +1122,7 @@ typed Server subclass: ExecutionProcess
       _ -> nil
     ]
     reason match: [
+      {#io, _, #eexist} -> problem message;
       {#io, _, _} ->
         "{problem message}. Fix the cause, for example free disk space, and then resume the workflow";
       _ -> problem message
@@ -1576,22 +1578,33 @@ typed Server subclass: ExecutionProcess
     ]
 
   /// The heartbeat timeout may have passed. A heartbeat since it was set
-  /// puts it off.
+  /// puts it off. So does one that waits in the mailbox, because this process
+  /// was busy, such as with a slow sync. This looks again behind those.
   heartbeatDue: token :: Reference -> Nil =>
+    (self silentAttempt: token) isNil ifFalse: [self send: {#heartbeatMissed, token} after: 0]
+    nil
+
+  heartbeatMissed: token :: Reference -> Nil =>
+    silent := self silentAttempt: token
+    silent isNil ifTrue: [^nil]
+    (self postpone: #heartbeatDue: with: #(token)) ifTrue: [^nil]
+    self
+      timeOut: silent
+      reason: #heartbeatTimeout
+      error: "No heartbeat for {silent options heartbeatTimeout} ms"
+
+  /// The attempt if its heartbeat timeout has passed. If it has not, answers nil,
+  /// and `heartbeatDue:` comes again when it will have.
+  silentAttempt: token :: Reference -> ActivityStep | Nil =>
     (self attempt: token) match: [
       step :: ActivityStep -> [
-        silence := step options heartbeatTimeout
-        silence ifNotNil: [:limit |
-          left := step lastBeat + limit - (Time monotonic: #millisecond)
-          left > 0
-            ifTrue: [self send: {#heartbeatDue, token} after: left]
-            ifFalse: [
-              (self postpone: #heartbeatDue: with: #(token)) ifFalse: [
-                self timeOut: step reason: #heartbeatTimeout error: "No heartbeat for {limit} ms"
-              ]
-            ]
+        limit := step options heartbeatTimeout ifNil: [^nil]
+        left := step lastBeat + limit - (Time monotonic: #millisecond)
+        left > 0 ifTrue: [
+          self send: {#heartbeatDue, token} after: left
+          ^nil
         ]
-        nil
+        step
       ] value;
       _ -> nil
     ]

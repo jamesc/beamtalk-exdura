@@ -19,6 +19,10 @@ typed TestCase subclass: HistoryRepairTest
 
   bytesAt: path :: String -> Binary => (File readBinary: path) unwrap
 
+  /// The frames of the history, after the header, which is another one after each
+  /// take-over.
+  frames -> Binary => ScratchStore framesAt: self path
+
   threeEvents -> List(ExduraEvent) =>
     self.store
       append: "wf-1"
@@ -34,7 +38,8 @@ typed TestCase subclass: HistoryRepairTest
     events := self threeEvents
     whole := self bytesAt: self path
     kept := EventFrame encode: (events take: 2)
-    (kept size + 1 to: whole size - 1) do: [:length |
+    keptSize := FileIdentity headerSize + kept size
+    (keptSize + 1 to: whole size - 1) do: [:length |
       [File delete: self path ++ ".torn"] value
       self put: (whole part: 0 size: length)
       // Reading leaves the file as it is: its owner may be appending.
@@ -49,11 +54,11 @@ typed TestCase subclass: HistoryRepairTest
         assert: (self.store takeOver: "wf-1")
         equals: (events take: 2)
       self
-        assert: (self bytesAt: self path)
+        assert: self frames
         equals: kept
       self
         assert: (self bytesAt: self path ++ ".torn")
-        equals: (whole part: kept size size: length - kept size)
+        equals: (whole part: keptSize size: length - keptSize)
     ]
 
   testARepairedHistoryIsAppendedTo -> Nil =>
@@ -76,19 +81,21 @@ typed TestCase subclass: HistoryRepairTest
     self.store takeOver: "wf-1"
     self assert: (self bytesAt: self path ++ ".torn") equals: (Binary fromIolist: "abcde")
 
-  testRepairOfAWholeHistoryChangesNothing -> Nil =>
+  testRepairOfAWholeHistoryKeepsItsFrames -> Nil =>
     events := self threeEvents
-    before := ScratchStore contentsUnder: self.dir
+    whole := self frames
     self assert: (self.store takeOver: "wf-1") equals: events
-    self assert: (ScratchStore contentsUnder: self.dir) equals: before
+    self assert: self frames equals: whole
+    before := ScratchStore contentsUnder: self.dir
+    self assert: before size equals: 2
     self assert: (self.store takeOver: "wf-2") isEmpty
     self assert: (ScratchStore contentsUnder: self.dir) equals: before
 
   testAFirstAppendCutShortLeavesNoExecution -> Nil =>
     self threeEvents
     whole := self bytesAt: self path
-    self put: (whole part: 0 size: 20)
-    // Only an empty file may go; this one still has bytes in it.
+    self put: (whole part: 0 size: FileIdentity headerSize + 20)
+    // Only a file without a frame may go; this one has part of one.
     self deny: (self.store deleteEmpty: "wf-1")
     self assert: (self.store takeOver: "wf-1") isEmpty
     self assert: (self.store deleteEmpty: "wf-1")
@@ -122,20 +129,39 @@ typed TestCase subclass: HistoryRepairTest
     self assert: (logged includesSubstring: "wf-1.etf.torn")
     self assert: (logged includesSubstring: "the history of wf-1")
 
+  // === Files of earlier builds, without a header ===
+  testAHistoryWithoutAHeaderIsRead -> Nil =>
+    events := self threeEvents
+    frames := self frames
+    self put: frames
+    self assert: (self.store hasHistory: "wf-1")
+    self assert: (self.store read: "wf-1") equals: events
+    held := self.store take: "wf-1"
+    self assert: held events equals: events
+    self assert: self frames equals: frames
+    self.store
+      append: "wf-1"
+      after: 3
+      events: #(ScratchStore event: #TimerFired payload: #{})
+      to: held file
+    self assert: (self.store read: "wf-1") size equals: 4
+
   // === Damage ===
   refusesDamageAt: offset :: Integer -> Nil =>
-    before := ScratchStore contentsUnder: self.dir
+    before := self frames
     reason := {#damaged, "wf-1", offset}
     self assert: (ScratchStore reasonFrom: [self.store read: "wf-1"]) equals: reason
     self assert: (ScratchStore reasonFrom: [self.store takeOver: "wf-1"]) equals: reason
     self assert: (ScratchStore reasonFrom: [self.store recordFor: "wf-1"]) equals: reason
     self assert: (self.store hasHistory: "wf-1")
-    self assert: (ScratchStore contentsUnder: self.dir) equals: before
+    self assert: self frames equals: before
+    self assert: (ScratchStore contentsUnder: self.dir) size equals: 2
 
   testDamageInAnyFrameIsAnErrorThatChangesNothing -> Nil =>
     events := self threeEvents
     whole := self bytesAt: self path
-    offsets := #(0, 1, 2) collect: [:n | (EventFrame encode: (events take: n)) size]
+    offsets := #(0, 1, 2)
+      collect: [:n | FileIdentity headerSize + (EventFrame encode: (events take: n)) size]
     offsets do: [:start |
       // The length, its checksum, the event's checksum and the event.
       #(0, 4, 8, 12, 20) do: [:field |
