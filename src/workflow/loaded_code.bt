@@ -54,7 +54,8 @@ typed Object subclass: LoadedCode
   /// that the next load purges. After this it lives through the next load.
   ///
   /// It blocks the caller, so an execution handles nothing else meanwhile. That
-  /// is as long as a class takes to register, mostly a few milliseconds.
+  /// is as long as a class takes to register, mostly a few milliseconds. There
+  /// is no limit: nothing else can load that class either while it lasts.
   ///
   /// The standard library has nothing for this, and `ClassLoaded` is announced
   /// before the new version is current. `code:ensure_loaded/1` does not wait if
@@ -68,6 +69,12 @@ typed Object subclass: LoadedCode
     current := self versionOf: className
     (version isNil or: [current isNil or: [current =:= version]]) ifTrue: [^nil]
     module := (self moduleOf: className) ifNil: [^nil]
+    self awaitLoadOf: module
+
+  /// Wait until no load of `module` is under way. See `settle:since:`.
+  ///
+  ///   LoadedCode awaitLoadOf: module
+  class awaitLoadOf: module :: Symbol -> Nil =>
     answer :: Object := (Erlang code_server) call: {#get_object_code_for_loading, module}
     answer match: [
       // The module was deleted just now. The code server expects this caller to

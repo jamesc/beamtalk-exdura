@@ -1,0 +1,47 @@
+/// BUnit tests for PredecessorWatch.
+typed TestCase subclass: PredecessorWatchTest
+
+  sleeper -> Pid =>
+    sleeper := (Erlang erlang) spawn: [Timer sleep: 60000]
+    sleeper
+
+  /// The process that monitors `process`, once there is one.
+  watcherOf: process :: Pid -> Pid =>
+    seen := [
+      {_, by :: List} := (Erlang erlang) process_info: process with: #monitored_by
+      by
+    ]
+    ScratchCore waitFor: "the monitor" until: [seen value isEmpty not]
+    watcher := seen value first
+    watcher
+
+  testItAnswersWhenTheProcessEnds -> Nil =>
+    process := self sleeper
+    table := Ets new: "watch{System uniqueId}" asAtom type: #set
+    (Erlang erlang) spawn: [table at: #ended put: (PredecessorWatch await: process within: 60000)]
+    self watcherOf: process
+    process kill
+    ScratchCore waitFor: "the answer" until: [table includesKey: #ended]
+    self assert: (table at: #ended) equals: true
+    table delete
+
+  testAProcessThatHasEndedCounts -> Nil =>
+    process := self sleeper
+    process kill
+    self assert: (PredecessorWatch await: process within: 5000)
+
+  testItGivesUpAfterTheLimit -> Nil =>
+    process := self sleeper
+    self deny: (PredecessorWatch await: process within: 20)
+    process kill
+    nil
+
+  // As when the supervisor of a starting engine is killed.
+  testItEndsWithItsCaller -> Nil =>
+    process := self sleeper
+    waiter := (Erlang erlang) spawn: [PredecessorWatch await: process within: 60000]
+    watch := self watcherOf: process
+    waiter kill
+    ScratchCore waitFor: "the watch to end" until: [watch isAlive not]
+    process kill
+    nil

@@ -79,6 +79,17 @@ typed TestCase subclass: LoadedCodeTest
     (Erlang code) purge: module
     self assert: (self settle: "GatedBlocks" since: version) < 500
 
+  // The code server then expects the one that asked to load the module. If that
+  // were not taken back, the load at the end would wait for ever.
+  testAwaitingALoadOfADeletedModule -> Nil =>
+    module :: Symbol := LoadedCode moduleOf: "GatedBlocks"
+    (Erlang code) purge: module
+    self assert: ((Erlang code) delete: module)
+    self assert: (LoadedCode awaitLoadOf: module) equals: nil
+    self deny: ((Erlang erlang) module_loaded: module)
+    Reloader restore: GatedBlocks
+    self assert: ((Erlang erlang) module_loaded: module)
+
   // The load purges the oldest version, and then has the class registered. The
   // class is held up here, so the purge is over and the new version not current.
   testSettleWaitsForALoadUnderWay -> Nil =>

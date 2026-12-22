@@ -13,6 +13,7 @@
 /// ```
 typed Server subclass: PredecessorWatch
   late state: caller :: ReplyTo
+  late state: waiting :: Pid
 
   /// Wait until `process` has ended, but no longer than `limit` milliseconds.
   /// Answers whether it has. One that had ended before counts. A name that the
@@ -21,20 +22,34 @@ typed Server subclass: PredecessorWatch
   ///   PredecessorWatch await: aPid within: 10000   // => true
   class await: process :: Pid within: limit :: Integer -> Boolean =>
     watch := self spawn
-    [(Result tryDo: [watch perform: #untilEnded: withArguments: #(process) timeout: limit]) isOk]
+    arguments := #(process, Pid current)
+    [(Result tryDo: [watch perform: #untilEnded:for: withArguments: arguments timeout: limit]) isOk]
       ensure: [watch stop]
 
-  /// Answer once `process` has ended.
+  /// Answer once `process` has ended. If `callerPid`, which waits for the answer, is killed before
+  /// that, this server stops, as nothing else would stop it.
   ///
-  ///   watch untilEnded: aPid   // => true
-  untilEnded: process :: Pid -> Boolean =>
+  ///   watch untilEnded: aPid for: Pid current   // => true
+  untilEnded: process :: Pid for: callerPid :: Pid -> Boolean =>
     self.caller := self deferReply
+    self.waiting := callerPid
     process monitor
+    callerPid monitor
     true
 
   handleInfo: message :: Object -> Nil =>
     message match: [
-      {#DOWN, _, #process, _, _} -> (self hasField: #caller) ifTrue: [self.caller reply: true];
+      {#DOWN, _, #process, ended, _} -> self hasEnded: ended;
       _ -> nil
     ]
+    nil
+
+  hasEnded: process :: Dynamic -> Nil =>
+    (self hasField: #waiting) ifTrue: [
+      process =:= self.waiting ifTrue: [
+        self stopWith: #normal
+        ^nil
+      ]
+    ]
+    (self hasField: #caller) ifTrue: [self.caller reply: true]
     nil
