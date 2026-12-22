@@ -357,6 +357,48 @@ typed TestCase subclass: ExecutionSuspendedTest
     self assert: (self record: "wf-1") status equals: #cancelled
     self assert: (self store isMarkedCancelled: "wf-1")
 
+  /// What SPEC.md §6.3 has an operator do with a history that can never be read
+  /// again. Answers the moved file.
+  moveAway: id :: String -> String =>
+    moved := "{self store dataDir}/{id}.etf"
+    (File rename: (self path: "{id}.etf") to: moved) unwrap
+    moved
+
+  testCancelMarksAnExecutionWhoseFileWasMovedAway -> Nil =>
+    self givenWithoutClass: "wf-1" after: #()
+    path := self path: "wf-1.etf"
+    before := self record: "wf-1"
+    BlockableStore block: path
+    core := self engine core
+    {#io, _, #eisdir} := self reasonOf: [core cancel: "wf-1"]
+    frames := ScratchStore framesAt: path
+    moved := self moveAway: "wf-1"
+    core cancel: "wf-1"
+    self assert: (self store isMarkedCancelled: "wf-1")
+    self assert: (ScratchStore framesAt: moved) equals: frames
+    self engine restart
+    record := self record: "wf-1"
+    self assert: record status equals: #cancelled
+    self assert: record runToken equals: before runToken
+
+  // The process that `resume:` started has the history in memory, but must not
+  // acknowledge what it cannot store. The cancel can then be repeated.
+  testAResumeBeforeTheFileIsMovedAcknowledgesNothing -> Nil =>
+    whole := self givenDamaged: #({#signal, "go", #infinity})
+    self put: whole for: "wf-1"
+    core := self engine core
+    core resume: "wf-1"
+    // Its process has read the history once it answers.
+    ScratchStore reasonFrom: [core query: "wf-1" name: "none"]
+    frames := ScratchStore framesAt: (self path: "wf-1.etf")
+    moved := self moveAway: "wf-1"
+    self assert: (self reasonOf: [core cancel: "wf-1"]) equals: {#outcomeUnknown, "wf-1"}
+    self assert: (self engine await: "wf-1") suspended notNil
+    core cancel: "wf-1"
+    self assert: (self record: "wf-1") status equals: #cancelled
+    self assert: (self store isMarkedCancelled: "wf-1")
+    self assert: (ScratchStore framesAt: moved) equals: frames
+
   // === Cancelling when a file operation fails ===
   // The error may pass, so it must not close a good history for good.
   testACancelThatCannotTakeTheHistoryOverChangesNothing -> Nil =>
