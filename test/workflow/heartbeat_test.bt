@@ -114,25 +114,28 @@ typed TestCase subclass: HeartbeatTest
     tasks := (ActivityTaskSupervisor named: #heartbeatTestTasks) unwrap
     ScratchCore waitFor: "the task to be gone" until: [tasks count =:= 0]
 
-  // The process is held as by a slow sync. The timeout falls due, and then a
-  // heartbeat comes, before it goes on.
+  // The process is held by a slow write, of a signal. The timeout falls due, and
+  // then a heartbeat comes, before it goes on. (A process that is suspended gets
+  // no timer messages on Erlang/OTP 29.)
   testAHeartbeatThatWaitsForTheProcessCounts -> Nil =>
+    gate := (AppendGate spawnAs: #heartbeatTestGate) unwrap
     self engine run: "wf-1" steps: #((self drive: #{#heartbeatTimeout => 400}))
+    self awaitAttempt: 1 of: "a"
     execution := self engine processOf: "wf-1"
-    ScratchCore
-      waitFor: "the timeout to be set"
-      until: [
-        step :: ActivityStep | Nil := execution fieldAt: #step
-        step notNil and: [step task notNil]
-      ]
-    process := execution pid
-    (Erlang erlang) suspend_process: process
-    ScratchCore waitFor: #heartbeatDue inMailboxOf: process
-    self tell: "a" attempt: 1 to: {#beat, 1}
-    ScratchCore waitFor: #activityHeartbeat inMailboxOf: process
-    (Erlang erlang) resume_process: process
+    BlockableStore
+      hold: ((ScratchCore storeOf: self engine name) historyPath: "wf-1")
+      at: #heartbeatTestGate
+    [
+      (Erlang erlang) spawn: [Result tryDo: [execution signal: "go" payload: nil]]
+      ScratchCore waitFor: "the write to be held" until: [gate isHolding]
+      ScratchCore waitFor: #heartbeatDue inMailboxOf: execution pid
+      self tell: "a" attempt: 1 to: {#beat, 1}
+      ScratchCore waitFor: #activityHeartbeat inMailboxOf: execution pid
+    ] ensure: [gate open]
     self tell: "a" attempt: 1 to: {#finish, 1}
     self assert: self answers equals: #(1)
+    gate stop
+    nil
 
   testTheTimeLimitKeepsItsOwnReason -> Nil =>
     options := #{#startToCloseTimeout => 150, #heartbeatTimeout => 60000}

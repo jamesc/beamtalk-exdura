@@ -57,6 +57,13 @@ typed HistoryStore subclass: BlockableStore
   class slow: path :: String after: eventId :: Integer -> Nil =>
     (File mkdir: "{path}.slow{eventId}") unwrap
 
+  /// Have every append to the history `path` wait at the `AppendGate` that is
+  /// registered as `gate`.
+  ///
+  ///   BlockableStore hold: "{dir}/events/wf-1.etf" at: #myGate
+  class hold: path :: String at: gate :: Symbol -> Nil =>
+    (File writeAll: "{path}.gate" contents: gate asString) unwrap
+
   /// Have the start of the next run of the history `path` fail, though the
   /// history can still be taken over.
   ///
@@ -88,6 +95,11 @@ typed HistoryStore subclass: BlockableStore
     (File readAll: "{path}.fail") match: [
       Result ok: posix ->
         EventStoreError signal: "Failed to sync {path}: {posix}" reason: {#io, path, posix asAtom};
+      _ -> nil
+    ]
+    (File readAll: "{path}.gate") match: [
+      Result ok: gate ->
+        (AppendGate named: gate asAtom) unwrap perform: #pass withArguments: #() timeout: #infinity;
       _ -> nil
     ]
     (File isDirectory: "{self historyPath: workflowId}.slow{lastEventId}")
