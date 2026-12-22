@@ -132,8 +132,11 @@ ctx
 - **Cancellation.** An activity with a `#heartbeatTimeout` is not killed at once when its
   workflow is cancelled. Its next heartbeat raises `CancellationError`, and the timeout is no
   longer restarted, so it stops or is killed within that time. The workflow's step raises
-  `CancellationError` when the activity has ended, so cleanup never runs beside it. An
-  activity without a `#heartbeatTimeout` is killed at once.
+  `CancellationError` when the activity has ended, so cleanup never runs beside it. Its
+  outcome is recorded, whatever it is, but the step raises all the same, and there is no
+  retry. `#startToCloseTimeout` still applies. If the node or the workflow's process dies
+  meanwhile, the activity is not run again. An activity without a `#heartbeatTimeout` is
+  killed at once, and so is any activity of a child that its parent terminates.
 
 ## Try it in the REPL
 

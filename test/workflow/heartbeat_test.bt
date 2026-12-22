@@ -364,7 +364,7 @@ typed TestCase subclass: HeartbeatTest
     self assert: (self table at: {#cancelled, "a", 1}) equals: "Workflow cancelled"
     self engine open
     self cancelled: #(
-      #ActivityScheduled, #ActivityHeartbeat, #CancelRequested, #ActivityScheduled,
+      #ActivityScheduled, #ActivityHeartbeat, #CancelRequested, #ActivityFailed, #ActivityScheduled,
       #ActivityCompleted
     )
     // The body ran the cleanup after the cancellation was raised in it.
@@ -388,7 +388,7 @@ typed TestCase subclass: HeartbeatTest
       assert: (self engine core getExecution: "wf-1") status
       equals: #running
     self tell: "a" attempt: 1 to: {#finish, "too late"}
-    self cancelled: #(#ActivityScheduled, #CancelRequested, #SignalReceived)
+    self cancelled: #(#ActivityScheduled, #CancelRequested, #SignalReceived, #ActivityCompleted)
 
   testAnActivityThatIgnoresACancelIsKilledByItsTimeout -> Nil =>
     options := #{
@@ -399,7 +399,7 @@ typed TestCase subclass: HeartbeatTest
     self awaitAttempt: 1 of: "a"
     self tell: "a" attempt: 1 to: #ignoreCancel
     self cancel
-    self cancelled: #(#ActivityScheduled, #CancelRequested)
+    self cancelled: #(#ActivityScheduled, #CancelRequested, #ActivityTimedOut)
     self assert: (self table at: {#cancelled, "a", 1}) equals: "Workflow cancelled"
     self assert: (self engine attemptsOf: "a") equals: 1
 
@@ -412,6 +412,81 @@ typed TestCase subclass: HeartbeatTest
     self awaitAttempt: 1 of: "a"
     self tell: "a" attempt: 1 to: #untilCancelled
     self cancel
+    self cancelled: #(#ActivityScheduled, #CancelRequested, #ActivityFailed)
+    self assert: (self engine attemptsOf: "a") equals: 1
+
+  // The body would go on to the sleep if the step answered the result.
+  testAResultAfterACancelIsRecordedAndTheStepStillRaises -> Nil =>
+    options := #{#heartbeatTimeout => 60000}
+    self engine run: "wf-1" steps: #({#uncaught, (self drive: options)}, {#sleep, 1})
+    self awaitAttempt: 1 of: "a"
+    self cancel
+    self tell: "a" attempt: 1 to: {#finish, "paid"}
+    self cancelled: #(#ActivityScheduled, #CancelRequested, #ActivityCompleted)
+    self
+      assert: (self payloadsOf: #ActivityCompleted in: "wf-1")
+      equals: #(#{#commandId => 2, #result => "paid"})
+
+  testAnotherErrorAfterACancelIsRecordedAndNotRetried -> Nil =>
+    options := #{
+      #heartbeatTimeout => 60000,
+      #retryPolicy => #{#initialInterval => 1, #maximumAttempts => 3}
+    }
+    self engine run: "wf-1" steps: #({#uncaught, (self drive: options)}, {#sleep, 1})
+    self awaitAttempt: 1 of: "a"
+    self cancel
+    self tell: "a" attempt: 1 to: {#fail, "declined"}
+    self cancelled: #(#ActivityScheduled, #CancelRequested, #ActivityFailed)
+    self
+      assert: (self payloadsOf: #ActivityFailed in: "wf-1")
+      equals: #(#{#commandId => 2, #error => "declined"})
+    self
+      assert: (self engine attemptsOf: "a")
+      equals: 1
+
+  testTheTimeLimitStillAppliesWhileAnActivityStops -> Nil =>
+    options := #{
+      #startToCloseTimeout => 1000,
+      #heartbeatTimeout => 60000,
+      #retryPolicy => #{#initialInterval => 1, #maximumAttempts => 3}
+    }
+    self engine run: "wf-1" steps: #({#uncaught, (self drive: options)})
+    self awaitAttempt: 1 of: "a"
+    self cancel
+    self cancelled: #(#ActivityScheduled, #CancelRequested, #ActivityTimedOut)
+    self
+      assert: (self payloadsOf: #ActivityTimedOut in: "wf-1")
+      equals: #(#{#commandId => 2, #reason => #timeout})
+    self
+      assert: (self engine attemptsOf: "a")
+      equals: 1
+
+  // The child is already stopping, with a minute to do it in.
+  testAParentThatTerminatesDoesNotWaitForTheActivity -> Nil =>
+    childSteps := #((self drive: #{#heartbeatTimeout => 60000}))
+    self engine run: "wf-1" steps: #({#child, #c, childSteps, #{}}, {#hold, "p"})
+    self awaitAttempt: 1 of: "a"
+    child := (self engine awaitChildren: 1 of: "wf-1") first
+    self engine core cancel: child
+    self assert: (self engine core getExecution: child) status equals: #running
+    self engine release: "p"
+    self
+      assert: (self engine await: child) status
+      equals: #cancelled
+    self
+      assert: (self typesOf: child)
+      equals: #(#WorkflowStarted, #ActivityScheduled, #CancelRequested, #WorkflowCancelled)
+    self
+      assert: (self engine replayedOutcomeOf: child)
+      equals: (self engine outcomeOf: child)
+
+  testACrashWhileAnActivityStopsDoesNotRunItAgain -> Nil =>
+    options := #{#heartbeatTimeout => 60000}
+    self engine run: "wf-1" steps: #({#uncaught, (self drive: options)})
+    self awaitAttempt: 1 of: "a"
+    self cancel
+    self engine await: "wf-1" event: #CancelRequested
+    (self engine processOf: "wf-1") kill
     self cancelled: #(#ActivityScheduled, #CancelRequested)
     self assert: (self engine attemptsOf: "a") equals: 1
 

@@ -484,13 +484,11 @@ typed Server subclass: ExecutionProcess
   ///
   ///   execution activityCompleted: token result: 42!
   activityCompleted: token :: Reference result: result :: Object -> Nil =>
-    self
-      attemptEnded: token
-      then: [:running |
-        self
-          settle: #ActivityCompleted
-          payload: #{#commandId => running commandId, #result => result}
-      ]
+    (self currentStep: token) match: [
+      step :: ActivityStep ->
+        self settle: #ActivityCompleted payload: #{#commandId => step commandId, #result => result};
+      _ -> nil
+    ]
 
   /// An attempt failed. Sent with `!`.
   ///
@@ -498,17 +496,15 @@ typed Server subclass: ExecutionProcess
   activityFailed: token :: Reference
       error: error :: String
       errorClass: errorClass :: String -> Nil =>
-    self
-      attemptEnded: token
-      then: [:running |
-        (running options retriesAfter: running attempt errorClass: errorClass)
-          ifTrue: [self retry: running error: error]
+    (self currentStep: token) match: [
+      step :: ActivityStep ->
+        (self retries: step errorClass: errorClass)
+          ifTrue: [self retry: step error: error]
           ifFalse: [
-            self
-              settle: #ActivityFailed
-              payload: #{#commandId => running commandId, #error => error}
-          ]
-      ]
+            self settle: #ActivityFailed payload: #{#commandId => step commandId, #error => error}
+          ];
+      _ -> nil
+    ]
 
   /// An attempt is alive, so its heartbeat timeout starts again. Sent with
   /// `!`.
@@ -951,12 +947,16 @@ typed Server subclass: ExecutionProcess
     self.unread := self.unread rest
     event
 
-  /// Record what became of the step, and act on it.
+  /// Record what became of the step, and act on it. A step whose attempt was
+  /// asked to stop raises the cancellation, whatever became of the attempt.
   settle: type :: Symbol payload: payload :: Dictionary -> Nil =>
     closing := ExduraEvent new: #{#eventType => type, #payload => payload}
     event := self recordAll: (self unwrittenHeartbeat add: closing)
-    event isNil ifFalse: [self take: event]
-    nil
+    event isNil ifTrue: [^nil]
+    self stoppingWith match: [
+      nil -> self take: event;
+      problem -> self failStep: problem
+    ]
 
   /// Act on an event that was recorded while the body was parked.
   take: event :: ExduraEvent -> Nil =>
@@ -971,8 +971,8 @@ typed Server subclass: ExecutionProcess
       problem match: [
         nil -> self checkWait;
         error ->
-          (event eventType =:= #CancelRequested and: [self canAskToStop])
-            ifTrue: [self askToStop: error]
+          event eventType =:= #CancelRequested
+            ifTrue: [self deliverCancel: error]
             ifFalse: [self interruptStep: error]
       ]
       ^nil
@@ -1013,6 +1013,10 @@ typed Server subclass: ExecutionProcess
   interruptStep: problem :: Error -> Nil =>
     self writeHeartbeat
     self stopActivity
+    self failStep: problem
+
+  /// Answer the parked step with an error.
+  failStep: problem :: Error -> Nil =>
     self.step match: [
       nil -> nil;
       step -> [
@@ -1182,29 +1186,15 @@ typed Server subclass: ExecutionProcess
       step -> step token =:= token ifTrue: [step] ifFalse: [nil]
     ]
 
-  /// Act on the end of the current attempt. One that was asked to stop ends
-  /// its step with the cancellation, however it ended.
-  attemptEnded: token :: Reference then: block :: Block(ActivityStep, Object) -> Nil =>
+  attemptTimedOut: token :: Reference -> Nil =>
     (self currentStep: token) match: [
-      step :: ActivityStep -> step cancel match: [
-        nil -> [
-          block value: step
-          nil
-        ] value;
-        problem -> self interruptStep: problem
-      ];
+      step :: ActivityStep ->
+        self
+          timeOut: step
+          reason: #timeout
+          error: "Timed out after {step options startToCloseTimeout} ms";
       _ -> nil
     ]
-
-  attemptTimedOut: token :: Reference -> Nil =>
-    self
-      attemptEnded: token
-      then: [:running |
-        self
-          timeOut: running
-          reason: #timeout
-          error: "Timed out after {running options startToCloseTimeout} ms"
-      ]
 
   /// The heartbeat timeout may have passed. A heartbeat since it was set
   /// puts it off.
@@ -1217,14 +1207,7 @@ typed Server subclass: ExecutionProcess
           left > 0
             ifTrue: [self send: {#heartbeatDue, token} after: left]
             ifFalse: [
-              self
-                attemptEnded: token
-                then: [:silent |
-                  self
-                    timeOut: silent
-                    reason: #heartbeatTimeout
-                    error: "No heartbeat for {limit} ms"
-                ]
+              self timeOut: step reason: #heartbeatTimeout error: "No heartbeat for {limit} ms"
             ]
         ]
         nil
@@ -1235,7 +1218,7 @@ typed Server subclass: ExecutionProcess
   /// Kill an attempt that ran out of time, and retry it or end its step.
   timeOut: step :: ActivityStep reason: reason :: Symbol error: error :: String -> Nil =>
     self stopActivity
-    (step options retriesAfter: step attempt errorClass: nil)
+    (self retries: step errorClass: nil)
       ifTrue: [self retry: step error: error]
       ifFalse: [
         self settle: #ActivityTimedOut payload: #{#commandId => step commandId, #reason => reason}
@@ -1243,28 +1226,57 @@ typed Server subclass: ExecutionProcess
 
   // --- Private: heartbeats and cancellation ---
 
-  /// Whether the parked step has a running attempt that will hear of a
-  /// cancel request: one with a heartbeat timeout, which also bounds how long
-  /// it can take to stop.
-  canAskToStop -> Boolean =>
-    self.step match: [
-      nil -> false;
-      step :: ActivityStep -> step task notNil and: [step options heartbeatTimeout notNil];
-      _ -> false
-    ]
+  // What a cancel request does to a running activity is decided here: in
+  // `deliverCancel:`, and in `retries:errorClass:` and `settle:payload:`,
+  // which act on how an attempt that was asked to stop ended.
 
-  /// Have the next heartbeat of the attempt raise, and end the step with
-  /// `problem` once the attempt has ended. So cleanup never runs beside it.
-  askToStop: problem :: Error -> Nil =>
+  /// Deliver a cancel request to the parked step.
+  ///
+  /// A running attempt with a heartbeat timeout is asked to stop: its next
+  /// heartbeat raises, and the step raises once the attempt has ended, so
+  /// that cleanup never runs beside it. The timeouts still apply. Any other
+  /// step raises at once, and its attempt is killed.
+  ///
+  /// On a replay no attempt is running, so the step raises at once. An outcome
+  /// recorded after the request is that of an attempt that was asked to stop,
+  /// and it is consumed with the step. A crash while the attempt was stopping
+  /// left none. The attempt died with the process, and is not run again.
+  deliverCancel: problem :: Error -> Nil =>
     self.step match: [
       nil -> nil;
-      step :: ActivityStep -> [
-        self.step := step withCancel: problem
-        (ActivityPool named: self.pool) unwrap cancel: step token!
-        nil
-      ] value;
+      activity :: ActivityStep -> (self canStopGently: activity)
+        ifTrue: [self askToStop: activity with: problem]
+        ifFalse: [
+          self.unread := self.unread reject: [:event | self isOutcome: event of: activity]
+          self interruptStep: problem
+        ];
+      _ -> self interruptStep: problem
+    ]
+
+  canStopGently: step :: ActivityStep -> Boolean =>
+    step task notNil and: [step options heartbeatTimeout notNil]
+
+  askToStop: step :: ActivityStep with: problem :: Error -> Nil =>
+    self.step := step withCancel: problem
+    (ActivityPool named: self.pool) unwrap cancel: step token!
+    nil
+
+  isOutcome: event :: ExduraEvent of: step :: ActivityStep -> Boolean =>
+    (#(#ActivityCompleted, #ActivityFailed, #ActivityTimedOut) includes: event eventType)
+      and: [(event payload at: #commandId ifAbsent: [nil]) =:= step commandId]
+
+  /// The error that the parked step raises once its attempt has ended, if the
+  /// attempt was asked to stop.
+  stoppingWith -> Error | Nil =>
+    self.step match: [
+      nil -> nil;
+      step :: ActivityStep -> step cancel;
       _ -> nil
     ]
+
+  /// Whether another attempt follows. None follows a cancel request.
+  retries: step :: ActivityStep errorClass: errorClass :: String | Nil -> Boolean =>
+    step cancel isNil and: [step options retriesAfter: step attempt errorClass: errorClass]
 
   /// Write the details that are not written yet, or set a time to, so that
   /// no more than one is written per interval.
