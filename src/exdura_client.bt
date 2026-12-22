@@ -61,8 +61,9 @@ typed Value subclass: ExduraClient
   /// once the start is stored.
   ///
   /// Raises an `EventStoreError` with reason `{#executionExists, id}` if the id
-  /// has an execution, running or closed, or `{#invalidWorkflowId, id}`. The task
-  /// queue and the options are ignored (SPEC.md §13).
+  /// has an execution, running or closed, `{#invalidWorkflowId, id}`, or
+  /// `{#processLimit, limit}` if the node has no room for another process. The
+  /// task queue and the options are ignored (SPEC.md §13).
   ///
   ///   client start: OrderWorkflow id: "order-1" args: #(order) taskQueue: "default" options: #{}
   start: workflowClass :: Workflow class

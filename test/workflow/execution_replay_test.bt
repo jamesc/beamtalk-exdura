@@ -233,9 +233,15 @@ typed TestCase subclass: ExecutionReplayTest
   testThreeCrashesWithinAMinuteSuspend -> Nil =>
     self.core start: DyingWorkflow id: "wf-1" args: #(#(self.table, 3))
     record := self await: "wf-1"
-    self assert: record status equals: #running
-    self assert: record suspended equals: "Its process crashed 3 times within a minute"
-    self assert: ((Ets named: self.table) at: #bodies) equals: 3
+    self
+      assert: record status
+      equals: #running
+    self
+      assert: record suspended
+      equals: "Its process crashed 3 times within a minute. The last crash: its body died: #killed"
+    self
+      assert: ((Ets named: self.table) at: #bodies)
+      equals: 3
     self assert: (self.core registry processOf: "wf-1") isNil
     self
       assert: (self typesOf: "wf-1")

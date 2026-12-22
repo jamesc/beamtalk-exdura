@@ -452,7 +452,13 @@ TestCase subclass: ExduraHttpServerTest
         value: [EventStoreError signal: "/data/x" reason: {#wrongFormat, "/data/x", nil}]
       )
       equals: "internal error"
-    #({#engineNotRunning}, {#outcomeUnknown, "a"}, {#notRunning, "a"}, {#unknownQuery, "a", "q"})
+    #(
+      {#engineNotRunning},
+      {#processLimit, 1024},
+      {#outcomeUnknown, "a"},
+      {#notRunning, "a"},
+      {#unknownQuery, "a", "q"}
+    )
       do: [:reason |
         self assert: (told value: [EventStoreError signal: "told" reason: reason]) equals: "told"
       ]
@@ -487,6 +493,7 @@ TestCase subclass: ExduraHttpServerTest
       {{#suspended, "a"}, 409},
       {{#queryStateNotAvailable, "a"}, 409},
       {{#engineNotRunning}, 503},
+      {{#processLimit, 1024}, 503},
       {{#outcomeUnknown, "a"}, 500},
       {{#queryFailed, "a", "q"}, 500},
       {{#io, "p", #enospc}, 500}

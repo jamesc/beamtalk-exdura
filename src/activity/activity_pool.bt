@@ -113,6 +113,6 @@ typed Server subclass: ActivityPool
   reject: job :: ActivityDispatch because: e :: Error -> Nil =>
     job owner
       activityFailed: job token
-      error: "Could not start the activity: {e message}"
+      error: "Could not start the activity: {ProcessLimit causeOf: e}"
       errorClass: e class name asString!
     nil

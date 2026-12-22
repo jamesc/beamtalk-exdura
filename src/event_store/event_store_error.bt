@@ -18,6 +18,8 @@
 /// - `{#executionExists, existingId}`: the id already has an execution.
 /// - `{#suspended, workflowId}`: the execution was suspended before its start
 ///   was acknowledged. It may or may not be in the history.
+/// - `{#processLimit, limit}`: the node has as many processes as it may have,
+///   so the execution was not started. Nothing was recorded.
 /// - `{#unknownExecution, workflowId}`: there is no execution with that id.
 /// - `{#notRunning, workflowId}`: the execution is closed or suspended, so
 ///   the request was not recorded.

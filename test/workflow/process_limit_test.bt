@@ -1,0 +1,54 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A node with as many processes as it may have. Whatever fails for that says so.
+/// Each test has a node of its own with a low limit.
+typed TestCase subclass: ProcessLimitTest
+  field: peer :: Pid | Nil = nil
+  field: dir :: String = ""
+
+  setUp -> Self =>
+    self.dir := ScratchStore freshDirectory: "processLimitTest{System uniqueId}"
+    // 1024 is the lowest limit that Erlang takes.
+    peer := PeerNode start: #("+P", "1024")
+    fixtures := #(
+      #'bt@crowded_node', #'bt@node_filler', #'bt@scratch_core', #'bt@scratch_store',
+      #'bt@gate_activity', #'bt@blockable_store'
+    )
+    PeerNode on: peer run: {#code, #ensure_modules_loaded, #(fixtures)}
+    self.peer := peer
+    self
+
+  tearDown -> Nil =>
+    peer :: Pid := self.peer
+    PeerNode stop: peer
+
+  call: selector :: Symbol -> Dynamic =>
+    peer :: Pid := self.peer
+    PeerNode on: peer run: {#'bt@crowded_node', selector, #(nil, self.dir)}
+
+  limit -> String => "the node has reached its limit of 1024 processes (erl +P)"
+
+  testAStartWithoutRoomSaysSoAndLeavesNothing -> Nil =>
+    {problem, reason, onDisk, result} := self call: #class_startIn:
+    self assert: problem equals: "Workflow wf-1 was not started: {self limit}"
+    self assert: reason equals: {#processLimit, 1024}
+    self assert: onDisk equals: #()
+    self assert: result equals: #(7)
+
+  testAWorkflowSuspendedForLackOfRoomSaysSo -> Nil =>
+    {first, second, result} := self call: #class_suspendIn:
+    self
+      assert: first
+      equals: "Its process crashed 3 times within a minute. The last crash: {self limit}"
+    self
+      assert: second
+      equals: "Its process could not be started: {self limit}"
+    self
+      assert: result
+      equals: #(7)
+
+  testAnActivityWithoutRoomSaysSo -> Nil =>
+    self
+      assert: (self call: #class_runActivityIn:)
+      equals: "Activity failed: Could not start the activity: {self limit}"

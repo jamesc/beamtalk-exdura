@@ -40,6 +40,8 @@ lists every difference in behaviour.
   `ExecutionRecord`s. The reason of a failure is in `error`, no longer in `result`.
   `suspended` has the reason of a suspension.
 - `signal:` and `cancel:` raise if the workflow is closed or suspended.
+- `start:` raises an `EventStoreError` with reason `{#processLimit, limit}` when the node has as many
+  processes as it may have (`erl +P`). Nothing is recorded, and the id is free. HTTP answers 503.
 - `client engine` is an `ExduraCore` and `client eventStore` a `HistoryStore`.
   Use it to read histories (`readEvents: id fromSeq: 1`).
 - `client destroy` stops the engine and keeps the data directory, which v0.2.0 deleted.

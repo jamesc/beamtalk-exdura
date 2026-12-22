@@ -139,6 +139,8 @@ process of a random workflow is killed each second, and a part of the engine eac
 
 - **Processes.** The other 2,048 starts raised `child_start_failed`, which doesn't name the cause.
   124 of the acknowledged workflows were suspended with "crashed 3 times within a minute".
+  Since then, all three messages name the limit: that of `start:`, that of a suspended workflow, and
+  that of an activity that could not start.
   Erlang's own limit is about a million processes, and a waiting workflow needs two.
 - **Open files.** One start raised `suspended`. In all, 9 executions were suspended, with `emfile`
   as the reason.

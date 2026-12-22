@@ -116,7 +116,7 @@ typed Value subclass: ExduraHttpApi
       problem :: EventStoreError -> problem reason match: [
         {#outcomeUnknown, _} -> true;
         {#queryFailed, _, _} -> true;
-        reason -> (self statusForReason: reason) < 500 or: [reason =:= {#engineNotRunning}]
+        reason -> (self statusForReason: reason) =/= 500
       ];
       _ -> false
     ]
@@ -146,6 +146,7 @@ typed Value subclass: ExduraHttpApi
       {#suspended, _} -> 409;
       {#queryStateNotAvailable, _} -> 409;
       {#engineNotRunning} -> 503;
+      {#processLimit, _} -> 503;
       _ -> 500
     ]
 

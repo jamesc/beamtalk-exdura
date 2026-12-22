@@ -824,7 +824,7 @@ An error is `{"error": "..."}` with one of these codes. The reasons are those of
 | 400 | a body, path, workflow id, `?status=`, `?limit=` or `?after=` that is not valid |
 | 404 | `unknownExecution`, `unknownQuery` |
 | 409 | `executionExists`, `notRunning`, `notSuspended`, `suspended`, `queryStateNotAvailable` |
-| 503 | `engineNotRunning`. The request did nothing |
+| 503 | `engineNotRunning`, `processLimit`. The request did nothing |
 | 500 | every other reason, `outcomeUnknown` included, because clients retry a 503 by themselves and could record a signal twice |
 
 An unexpected error is a 500 that says only "internal error". Its message is in the log.
@@ -963,6 +963,7 @@ Errors that cross the client API are structured errors, never `nil`. The `reason
 |---|---|
 | `{#engineNotRunning}` | by any request, when the engine has stopped or is starting again. The request did nothing |
 | `{#outcomeUnknown, workflowId}` | by `start:`, `signal:`, `cancel:` and `resume:`, when the append failed or a process died before it answered. The request may or may not have been recorded. Also by `query:`, when the process died, although a query records nothing |
+| `{#processLimit, limit}` | by `start:`, when the node has as many processes as it may have (`limit`, set by `erl +P`), so the execution's process could not start. Nothing was recorded, and the id is free |
 | `{#unknownExecution, workflowId}` | by any request for an id that has no execution |
 | `{#notRunning, workflowId}` | by `signal:` and `cancel:` on a closed execution, and by `signal:` and `query:` on a suspended one. The request did nothing |
 | `{#notSuspended, workflowId}` | by `resume:` on an execution that is running or closed |
