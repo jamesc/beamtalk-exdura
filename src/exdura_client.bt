@@ -102,7 +102,11 @@ typed Value subclass: ExduraClient
   /// The records of the executions that match a filter, in the order of their
   /// ids. A suspended execution is `#running`, and its `suspended` says why.
   ///
+  /// It answers all of them, unless `#limit` says how many. For the next page,
+  /// pass the id of the last record as `#after`. See `ExduraCore list:`.
+  ///
   ///   client list: #{#status => #running, #workflowType => "OrderWorkflow"}
+  ///   client list: #{#limit => 100, #after => "order-100"}
   list: filter :: ExecutionFilter -> List(ExecutionRecord) =>
     self engine list: filter
 

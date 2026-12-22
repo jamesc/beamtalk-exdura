@@ -2,7 +2,7 @@
 ///
 /// ```
 /// POST   /api/v1/workflows                    start
-/// GET    /api/v1/workflows                    list (?status=, ?workflowType=)
+/// GET    /api/v1/workflows                    list (?status=, ?workflowType=, ?limit=, ?after=)
 /// GET    /api/v1/workflows/:id                status
 /// GET    /api/v1/workflows/:id/history        event history
 /// POST   /api/v1/workflows/:id/signal/:name   signal; the body is the payload
@@ -32,6 +32,16 @@ typed Value subclass: ExduraHttpApi
   // The names of the classes a request may start. The class is looked up at
   // each start.
   field: workflows :: List(Symbol) = #()
+
+  /// How many executions the list route answers if `?limit=` is not given.
+  ///
+  ///   ExduraHttpApi defaultLimit   // => 100
+  class defaultLimit -> Integer => 100
+
+  /// The largest `?limit=`.
+  ///
+  ///   ExduraHttpApi largestLimit   // => 1000
+  class largestLimit -> Integer => 1000
 
   // === Helpers ===
 
@@ -162,19 +172,35 @@ typed Value subclass: ExduraHttpApi
     self core start: workflowClass id: workflowId args: args
     self jsonResponse: 202 body: #{"workflowId" => workflowId, "status" => "running"}
 
-  /// List the executions that `?status=` and `?workflowType=` select. An empty
-  /// one selects all.
+  /// List the executions that `?status=` and `?workflowType=` select, at most
+  /// `?limit=` of them. If there are more, the answer has `next`, the value of
+  /// `?after=` for the page that follows. An empty parameter counts as absent.
   list: request :: HTTPRequest -> HTTPResponse =>
-    statusText := request queryParams at: "status" ifAbsent: [""]
+    query := request queryParams
+    statusText := query at: "status" ifAbsent: [""]
     status := self statusFor: statusText
     (status isNil and: [statusText isEmpty not])
       ifTrue: [^self errorResponse: 400 message: "unknown status: {statusText}"]
-    workflowType := request queryParams at: "workflowType" ifAbsent: [""]
-    byStatus := status isNil ifTrue: [#{}] ifFalse: [#{#status => status}]
-    filter := workflowType isEmpty
-      ifTrue: [byStatus]
-      ifFalse: [byStatus at: #workflowType put: workflowType]
-    self jsonResponse: 200 body: #{"workflows" => (self core list: filter)}
+    limit := (self limitFor: (query at: "limit" ifAbsent: [""])) ifNil: [
+      ^self
+        errorResponse: 400
+        message: "limit must be an integer from 1 to {ExduraHttpApi largestLimit}"
+    ]
+    cursor := query at: "after" ifAbsent: [""]
+    after := self idFor: cursor
+    (after isNil and: [cursor isEmpty not])
+      ifTrue: [^self errorResponse: 400 message: "after must be the next of an earlier answer"]
+    workflowType := query at: "workflowType" ifAbsent: [""]
+    // One more than asked for tells whether there is another page.
+    filter := #{#limit => limit + 1}
+    status ifNotNil: [:wanted | filter := filter at: #status put: wanted]
+    after ifNotNil: [:id | filter := filter at: #after put: id]
+    workflowType isEmpty ifFalse: [filter := filter at: #workflowType put: workflowType]
+    found := self core list: filter
+    page := found take: limit
+    found size > limit ifFalse: [^self jsonResponse: 200 body: #{"workflows" => page}]
+    next := self cursorFor: page last workflowId
+    self jsonResponse: 200 body: #{"workflows" => page, "next" => next}
 
   /// Answer the record of an execution.
   status: request :: HTTPRequest -> HTTPResponse =>
@@ -238,6 +264,34 @@ typed Value subclass: ExduraHttpApi
       "completed" -> #completed;
       "failed" -> #failed;
       "cancelled" -> #cancelled;
+      _ -> nil
+    ]
+
+  /// The limit that a query string names, `defaultLimit` for an empty one, or
+  /// nil if it is not an integer from 1 to `largestLimit`.
+  ///
+  ///   api limitFor: "20"   // => 20
+  limitFor: text :: String -> Integer | Nil =>
+    text isEmpty ifTrue: [^ExduraHttpApi defaultLimit]
+    (Integer parse: text radix: 10) match: [
+      Result ok: n -> (n between: 1 and: ExduraHttpApi largestLimit) ifTrue: [n] ifFalse: [nil];
+      _ -> nil
+    ]
+
+  /// The cursor for the page after this id. It is encoded, so that the `#` of a
+  /// child's id needs no escape in a URL, and so that clients do not make their
+  /// own.
+  ///
+  ///   api cursorFor: "wf-1"   // => "d2YtMQ"
+  cursorFor: workflowId :: String -> String =>
+    (Binary fromIolist: workflowId) asBase64UrlUnpadded
+
+  /// The id in a cursor, or nil if it is not one of `cursorFor:`.
+  ///
+  ///   api idFor: "d2YtMQ"   // => "wf-1"
+  idFor: cursor :: String -> String | Nil =>
+    ((Binary fromBase64Url: cursor) andThen: [:bytes | bytes asString]) match: [
+      Result ok: id -> (WorkflowId isAnyId: id) ifTrue: [id] ifFalse: [nil];
       _ -> nil
     ]
 

@@ -13,6 +13,8 @@
 /// - `{#noHistory, workflowId}`: an append that continues a history found
 ///   no file.
 /// - `{#invalidWorkflowId, id}`: the id breaks the rules of SPEC.md §4.7.
+/// - `{#invalidLimit, limit}`: the `#limit` of `list:` is not an Integer of 1
+///   or more.
 /// - `{#executionExists, existingId}`: the id already has an execution.
 /// - `{#suspended, workflowId}`: the execution was suspended before its start
 ///   was acknowledged. It may or may not be in the history.
