@@ -261,9 +261,9 @@ one was.
 A query on a suspended execution raises `{#notRunning, workflowId}`. A query on a closed
 execution answers from the state it closed with, for as long as the engine runs. It raises
 `{#queryStateNotAvailable, workflowId}` if there is no such state: the execution closed before
-the engine last started, or was cancelled while it was suspended, or the code of the handler is
-gone because its class was reloaded twice since. Answering it would mean replaying closed
-histories on demand, which v0.3.0 does not do.
+its body began or before the engine last started, or was cancelled while it was suspended, or
+the code of the handler is gone because its class was reloaded twice since. Answering it would
+mean replaying closed histories on demand, which v0.3.0 does not do.
 
 ### 4.7 Child workflows
 
