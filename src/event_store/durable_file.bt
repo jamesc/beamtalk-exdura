@@ -78,7 +78,7 @@ typed Object subclass: DurableFile
       do: [:fd :: Object | self require: held on: fd of: path]
 
   /// Replace `path` with `contents` atomically, through the temporary file
-  /// `staging` in the same directory. A crash leaves the old file or the
+  /// `staging` on the same file system. A crash leaves the old file or the
   /// new one, never a mixture. If this raises, `staging` is gone.
   ///
   /// `path` names another file afterwards. A process that opened it before,
