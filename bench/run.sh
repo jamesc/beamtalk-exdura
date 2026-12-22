@@ -151,7 +151,7 @@ limits() {
   header "Limits" "acknowledged" "there after" "lost"
   echo "# at most 2,048 processes"
   clean
-  ERL_FLAGS="+P 2048" load limit "$work" "$starts" || echo "# the node ended"
+  ERL_FLAGS="${ERL_FLAGS:-} +P 2048" load limit "$work" "$starts" || echo "# the node ended"
   after_limit
   echo "# at most 60 open files"
   clean
