@@ -780,13 +780,15 @@ client destroy
 - `handle result` answers the result, or raises if the workflow failed or was cancelled.
   After a continue-as-new it follows the workflow id to the new run and answers that run's
   outcome. A handle names only a workflow id, so it still works after a node restart.
-- `list:` filters on `#status` and `#workflowType`; both are optional.
+- `list:` filters on `#status` and `#workflowType`; both are optional. The records come in the
+  order of their ids, compared without regard to case. `#limit` is the most records to answer,
+  and `#after` is an id: the answer begins with the next one. Without `#limit` it answers all.
 
 The HTTP API, when `#http` is given, exposes the same operations as JSON:
 
 ```
 POST   /api/v1/workflows                    start
-GET    /api/v1/workflows                    list (?status=, ?workflowType=)
+GET    /api/v1/workflows                    list (?status=, ?workflowType=, ?limit=, ?after=)
 GET    /api/v1/workflows/:id                status
 GET    /api/v1/workflows/:id/history        event history
 POST   /api/v1/workflows/:id/signal/:name   signal; the body is the payload
@@ -801,6 +803,16 @@ start of a fragment, so it is sent as `%23`.
 `cancel` answers `{"status": "cancelRequested"}`, because the workflow's cleanup may still run
 (§4.8).
 
+The list route answers at most 100 executions unless `?limit=`, from 1 to 1,000, says otherwise.
+If there are more, the answer has `next`, the value for `?after=` with the same filters. An answer
+without `next` is the last page. A page with a `next` may have fewer executions than the limit.
+`next` is opaque: it is not an id, and its form may change.
+
+Executions may start, close and change between two pages. One that exists and matches the filters
+during the whole walk is answered exactly once. Any other is answered once or not at all. Each page
+goes on after the last id of the one before, so only new executions with later ids can make a walk
+longer.
+
 An execution has the fields `workflowId`, `workflowType`, `status`, `result`, `error`,
 `suspended`, `parentWorkflowId`, `startedAt` and `closedAt`, with times in milliseconds. A
 value that JSON cannot represent, such as a tuple, is written as its `printString`.
@@ -809,7 +821,7 @@ An error is `{"error": "..."}` with one of these codes. The reasons are those of
 
 | Code | For |
 |---|---|
-| 400 | a body, path, workflow id or `?status=` that is not valid |
+| 400 | a body, path, workflow id, `?status=`, `?limit=` or `?after=` that is not valid |
 | 404 | `unknownExecution`, `unknownQuery` |
 | 409 | `executionExists`, `notRunning`, `notSuspended`, `suspended`, `queryStateNotAvailable` |
 | 503 | `engineNotRunning`. The request did nothing |
@@ -954,7 +966,8 @@ Errors that cross the client API are structured errors, never `nil`. The `reason
 | `{#unknownExecution, workflowId}` | by any request for an id that has no execution |
 | `{#notRunning, workflowId}` | by `signal:` and `cancel:` on a closed execution, and by `signal:` and `query:` on a suspended one. The request did nothing |
 | `{#notSuspended, workflowId}` | by `resume:` on an execution that is running or closed |
-| `{#invalidWorkflowId, id}` | by `start:`, for an id outside the allowed set (§4.7) |
+| `{#invalidWorkflowId, id}` | by `start:`, for an id outside the allowed set (§4.7), and by `list:`, for an `#after` that is neither such an id nor that of a child |
+| `{#invalidLimit, limit}` | by `list:`, for a `#limit` that is not an integer of 1 or more |
 | `{#executionExists, id}` | by `start:`, for an id that has an execution, or differs from that of one only in case |
 | `{#suspended, workflowId}` | by `start:`, when the execution was suspended before its start was acknowledged. It may or may not be in the history |
 | `{#unknownQuery, workflowId, name}` | by `query:`, when there is no handler of that name |
