@@ -635,9 +635,12 @@ nothing is written. `cancel:` then raises `{#io, path, posix}`, and the executio
 suspended and can be cancelled again once the cause is fixed. If the file can never be opened
 or read again, an operator moves it out of `events/` and then calls `cancel:`, because the
 history now counts as missing. Both happen while the engine runs: after a node start, an id
-with no file has no execution. The marker's record then has only what the engine knew. If a
-`resume:` runs at the same moment, its process finds at its next append that the file is gone
-(§9), and acknowledges nothing.
+with no file has no execution. The marker's record then has only what the engine knew. No
+`resume:` of the execution should be under way meanwhile. A process that one has started may
+run the activity in flight again. It finds the file gone at its next append (§9), and
+acknowledges nothing after that; an append that was already under way is in the moved file. A
+`cancel:` that reaches such a process raises `{#outcomeUnknown, workflowId}`, and the next one
+writes the marker.
 
 A `cancel:` that arrives while an execution is replayed, as after `resume:`, is recorded, and
 the workflow handles it once the replay is done. If the replay suspends the execution instead,
