@@ -798,6 +798,25 @@ POST   /api/v1/workflows/:id/resume         resume a suspended execution
 `:id` is percent-encoded. A child id contains `#`, which a URL would otherwise read as the
 start of a fragment, so it is sent as `%23`.
 
+`cancel` answers `{"status": "cancelRequested"}`, because the workflow's cleanup may still run
+(§4.8).
+
+An execution has the fields `workflowId`, `workflowType`, `status`, `result`, `error`,
+`suspended`, `parentWorkflowId`, `startedAt` and `closedAt`, with times in milliseconds. A
+value that JSON cannot represent, such as a tuple, is written as its `printString`.
+
+An error is `{"error": "..."}` with one of these codes. The reasons are those of §10.
+
+| Code | For |
+|---|---|
+| 400 | a body, path, workflow id or `?status=` that is not valid |
+| 404 | `unknownExecution`, `unknownQuery` |
+| 409 | `executionExists`, `notRunning`, `notSuspended`, `suspended`, `queryStateNotAvailable` |
+| 503 | `engineNotRunning`. The request did nothing |
+| 500 | every other reason, `outcomeUnknown` included, because clients retry a 503 by themselves and could record a signal twice |
+
+An unexpected error is a 500 that says only "internal error". Its message is in the log.
+
 ## 9. Persistence
 
 - One append-only file per execution, `<dataDir>/events/<name>.etf`, holding its events in
