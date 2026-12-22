@@ -179,7 +179,7 @@ curl localhost:4100/api/v1/workflows/double-1
 | `GET /api/v1/workflows/:id/history` | event history |
 | `POST /api/v1/workflows/:id/signal/:name` | signal; the body is the payload |
 | `GET /api/v1/workflows/:id/query/:name` | query |
-| `POST /api/v1/workflows/:id/cancel` | cancel |
+| `POST /api/v1/workflows/:id/cancel` | ask a workflow to cancel. The answer is `{"status": "cancelRequested"}`, as its cleanup may still run |
 | `POST /api/v1/workflows/:id/resume` | replay a suspended workflow with the current code |
 
 A result, an argument or a payload that JSON has no form for, such as a tuple, is written as the

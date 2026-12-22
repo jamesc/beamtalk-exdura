@@ -7,7 +7,7 @@
 /// GET    /api/v1/workflows/:id/history        event history
 /// POST   /api/v1/workflows/:id/signal/:name   signal; the body is the payload
 /// GET    /api/v1/workflows/:id/query/:name    query
-/// POST   /api/v1/workflows/:id/cancel         cancel
+/// POST   /api/v1/workflows/:id/cancel         ask it to cancel
 /// POST   /api/v1/workflows/:id/resume         resume a suspended execution
 /// ```
 ///
@@ -208,7 +208,7 @@ typed Value subclass: ExduraHttpApi
   /// Ask an execution to cancel. It answers once the request is stored.
   cancel: request :: HTTPRequest -> HTTPResponse =>
     self core cancel: (request param: "id")
-    self jsonResponse: 202 body: #{"status" => "cancelled"}
+    self jsonResponse: 202 body: #{"status" => "cancelRequested"}
 
   /// Replay a suspended execution with the current code. It answers once the
   /// replay has begun. The execution may be suspended again, so look at its
