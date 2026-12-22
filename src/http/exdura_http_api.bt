@@ -1,0 +1,182 @@
+/// The routes of the HTTP API (SPEC.md §8), as a handler for an `HTTPServer`.
+///
+/// ```
+/// POST   /api/v1/workflows                    start
+/// GET    /api/v1/workflows                    list (?status=, ?workflowType=)
+/// GET    /api/v1/workflows/:id                status
+/// GET    /api/v1/workflows/:id/history        event history
+/// POST   /api/v1/workflows/:id/signal/:name   signal; the body is the payload
+/// GET    /api/v1/workflows/:id/query/:name    query
+/// POST   /api/v1/workflows/:id/cancel         cancel
+/// ```
+///
+/// Bodies are JSON. An error is `{"error": "..."}`.
+///
+/// It is a plain value, and a request runs in the process of its connection. The
+/// route table is made for each request. A server that held its blocks would
+/// lose their code when this class is reloaded twice.
+///
+/// ## Examples
+/// ```beamtalk
+/// api := ExduraHttpApi engine: #exduraCore workflows: #(#OrderWorkflow)
+/// HTTPServer start: 4100 handler: api
+/// ```
+typed Value subclass: ExduraHttpApi
+  // The registered name of the ExduraCore.
+  field: engine :: Symbol
+  // The names of the classes a request may start. The class is looked up at
+  // each start.
+  field: workflows :: List(Symbol) = #()
+
+  // === Helpers ===
+
+  /// Parse a request body as JSON. Answers an error for one that is not UTF-8
+  /// text, which arrives as a `Binary`.
+  ///
+  ///   (ExduraHttpApi parseJsonBody: request body) unwrap
+  class parseJsonBody: body :: String | Binary -> Result(JsonValue, Error) =>
+    body match: [
+      text :: String -> Json parse: text;
+      _ -> [self error: "body is not UTF-8 text"] on: Error do: [:e | Result error: e]
+    ]
+
+  /// Answer a request, and log it with the status of the answer.
+  ///
+  ///   api handle: request   // => an HTTPResponse
+  handle: request :: HTTPRequest -> HTTPResponse =>
+    RequestLogger new call: request next: [:req | self route: req]
+
+  // === Routes ===
+
+  /// Send a request to its handler.
+  route: request :: HTTPRequest -> HTTPResponse =>
+    (self router match: request method path: request path) match: [
+      {#ok, handler :: Block, params :: Dictionary} -> handler value: (request withParams: params);
+      #method_not_allowed -> self plainResponse: 405 body: "Method Not Allowed";
+      _ -> self plainResponse: 404 body: "Not Found"
+    ]
+
+  router -> HTTPRouter =>
+    all := "/api/v1/workflows"
+    one := "{all}/:id"
+    HTTPRouter routes: #(
+      HTTPRoute post: all handler: [:req | self start: req],
+      HTTPRoute get: all handler: [:req | self list: req],
+      HTTPRoute get: one handler: [:req | self status: req],
+      HTTPRoute get: "{one}/history" handler: [:req | self history: req],
+      HTTPRoute post: "{one}/signal/:name" handler: [:req | self signal: req],
+      HTTPRoute get: "{one}/query/:name" handler: [:req | self query: req],
+      HTTPRoute post: "{one}/cancel" handler: [:req | self cancel: req]
+    )
+
+  /// Start a workflow from `{"workflowType": "...", "id": "...", "args": [...]}`.
+  start: request :: HTTPRequest -> HTTPResponse =>
+    [
+      data := (ExduraHttpApi parseJsonBody: request body) unwrap match: [
+        object :: Dictionary -> object;
+        _ -> ^self errorResponse: 400 message: "request body must be a JSON object"
+      ]
+      workflowType := data at: "workflowType" ifAbsent: [nil]
+      workflowId := data at: "id" ifAbsent: [nil]
+      (workflowType isNil or: [workflowId isNil])
+        ifTrue: [^self errorResponse: 400 message: "workflowType and id are required"]
+      workflowClass := (self workflowNamed: workflowType)
+        ifNil: [^self errorResponse: 400 message: "unknown workflowType: {workflowType}"]
+      (workflowId isKindOf: String)
+        ifFalse: [^self errorResponse: 400 message: "id must be a string"]
+      args := data at: "args" ifAbsent: [#()]
+      (args isKindOf: List) ifFalse: [^self errorResponse: 400 message: "args must be an array"]
+      self core start: workflowClass id: workflowId args: args
+      self jsonResponse: 202 body: #{"workflowId" => workflowId, "status" => "running"}
+    ] on: Error do: [:e | self errorResponse: 400 message: e message]
+
+  /// List the executions that `?status=` and `?workflowType=` select.
+  list: request :: HTTPRequest -> HTTPResponse =>
+    status := self statusFor: (request queryParams at: "status" ifAbsent: [""])
+    workflowType := request queryParams at: "workflowType" ifAbsent: [""]
+    byStatus := status isNil ifTrue: [#{}] ifFalse: [#{#status => status}]
+    filter := workflowType isEmpty
+      ifTrue: [byStatus]
+      ifFalse: [byStatus at: #workflowType put: workflowType]
+    self jsonResponse: 200 body: #{"workflows" => (self core list: filter)}
+
+  /// Answer the record of an execution.
+  status: request :: HTTPRequest -> HTTPResponse =>
+    [self jsonResponse: 200 body: (self core getExecution: (request param: "id"))]
+      on: EventStoreError
+      do: [:e | self errorResponse: 404 message: e message]
+
+  /// Answer the events of an execution.
+  history: request :: HTTPRequest -> HTTPResponse =>
+    workflowId := request param: "id"
+    [
+      // It raises for an id that has no execution, and so for one that is no
+      // file name.
+      record := self core getExecution: workflowId
+      events := self core store read: record workflowId
+      self jsonResponse: 200 body: #{"workflowId" => record workflowId, "events" => events}
+    ] on: EventStoreError do: [:e | self errorResponse: 404 message: e message]
+
+  /// Send a signal. An empty body is the payload nil.
+  signal: request :: HTTPRequest -> HTTPResponse =>
+    [
+      body := request body
+      payload := body isEmpty ifTrue: [nil] ifFalse: [(ExduraHttpApi parseJsonBody: body) unwrap]
+      self core signal: (request param: "id") name: (request param: "name") payload: payload
+      self jsonResponse: 202 body: #{"status" => "signaled"}
+    ] on: Error do: [:e | self errorResponse: 400 message: e message]
+
+  /// Answer a query.
+  query: request :: HTTPRequest -> HTTPResponse =>
+    [
+      result := self core query: (request param: "id") name: (request param: "name")
+      self jsonResponse: 200 body: #{"result" => result}
+    ] on: Error do: [:e | self errorResponse: 404 message: e message]
+
+  /// Ask an execution to cancel. It answers once the request is stored.
+  cancel: request :: HTTPRequest -> HTTPResponse =>
+    [
+      self core cancel: (request param: "id")
+      self jsonResponse: 202 body: #{"status" => "cancelled"}
+    ] on: Error do: [:e | self errorResponse: 400 message: e message]
+
+  core -> ExduraCore =>
+    (ExduraCore named: self.engine) match: [
+      Result ok: core -> core;
+      Result error: _ -> EventStoreError engineNotRunning
+    ]
+
+  /// The class of this name, if a request may start it and it is loaded.
+  workflowNamed: name :: JsonValue -> Workflow class | Nil =>
+    found := self.workflows detect: [:each | each asString =:= name] ifNone: [nil]
+    found match: [
+      nil -> nil;
+      known :: Symbol -> Beamtalk classNamed: known
+    ]
+
+  /// The status that a query string names, or nil. It never makes a new atom.
+  statusFor: text :: String -> ExecutionStatus | Nil =>
+    text match: [
+      "running" -> #running;
+      "completed" -> #completed;
+      "failed" -> #failed;
+      "cancelled" -> #cancelled;
+      _ -> nil
+    ]
+
+  jsonResponse: status :: Integer body: value :: Object -> HTTPResponse =>
+    HTTPResponse new: #{
+      #status => status,
+      #headers => #(#("content-type", "application/json")),
+      #body => Json generate: value
+    }
+
+  errorResponse: status :: Integer message: message :: String -> HTTPResponse =>
+    self jsonResponse: status body: #{"error" => message}
+
+  plainResponse: status :: Integer body: text :: String -> HTTPResponse =>
+    HTTPResponse new: #{
+      #status => status,
+      #headers => #(#("content-type", "text/plain")),
+      #body => text
+    }

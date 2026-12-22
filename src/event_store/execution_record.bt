@@ -24,6 +24,7 @@ type ExecutionStatus = #running | #completed | #failed | #cancelled
 /// record status   // => #completed
 /// ```
 typed Value subclass: ExecutionRecord
+  uses: JsonMappable
   field: workflowId :: String = ""
   field: workflowType :: String | Nil = nil
   field: args :: List | Nil = nil
@@ -36,6 +37,22 @@ typed Value subclass: ExecutionRecord
   field: parentClosePolicy :: Symbol | Nil = nil
   field: startedAt :: Integer | Nil = nil
   field: closedAt :: Integer | Nil = nil
+
+  /// The fields that the HTTP API answers. The arguments and the run token are
+  /// left out.
+  ///
+  ///   Json generate: record   // => "{""workflowId"":""wf-1"",...}"
+  class jsonMapping -> JsonMapping =>
+    JsonMapping new
+      |> mapField: #workflowId
+      |> mapField: #workflowType
+      |> mapField: #status to: "status" using: [:value :: Symbol | value asString]
+      |> mapField: #suspended
+      |> mapField: #result
+      |> mapField: #error
+      |> mapField: #parentWorkflowId
+      |> mapField: #startedAt
+      |> mapField: #closedAt
 
   /// Build the record of a history that was read whole. Raises an
   /// `EventStoreError` if the history does not begin with `WorkflowStarted`.

@@ -13,7 +13,7 @@ TestCase subclass: CancellationTest
   field: engine = nil
 
   setUp =>
-    self.client := ExduraClient connect: #{#dataDir => "_build/bt-test-tmp/cancellation"}
+    self.client := OldClient connect: #{#dataDir => "_build/bt-test-tmp/cancellation"}
     self.engine := self.client engine
     self.store := self.client eventStore
     self

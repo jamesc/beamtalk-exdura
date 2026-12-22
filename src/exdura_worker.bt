@@ -1,92 +1,33 @@
-/// Convenience entry point for booting the Exdura workflow engine.
-///
-/// Starts ExduraSupervisor, wires children together, applies
-/// configuration, and returns a connected ExduraClient.
+/// The options of `ExduraWorker start:`. `#workflows` are the classes that the
+/// HTTP API may start.
+type WorkerOptions = #{
+  ?#dataDir => String,
+  ?#maxConcurrentActivities => Integer,
+  ?#http => HttpApiOptions,
+  ?#workflows => List(Workflow class)
+}
+
+/// Another way to call `ExduraClient connect:`, kept for code written for
+/// v0.2.0. It takes the workflow classes of the HTTP API beside `#http`, where
+/// `connect:` takes them in it.
 ///
 /// ## Examples
-/// ```beamtalk
-/// client := ExduraWorker start: #{#maxConcurrentActivities => 20}
-/// handle := client start: OrderWorkflow id: "order-1"
-///   args: #("data") taskQueue: "orders" options: #{}
-/// result := handle result
-/// ```
-///
-/// ## Optional HTTP client API (SPEC.md §7.2)
-///
-/// Pass `#http` to also start a REST/JSON API for non-Beamtalk clients.
-/// `#workflows` lists every `Workflow` subclass startable by name over
-/// HTTP (`POST /api/v1/workflows` with a `workflowType` field).
-///
 /// ```beamtalk
 /// client := ExduraWorker start: #{
 ///   #workflows => #(OrderWorkflow, ApprovalWorkflow),
 ///   #http => #{#port => 4100}
 /// }
 /// client httpServer port   // => 4100
+/// client destroy
 /// ```
 typed Object subclass: ExduraWorker
 
-  /// Boot the supervision tree and return a connected ExduraClient.
+  /// Start an engine, and answer a client of it. See `ExduraClient connect:`.
   ///
-  /// ## Examples
-  /// ```beamtalk
-  /// client := ExduraWorker start: #{#maxConcurrentActivities => 20}
-  /// ```
-  class start: config :: Dictionary -> ExduraClient =>
-    sup := ExduraSupervisor supervise
-      valueOrDo: [:e | self error: "Failed to start ExduraSupervisor: {e}"]
-
-    // Siblings resolve each other by name (ADR 0079); see ExduraSupervisor.
-    // sup which: is typed -> Result(Object, Error), and answers `Result ok: nil`
-    // for a class with no running child; an isKindOf: guard checks the concrete
-    // class so downstream method sends type-check cleanly.
-    engine := (sup which: WorkflowEngine)
-      valueOrDo: [:e | self error: "WorkflowEngine not found under ExduraSupervisor: {e}"]
-    (engine isKindOf: WorkflowEngine)
-      ifFalse: [^self error: "WorkflowEngine not running under ExduraSupervisor"]
-    store := (sup which: EventStore)
-      valueOrDo: [:e | self error: "EventStore not found under ExduraSupervisor: {e}"]
-    (store isKindOf: EventStore)
-      ifFalse: [^self error: "EventStore not running under ExduraSupervisor"]
-    pool := (sup which: ActivityWorkerPool)
-      valueOrDo: [:e | self error: "ActivityWorkerPool not found under ExduraSupervisor: {e}"]
-    (pool isKindOf: ActivityWorkerPool)
-      ifFalse: [^self error: "ActivityWorkerPool not running under ExduraSupervisor"]
-
-    // Apply config
-    maxActivities := config at: #maxConcurrentActivities ifAbsent: [10]
-    pool setMaxConcurrent: maxActivities
-
-    // Create client connected to the supervised engine
-    client := ExduraClient spawnWith: #{#engine => engine, #eventStore => store}
-    client setSupervisor: sup
-
-    // Optional HTTP client API (SPEC.md §7.2). ExduraHttpServer is always a
-    // static child of ExduraSupervisor, started (but not yet listening) as
-    // part of `ExduraSupervisor supervise` above — before this method ever
-    // sees `#http` config. Durably recording the config on EventStore and
-    // triggering `refreshFromDurableConfig` here is what makes it actually bind; from
-    // then on, ExduraHttpServer's own `initialize` re-reads that same
-    // config and re-binds on every future restart with no further help
-    // from this method (see ExduraHttpServer>>startListening).
-    httpConfig := config at: #http ifAbsent: [nil]
-    httpConfig ifNotNil: [
-      port := httpConfig at: #port ifAbsent: [4100]
-      workflowClasses := config at: #workflows ifAbsent: [#()]
-      // Durable config stores class NAMES (Symbols), never class objects
-      // directly — see ExduraHttpServer>>resolveWorkflowClassNames:'s doc
-      // for why (a Beamtalk class is itself a live actor process, not
-      // serializable data).
-      store setHttpConfig: #{
-        #port => port,
-        #workflowClasses => (workflowClasses collect: [:wc | wc name])
-      }
-      http := (sup which: ExduraHttpServer)
-        valueOrDo: [:e | self error: "ExduraHttpServer not found under ExduraSupervisor: {e}"]
-      (http isKindOf: ExduraHttpServer)
-        ifFalse: [^self error: "ExduraHttpServer not running under ExduraSupervisor"]
-      http refreshFromDurableConfig
-      client setHttpServer: http
-    ]
-
-    client
+  ///   client := ExduraWorker start: #{#maxConcurrentActivities => 20}
+  class start: options :: WorkerOptions -> ExduraClient =>
+    workflows := options at: #workflows ifAbsent: [#()]
+    others :: Dictionary := options removeKey: #workflows
+    http :: HttpApiOptions | Nil := options at: #http ifAbsent: [nil]
+    http isNil ifTrue: [^ExduraClient connect: others]
+    ExduraClient connect: (others at: #http put: (http at: #workflows put: workflows))

@@ -9,7 +9,7 @@ TestCase subclass: SignalTest
   field: client = nil
 
   setUp =>
-    self.client := ExduraClient connect: #{}
+    self.client := OldClient connect: #{}
     self
 
   tearDown =>

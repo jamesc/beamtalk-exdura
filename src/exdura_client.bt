@@ -1,214 +1,147 @@
-/// Public API facade for interacting with Exdura workflows.
+/// Starts workflows and talks to them (SPEC.md §8).
 ///
-/// ExduraClient wraps a WorkflowEngine and provides a clean interface for
-/// starting workflows, waiting for results, and listing executions. Phase 1
-/// operates in-process only; connection options are accepted but ignored.
+/// `connect:` starts an engine in this node, and answers a client of it. The
+/// client is a plain value: every call runs in the process that makes it, so
+/// one that waits, as `handle result` does, holds up no other. Any number of
+/// processes can share it.
 ///
-/// ExduraClient is an Actor to hold mutable references to the engine and
-/// event store. All method calls are synchronous gen_server calls.
+/// It finds the engine by name, so it still works after the engine has started
+/// again. Until then a request raises an `EventStoreError` with reason
+/// `{#engineNotRunning}`. The errors of the requests are in SPEC.md §10.
 ///
 /// ## Examples
 /// ```beamtalk
-/// client := ExduraClient connect: #{}
-/// handle := client start: OrderWorkflow id: "order-1"
-///   args: #("data") taskQueue: "orders" options: #{}
-/// result := handle result
-///
-/// // List running workflows
-/// running := client list: #{#status => #running}
+/// client := ExduraClient connect: #{#dataDir => "data"}
+/// handle := client
+///   start: OrderWorkflow
+///   id: "order-1"
+///   args: #(#{#itemId => "SKU-42"})
+///   taskQueue: "default"
+///   options: #{}
+/// handle result
+/// client list: #{#status => #running}
+/// client destroy
 /// ```
-typed Actor subclass: ExduraClient
-  state: engine :: WorkflowEngine
-  state: eventStore :: EventStore
-  state: supervisor :: Supervisor | Nil = nil
-  state: httpServer :: ExduraHttpServer | Nil = nil
+typed Value subclass: ExduraClient
+  field: supervisor :: ExduraSupervisor
+  field: engineName :: Symbol
 
-  /// Create a client connected to an in-process workflow engine.
+  /// Start an engine on a data directory, and answer a client of it.
   ///
-  /// In Phase 1, options are accepted but ignored — the client creates
-  /// a local EventStore and WorkflowEngine. Future phases will support
-  /// remote connections.
+  /// The engine resumes the workflows there that have not closed. All options
+  /// may be left out:
   ///
-  /// ## Examples
-  /// ```beamtalk
-  /// client := ExduraClient connect: #{#host => "localhost"}
-  /// ```
-  class connect: options :: Dictionary -> ExduraClient =>
-    dataDir := options at: #dataDir ifAbsent: ["data"]
-    store := EventStore spawnWith: #{#dataDir => dataDir}
-    usePool := options at: #pool ifAbsent: [true]
-    pool := usePool ifTrue: [ActivityWorkerPool spawn] ifFalse: [nil]
-    eng := WorkflowEngine withStore: store pool: pool
-    self spawnWith: #{#engine => eng, #eventStore => store}
+  /// - `#dataDir`: where the histories are, "data" if not given.
+  /// - `#maxConcurrentActivities`: how many activities run at once, 10 if not
+  ///   given.
+  /// - `#http`: serve the HTTP API, a dictionary with `#port` (4100 if not
+  ///   given, 0 for any free port) and `#workflows`, the classes a request may
+  ///   start.
+  ///
+  /// Raises an `EventStoreError` with reason `{#directoryInUse, dataDir, holder}`
+  /// if another engine uses the directory, `{#wrongFormat, dataDir, found}` if it
+  /// is not one of v0.3.0, or `{#io, path, posix}`.
+  ///
+  ///   client := ExduraClient connect: #{#dataDir => "data"}
+  class connect: options :: ConnectOptions -> ExduraClient =>
+    self for: (ExduraSupervisor start: options)
 
-  /// Start a workflow and return a WorkflowHandle.
+  /// A client of an engine that runs already, as the one `beamtalk run .`
+  /// starts.
   ///
-  /// The workflow begins executing asynchronously. Use the returned
-  /// handle to wait for the result.
+  ///   client := ExduraClient for: ExduraSupervisor current
+  class for: supervisor :: ExduraSupervisor -> ExduraClient =>
+    self supervisor: supervisor engineName: supervisor engineName
+
+  /// Start a workflow, and answer a handle to wait for its result. It answers
+  /// once the start is stored.
   ///
-  /// ## Examples
-  /// ```beamtalk
-  /// handle := client start: OrderWorkflow id: "order-1"
-  ///   args: #("data") taskQueue: "orders" options: #{}
-  /// result := handle result
-  /// ```
+  /// Raises an `EventStoreError` with reason `{#executionExists, id}` if the id
+  /// has an execution, running or closed, or `{#invalidWorkflowId, id}`. The task
+  /// queue and the options are ignored (SPEC.md §13).
+  ///
+  ///   client start: OrderWorkflow id: "order-1" args: #(order) taskQueue: "default" options: #{}
   start: workflowClass :: Workflow class
       id: workflowId :: String
       args: args :: List
       taskQueue: _queueName :: String
       options: _options :: Dictionary -> WorkflowHandle =>
-    self currentEngine startWorkflow: workflowClass id: workflowId args: args
+    self engine start: workflowClass id: workflowId args: args
     WorkflowHandle for: workflowId client: self
 
-  /// Send a signal to a running workflow.
+  /// Send a signal to a running workflow. See `ExduraCore signal:name:payload:`.
+  /// Answers nil.
   ///
-  /// Records a SignalReceived event in the workflow's history and buffers
-  /// the signal in the engine. The signal will be delivered to the workflow
-  /// at the next safe point (after the current command completes).
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// client signal: "wf-1" name: "approve" payload: #{#user => "alice"}
-  /// ```
-  signal: workflowId :: String name: signalName :: String payload: data :: Object -> Nil =>
-    self currentEngine bufferSignal: workflowId name: signalName payload: data
+  ///   client signal: "order-1" name: "approve" payload: #{#user => "alice"}
+  signal: workflowId :: String name: signalName :: String payload: payload :: Object -> Dynamic =>
+    self engine signal: workflowId name: signalName payload: payload
 
-  /// Query a running workflow's state via a registered query handler.
+  /// Ask a workflow for part of its state. See `ExduraCore query:name:`.
   ///
-  /// Evaluates the named query handler against the workflow's cached
-  /// snapshot (captured at the last safe point). Returns the handler's
-  /// result. Raises an error if no handler or snapshot exists.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// status := client query: "wf-1" name: "getStatus"
-  /// ```
-  query: workflowId :: String name: queryName :: String -> Object =>
-    self currentEngine handleQuery: workflowId name: queryName
+  ///   client query: "order-1" name: "getStatus"   // => "pending"
+  query: workflowId :: String name: queryName :: String -> Dynamic =>
+    self engine query: workflowId name: queryName
 
-  /// Cancel a running workflow.
+  /// Ask a workflow to cancel, or close a suspended one. It answers once the
+  /// request is stored; `handle result` waits until the workflow has cleaned up.
+  /// See `ExduraCore cancel:`. Answers nil.
   ///
-  /// Records a WorkflowCancelled event in the workflow's history,
-  /// sets a cancellation flag that causes the WorkflowContext to raise
-  /// CancellationError at the next safe point, and cancels child workflows
-  /// per their parent-close policy.
-  ///
-  /// Workflows can catch CancellationError with `on:do:` for cleanup.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// client cancel: "wf-1"
-  /// ```
-  cancel: workflowId :: String -> Nil =>
-    self currentEngine cancelWorkflow: workflowId
+  ///   client cancel: "order-1"
+  cancel: workflowId :: String -> Dynamic => self engine cancel: workflowId
 
-  /// List workflow executions matching a filter.
+  /// Replay a suspended workflow, once what stopped it is fixed. See
+  /// `ExduraCore resume:`. Answers nil.
   ///
-  /// Supported filter keys: #status (Symbol), #workflowType (String).
-  /// Pass an empty dictionary to list all executions.
+  ///   client resume: "order-1"
+  resume: workflowId :: String -> Dynamic => self engine resume: workflowId
+
+  /// The records of the executions that match a filter, in the order of their
+  /// ids. A suspended execution is `#running`, and its `suspended` says why.
   ///
-  /// ## Examples
-  /// ```beamtalk
-  /// client list: #{#status => #running}
-  /// client list: #{}   // all executions
-  /// ```
-  list: filter :: Dictionary -> List =>
-    self currentEventStore listExecutions: filter
+  ///   client list: #{#status => #running, #workflowType => "OrderWorkflow"}
+  list: filter :: ExecutionFilter -> List(ExecutionRecord) =>
+    self engine list: filter
 
-  /// Retrieve a workflow execution by ID (used by WorkflowHandle).
+  /// The record of an execution. Raises an `EventStoreError` with reason
+  /// `{#unknownExecution, workflowId}` if there is none.
   ///
-  /// ## Examples
-  /// ```beamtalk
-  /// client getExecution: "wf-1"
-  /// ```
-  getExecution: workflowId :: String -> WorkflowExecution | Nil =>
-    self currentEventStore getExecution: workflowId
+  ///   (client getExecution: "order-1") status   // => #completed
+  getExecution: workflowId :: String -> ExecutionRecord =>
+    self engine getExecution: workflowId
 
-  /// Return the underlying WorkflowEngine (for testing/inspection).
-  engine -> WorkflowEngine => self currentEngine
-
-  /// Return the underlying EventStore (for testing/inspection).
-  eventStore -> EventStore => self currentEventStore
-
-  /// The `WorkflowEngine` to use for this call.
+  /// The engine. Raises an `EventStoreError` with reason `{#engineNotRunning}`
+  /// if it has stopped, or is starting again.
   ///
-  /// Standalone (`connect:`) clients have no supervisor, so nothing ever
-  /// restarts `self.engine` out from under them — the cached reference is
-  /// always current. Supervised (`ExduraWorker`-managed) clients instead
-  /// re-resolve `#workflowEngine` by name (ADR 0079) on every call, so a
-  /// `rest_for_one` restart triggered by an EventStore/WorkflowEngine
-  /// crash is picked up automatically instead of leaving `self.engine`
-  /// pointing at a dead pid.
-  currentEngine -> WorkflowEngine =>
-    self.supervisor match: [
-      nil -> self.engine;
-      _ -> (WorkflowEngine named: #workflowEngine) unwrap
+  ///   client engine
+  engine -> ExduraCore =>
+    (ExduraCore named: self.engineName) match: [
+      Result ok: engine -> engine;
+      Result error: _ -> EventStoreError engineNotRunning
     ]
 
-  /// The `EventStore` to use for this call — see `currentEngine`.
-  currentEventStore -> EventStore =>
-    self.supervisor match: [
-      nil -> self.eventStore;
-      _ -> (EventStore named: #eventStore) unwrap
+  /// The store of the engine, to read histories from. Only the engine may write
+  /// to it.
+  ///
+  ///   client eventStore readEvents: "order-1" fromSeq: 1
+  eventStore -> HistoryStore => self engine store
+
+  /// The HTTP server, or nil if `#http` was not given.
+  ///
+  ///   client httpServer port   // => 4100
+  httpServer -> ExduraHttpServer | Nil =>
+    (self.supervisor which: ExduraHttpServer) match: [
+      Result ok: server :: ExduraHttpServer -> server;
+      _ -> nil
     ]
 
-  /// Return the underlying Supervisor (for testing/lifecycle management).
-  supervisor -> Supervisor | Nil => self.supervisor
-
-  /// Set the supervisor that manages this client's components.
-  ///
-  /// Called by ExduraWorker to attach the supervision tree reference,
-  /// enabling proper cleanup via destroy.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// client setSupervisor: sup
-  /// ```
-  setSupervisor: sup :: Supervisor -> Nil =>
-    self.supervisor := sup
-    nil
-
-  /// Return the optional HTTP client API server (nil unless ExduraWorker
-  /// was started with an `#http` config). Read-only: it's a genuine static
-  /// `ExduraSupervisor` child now, so lifecycle (including shutdown, via
-  /// `destroy`'s `sup stop`) is the supervisor's job, not the client's —
-  /// this accessor exists for inspection (e.g. reading the bound port
-  /// after starting on an ephemeral `0`).
-  httpServer -> ExduraHttpServer | Nil => self.httpServer
-
-  /// Attach the optional HTTP client API server reference for inspection.
-  ///
-  /// Called by ExduraWorker when `#http` config starts one.
-  ///
-  /// ## Examples
-  /// ```beamtalk
-  /// client setHttpServer: http
-  /// ```
-  setHttpServer: http :: ExduraHttpServer -> Nil =>
-    self.httpServer := http
-    nil
-
-  /// Clean up resources (EventStore ETS tables, worker pool, supervisor).
-  ///
-  /// If a supervisor is attached (ExduraWorker-managed), stops it which
-  /// terminates all supervised children — including the HTTP server, if
-  /// one was started. Otherwise cleans up components individually
-  /// (ExduraClient connect:-managed, which never has an HTTP server).
+  /// Stop the engine and the HTTP server. Workflows that have not closed go on
+  /// when an engine is started on the same directory again. No file is deleted.
+  /// Answers nil.
   ///
   ///   client destroy
-  destroy -> Nil =>
-    self.supervisor match: [
-      nil -> nil;
-      // Supervisor-managed: stop supervisor first (terminates all children),
-      // then clean up files. Order matters: destroyWithFiles would crash the
-      // EventStore, triggering a supervisor restart before we stop it.
-      sup -> ^sup stop
-    ]
-    // Non-supervised: clean up components individually
-    (Result tryDo: [self.engine activityPool]) match: [
-      Result ok: p -> Result tryDo: [p destroy];
-      Result error: _ -> nil
-    ]
-    [self.engine stop] on: Error do: [:e | nil]
-    [self.eventStore destroyWithFiles] on: Error do: [:e | nil]
-    [self.eventStore stop] on: Error do: [:e | nil]
+  destroy -> Dynamic =>
+    self.supervisor isAlive ifTrue: [self.supervisor stop]
+    nil
+
+  /// Display as ExduraClient(exdura42Core)
+  printString -> String => "ExduraClient({self.engineName})"

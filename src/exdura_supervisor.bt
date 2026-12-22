@@ -1,85 +1,77 @@
-/// Top-level OTP supervision tree for the Exdura durable workflow engine.
+/// What to serve over HTTP: the port, 4100 if it is not given, and the
+/// `Workflow` classes that a request may start, none if they are not given.
+type HttpApiOptions = #{?#port => Integer, ?#workflows => List(Workflow class)}
+
+/// The options of `ExduraClient connect:` (SPEC.md §8).
+type ConnectOptions = #{
+  ?#dataDir => String,
+  ?#maxConcurrentActivities => Integer,
+  ?#http => HttpApiOptions
+}
+
+/// The top supervisor of Exdura: the engine, and the HTTP API if one is asked
+/// for.
 ///
-/// Five components are supervised children in dependency order:
-///   1. EventStore — durable event persistence
-///   2. ActivityWorkerPool — supervised activity execution
-///   3. WorkflowEngine — workflow orchestration (resolves deps by name)
-///   4. TimerManager — durable timer scheduling (resolves deps by name)
-///   5. ExduraHttpServer — optional HTTP client API (SPEC.md §7.2)
+/// Its children are an `ExduraCore`, which is a supervision tree of its own, and
+/// an `ExduraHttpServer` if the options have `#http`. The two do not fail
+/// together: the HTTP server finds the engine by its name at each request, so
+/// it keeps its port while the engine starts again.
 ///
-/// Uses rest_for_one: if EventStore crashes, everything after it restarts.
-/// If WorkflowEngine crashes, TimerManager and ExduraHttpServer restart too.
-/// `ExduraHttpServer` is always present (bound to nothing is the normal,
-/// cheap default, same as every other still-childless-equivalent resting
-/// state in this tree); `ExduraWorker start:` durably records the
-/// port/workflowClasses config on `EventStore` (`setHttpConfig:`) and
-/// triggers `refreshFromDurableConfig` when `#http` config is given. Because that
-/// config is durable rather than held in a process that a `rest_for_one`
-/// cascade can wipe, ANY restart — cascade or a direct crash of
-/// `ExduraHttpServer` itself — re-reads it and re-binds automatically; see
-/// `ExduraHttpServer>>startListening` for the full mechanism. (An earlier
-/// design routed this through a nested `DynamicSupervisor`
-/// (`ExduraHttpServerSupervisor`) with args passed only once via
-/// `startChild:` — a `rest_for_one` cascade tore down that dynamically-added
-/// child with nothing to re-add it. Replaced once `ExduraHttpServer` could
-/// resolve its own config durably, the same way the other four resolve
-/// their collaborators by name below, instead of needing a second
-/// supervisor layer to route runtime args around the then class-side
-/// `children`'s parameterless, once-evaluated signature.)
-///
-/// All five components are registered under fixed names (ADR 0079) and
-/// resolve each other by name at use-time rather than caching pids — see
-/// `WorkflowEngine>>eventStore`/`activityPool`,
-/// `TimerManager>>engine`/`eventStore`, and `ExduraHttpServer>>initialize`.
-/// This is deliberate: an earlier version wired dependencies once via a
-/// post-start hook (then `class initialize: sup`, now instance-side
-/// `initialize` under ADR 0135), documented as "re-runs on restart
-/// (rest_for_one)" — that claim was wrong, and still is. The hook runs
-/// exactly once per top-level start, in the caller after the initial
-/// `supervise`; OTP-driven restarts start each child directly and never
-/// call it again. A restarted `WorkflowEngine`
-/// came back with a nil `eventStore` and crashed on the next workflow
-/// call. Named lookup sidesteps the problem entirely — nothing needs to
-/// notice a restart happened.
-///
-///   beamtalk run                          // starts via beamtalk.toml
+/// `ExduraClient connect:` starts one for each client. `beamtalk run .` starts
+/// one without options, as beamtalk.toml says, on the data directory "data" and
+/// without HTTP. Several can run on a node, each on its own data directory.
 ///
 /// ## Examples
 /// ```beamtalk
-/// sup := ExduraSupervisor supervise     // or start manually
+/// app := ExduraSupervisor start: #{#dataDir => "data"}
+/// client := ExduraClient for: app
+/// app stop
 /// ```
 typed Supervisor subclass: ExduraSupervisor
 
-  /// rest_for_one: if a child crashes, all children after it restart.
-  strategy -> Symbol => #restForOne
-
-  /// Child specs in dependency order.
+  /// Start an engine on a data directory, "data" if none is given.
   ///
-  /// All five register under fixed names (ADR 0079) so siblings — and
-  /// external consumers like `ExduraClient` — can resolve them fresh after
-  /// a restart instead of holding a pid captured at construction.
-  /// `WorkflowEngine` additionally gets `#supervised => true` in its args:
-  /// unlike EventStore, a nil `activityPool` field is also a legitimate
-  /// standalone state (Phase 0, no-pool mode via `WorkflowEngine
-  /// withStore:`), so it needs an explicit signal to know "nil means look
-  /// it up by name" applies here. `ExduraHttpServer` needs no such args at
-  /// all — a nil `engine`/`store`/`port`/`workflowClasses` always means
-  /// "resolve me" for it (see its own `initialize`/`startListening`), no
-  /// disambiguating flag required.
+  /// Raises an `EventStoreError` with reason `{#directoryInUse, dataDir, holder}`
+  /// if another engine uses the directory, `{#wrongFormat, dataDir, found}` if it
+  /// is not one of v0.3.0, or `{#io, path, posix}` (SPEC.md §10).
   ///
-  /// Only one `ExduraSupervisor` may be alive at a time per node as a
-  /// result of the fixed names; tests that spawn one must run serially
-  /// (`class serial -> Boolean => true`).
-  childSpecs -> List =>
-    storeSpec := EventStore supervisionSpec withName: #eventStore withRestart: #permanent
-    poolSpec := ActivityWorkerPool supervisionSpec
-      withName: #activityWorkerPool
-      withRestart: #permanent
-    engineSpec := (WorkflowEngine supervisionSpec)
-      withName: #workflowEngine
-      withRestart: #permanent
-      withArgs: #{#supervised => true}
-    timerSpec := TimerManager supervisionSpec withName: #timerManager withRestart: #permanent
-    httpSpec := ExduraHttpServer supervisionSpec withName: #exduraHttpServer withRestart: #permanent
+  ///   ExduraSupervisor start: #{#dataDir => "data", #http => #{#port => 4100}}
+  class start: options :: ConnectOptions -> ExduraSupervisor =>
+    dataDir := options at: #dataDir ifAbsent: ["data"]
+    // Another name for each, so that several can run on one node.
+    arguments := options at: #name put: "exdura{System uniqueId}" asAtom
+      |> at: #dataDir put: dataDir
+    forCore :: Dictionary := arguments removeKey: #http
+    ExduraCore argumentsFor: forCore
+    [self spawnWith: arguments] on: Error do: [:e | ExduraCore startFailed: e dataDir: dataDir]
 
-    #(storeSpec, poolSpec, engineSpec, timerSpec, httpSpec)
+  strategy -> SupervisionStrategy => #oneForOne
+
+  childSpecs -> List(SupervisionSpec) =>
+    core := ExduraCore supervisionSpec
+      withName: self engineName
+      withArgs: (ExduraCore argumentsFor: self coreOptions)
+    http :: HttpApiOptions | Nil := self options at: #http ifAbsent: [nil]
+    http isNil ifTrue: [^#(core)]
+    classes := http at: #workflows ifAbsent: [#()]
+    server := ExduraHttpServer supervisionSpec withArgs: #{
+      #port => (http at: #port ifAbsent: [4100]),
+      #engine => self engineName,
+      #workflows => (classes collect: [:aClass | aClass name])
+    }
+    #(core, server)
+
+  /// The name the engine is registered under.
+  ///
+  ///   ExduraCore named: app engineName   // => Result ok: an ExduraCore
+  engineName -> Symbol => "{self name}Core" asAtom
+
+  // --- Private ---
+  // The arguments are nil if `supervise` started this, as `beamtalk run .` does.
+  options -> Dictionary(Symbol, Dynamic) => self args ifNil: [#{}]
+
+  name -> Symbol => self options at: #name ifAbsent: [#exdura]
+
+  coreOptions -> Dictionary(Symbol, Dynamic) =>
+    self options at: #name put: self name
+      |> at: #dataDir put: (self options at: #dataDir ifAbsent: ["data"])

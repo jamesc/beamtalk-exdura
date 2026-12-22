@@ -12,10 +12,9 @@ type CoreOptions = #{
 /// The v0.3.0 engine: one process per execution, with activities in worker
 /// processes (SPEC.md §7).
 ///
-/// It is a supervision tree of its own, apart from `ExduraSupervisor`, which
-/// still runs the v0.2.0 engine and is still what `ExduraClient` uses. The
-/// two share no process, no name and no data directory. Starting this tree
-/// is how a caller chooses the new engine.
+/// It is a supervision tree of its own. `ExduraClient connect:` starts it under
+/// an `ExduraSupervisor`, and is what an application uses. Another supervisor
+/// can have it in its tree too, or `start:` starts it alone.
 ///
 /// When it starts, it reads every history in the data directory, and resumes
 /// the executions that have not closed (SPEC.md §6.2). `start:` does not wait
@@ -55,6 +54,17 @@ typed Supervisor subclass: ExduraCore
   ///
   ///   ExduraCore start: #{#dataDir => "data"}
   class start: options :: CoreOptions -> ExduraCore =>
+    arguments := self argumentsFor: options
+    [self spawnWith: arguments]
+      on: Error
+      do: [:e | self startFailed: e dataDir: (options at: #dataDir)]
+
+  /// The start arguments for these options, for a supervisor that has an engine
+  /// in its tree. Raises the errors of `start:` that need no running engine, and
+  /// changes nothing.
+  ///
+  ///   ExduraCore supervisionSpec withArgs: (ExduraCore argumentsFor: options)
+  class argumentsFor: options :: CoreOptions -> Dictionary(Symbol, Object) =>
     limit := options at: #maxConcurrentActivities ifAbsent: [10]
     ((limit isKindOf: Integer) and: [limit > 0])
       ifFalse: [self error: "#maxConcurrentActivities must be a positive Integer"]
@@ -64,15 +74,18 @@ typed Supervisor subclass: ExduraCore
     dataDir := options at: #dataDir
     // The lock creates the files, once no other engine can.
     HistoryStore check: dataDir
-    arguments := #{
+    #{
       #heartbeatWriteInterval => interval,
       #store => (HistoryStore dataDir: dataDir),
       #limit => limit,
       #name => (options at: #name ifAbsent: [#exduraCore])
     }
-    [self spawnWith: arguments] on: Error do: [:e | self startFailed: e dataDir: dataDir]
 
   /// Raise the error of the part that did not start, if it is one of the store.
+  /// `problem` is what the start of the engine raised, or of a supervisor that
+  /// has it in its tree.
+  ///
+  ///   ExduraCore startFailed: problem dataDir: "data"
   class startFailed: problem :: Error dataDir: dataDir :: String -> Never =>
     (problem details at: #cause ifAbsent: [nil]) match: [
       cause :: EventStoreError -> cause signal;
@@ -266,6 +279,17 @@ typed Supervisor subclass: ExduraCore
       #failed -> self error: "Workflow failed: {record error}";
       #cancelled -> self error: "Workflow cancelled: {workflowId}";
       #running -> self error: "Workflow {workflowId} is still running"
+    ]
+
+  /// The store of this engine, to read histories from. Only the engine may write
+  /// to it. Raises an `EventStoreError` with reason `{#engineNotRunning}` if the
+  /// engine has stopped.
+  ///
+  ///   core store readEvents: "order-123" fromSeq: 1
+  store -> HistoryStore =>
+    (Result tryDo: [self args at: #store]) match: [
+      Result ok: store -> store;
+      Result error: _ -> EventStoreError engineNotRunning
     ]
 
   /// The registry of this engine. Raises an `EventStoreError` with reason
