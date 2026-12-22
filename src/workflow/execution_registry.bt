@@ -5,8 +5,15 @@
 /// execution died or suspended it.
 type Admission = #first | #again | #refused
 
-/// What `list:` selects by. An absent key matches every execution.
-type ExecutionFilter = #{?#status => ExecutionStatus, ?#workflowType => String}
+/// What `list:` selects. An absent `#status` or `#workflowType` matches every
+/// execution. `#limit` is the most records to answer, and `#after` an id: the
+/// answer begins with the next one.
+type ExecutionFilter = #{
+  ?#status => ExecutionStatus,
+  ?#workflowType => String,
+  ?#limit => Integer,
+  ?#after => String
+}
 
 /// Maps workflow ids to execution processes, and holds the execution records
 /// (SPEC.md §5.3, §7).
@@ -225,19 +232,31 @@ typed Server subclass: ExecutionRegistry
     self closeSuspended: (entry withCanceller: self deferReply)
     true
 
-  /// The records that match a filter, in the order of their ids. A suspended
-  /// execution is `#running`.
+  /// The records that match a filter, in the order of their ids, compared
+  /// without regard to case. A suspended execution is `#running`.
+  ///
+  /// The id in `#after` need not have an execution. Raises an `EventStoreError`
+  /// with reason `{#invalidWorkflowId, id}` if it is no id, or
+  /// `{#invalidLimit, limit}` if `#limit` is not an Integer of 1 or more.
   ///
   ///   registry list: #{#status => #running, #workflowType => "OrderWorkflow"}
   list: filter :: ExecutionFilter -> List(ExecutionRecord) =>
+    limit := filter at: #limit ifAbsent: [nil]
+    limit ifNotNil: [self requireLimit: limit]
+    after := filter at: #after ifAbsent: [nil]
+    // No key is empty, so every key comes after "".
+    last := after isNil ifTrue: [""] ifFalse: [WorkflowId caseKey: (WorkflowId requireAnyId: after)]
     status := filter at: #status ifAbsent: [nil]
     workflowType := filter at: #workflowType ifAbsent: [nil]
-    records := self.entries values collect: [:entry | entry record]
-    records select: [:record |
-      (status isNil or: [record status =:= status])
-        and: [workflowType isNil or: [record workflowType =:= workflowType]]
+    keys := self.entries keys select: [:key |
+      record := (self.entries at: key) record
+      key > last and: [
+        (status isNil or: [record status =:= status])
+          and: [workflowType isNil or: [record workflowType =:= workflowType]]
+      ]
     ]
-      |> sort: [:a :b | a workflowId <= b workflowId]
+    page := limit isNil ifTrue: [keys sort] ifFalse: [keys sort take: limit]
+    page collect: [:key | (self.entries at: key) record]
 
   /// The record of an execution. Raises an `EventStoreError` if there is
   /// none.
@@ -688,6 +707,14 @@ typed Server subclass: ExecutionRegistry
     waiter caller replyError: (self
       errorFrom: [WaitTimeoutError signal: "Timed out waiting for workflow {workflowId} to close"]
     )
+    nil
+
+  requireLimit: limit :: Object -> Nil =>
+    ((limit isKindOf: Integer) and: [limit >= 1]) ifFalse: [
+      EventStoreError
+        signal: "Invalid #limit {limit printString}: use an Integer of 1 or more"
+        reason: {#invalidLimit, limit}
+    ]
     nil
 
   entryFor: record :: ExecutionRecord -> RegistryEntry =>

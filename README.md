@@ -174,13 +174,35 @@ curl localhost:4100/api/v1/workflows/double-1
 | Request | Does |
 |---|---|
 | `POST /api/v1/workflows` | start |
-| `GET /api/v1/workflows` | list (`?status=`, `?workflowType=`) |
+| `GET /api/v1/workflows` | list, 100 at a time (`?status=`, `?workflowType=`, `?limit=`, `?after=`; see below) |
 | `GET /api/v1/workflows/:id` | status |
 | `GET /api/v1/workflows/:id/history` | event history |
 | `POST /api/v1/workflows/:id/signal/:name` | signal; the body is the payload |
 | `GET /api/v1/workflows/:id/query/:name` | query |
 | `POST /api/v1/workflows/:id/cancel` | ask a workflow to cancel. The answer is `{"status": "cancelRequested"}`, as its cleanup may still run |
 | `POST /api/v1/workflows/:id/resume` | replay a suspended workflow with the current code |
+
+The list route answers at most 100 workflows, in the order of their ids without regard to case.
+`?limit=` changes that, up to 1000. If there are more, the answer has `next`. Send it as `?after=`,
+with the same filters, to get the next page:
+
+```bash
+curl 'localhost:4100/api/v1/workflows?status=completed&limit=2'
+# {"workflows": [...], "next": "b3JkZXItMg"}
+curl 'localhost:4100/api/v1/workflows?status=completed&limit=2&after=b3JkZXItMg'
+```
+
+- An answer without `next` is the last page. Go by that and not by the number of workflows: a page
+  may have fewer than the limit and still have a `next`.
+- Do not take a cursor apart or make your own. What it looks like may change.
+- Workflows may start, finish and change while you go through the pages. One that is there all the
+  time, and matches the filters all the time, is answered exactly once. One that starts, or begins or
+  stops matching meanwhile, is answered once or not at all. Each page shows its workflows as they are
+  when it is answered.
+- The walk ends. Only new workflows with later ids can make it longer.
+
+In Beamtalk, `client list:` answers all of them unless you give a `#limit`. `#after` is then the id of
+the last record that you have: `client list: #{#limit => 100, #after => "order-2"}`.
 
 A result, an argument or a payload that JSON has no form for, such as a tuple, is written as the
 text that it prints as. Read it in Beamtalk if you need the exact value. The arguments of a
@@ -191,7 +213,7 @@ An error is `{"error": "..."}` with one of these codes:
 
 | Code | Reason |
 |---|---|
-| 400 | the body, the path, the workflow id or the `?status=` is not valid |
+| 400 | the body, the path, the workflow id, or the `?status=`, `?limit=` or `?after=` is not valid |
 | 404 | there is no such workflow or query |
 | 409 | the state does not allow it: the id is taken, the workflow is closed, suspended, or (for `resume`) not suspended, or a closed workflow has no query state any more |
 | 503 | the engine is starting again; nothing was done, so send the request again |
