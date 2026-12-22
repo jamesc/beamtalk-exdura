@@ -371,14 +371,15 @@ typed TestCase subclass: HeartbeatTest
     self assert: (self engine attemptsOf: "cleanup") equals: 1
 
   // A signal that comes while the activity stops is delivered by the next
-  // step, live as on a replay.
+  // step, live as on a replay. Its handler raises here, which shows where it
+  // ran: in the sleep, which then records nothing.
   testTheStepRaisesOnlyOnceTheActivityHasEnded -> Nil =>
     self engine
       run: "wf-1"
-      steps: #((self drive: #{#heartbeatTimeout => 60000}), {#signal, "go", #infinity})
+      steps: #({#on, "go", #seen}, (self drive: #{#heartbeatTimeout => 60000}), {#sleep, 1})
     self awaitAttempt: 1 of: "a"
     self cancel
-    self engine core signal: "wf-1" name: "go" payload: 1
+    self engine core signal: "wf-1" name: "go" payload: #bad
     // Neither the cancel request nor the signal has reached the body.
     self
       assert: (self typesOf: "wf-1")
