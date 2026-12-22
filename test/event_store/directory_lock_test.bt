@@ -12,12 +12,14 @@ typed TestCase subclass: DirectoryLockTest
     Ets new: self.table type: #set
     self
 
-  /// Stop every lock that a test has started and not stopped.
+  /// Stop every lock and node that a test has started and not stopped.
   tearDown -> Nil =>
     locks := Ets named: self.table
     locks keys do: [:key |
-      lock :: DirectoryLock := locks at: key
-      lock stop
+      (locks at: key) match: [
+        lock :: DirectoryLock -> lock stop;
+        peer -> PeerNode stop: peer
+      ]
     ]
     locks delete
     nil
@@ -109,6 +111,52 @@ typed TestCase subclass: DirectoryLockTest
     self assert: (DirectoryLock holderOf: self.dir) equals: {#held, "engine 3"}
     self assert: self names equals: #("3")
 
+  // === Many OS processes ===
+
+  // A peer that has the directory is killed, and the others try again at once.
+  testOneOfManyProcessesGetsADirectory -> Nil =>
+    peers := self startPeers: 4
+    (1 to: 10) do: [:round |
+      outcomes := self on: peers call: #class_take:as: args: [:n | #(self.dir, "{round}-{n}")]
+      won := (1 to: 4) asList select: [:n | (outcomes at: n) =:= #won]
+      self assert: won size equals: 1
+      winner := won first
+      self assert: (DirectoryLock holderOf: self.dir) equals: {#held, "{round}-{winner}"}
+      OS run: "kill -9 {PeerNode osPidOf: (peers at: winner)}"
+      peers := peers
+        collect: [:peer | peer =:= (peers at: winner) ifTrue: [self startPeer] ifFalse: [peer]]
+    ]
+
+  testNoTwoProcessesHaveADirectoryAtOnce -> Nil =>
+    peers := self startPeers: 4
+    marker := self.dir ++ "/marker"
+    outcomes := self on: peers call: #class_race:marker:times: args: [:_ | #(self.dir, marker, 150)]
+    outcomes do: [:outcome :: Tuple |
+      {won :: Integer, clashes} := outcome
+      self assert: won > 0
+      self assert: clashes equals: 0
+    ]
+    self assert: (DirectoryLock holderOf: self.dir) equals: nil
+
+  startPeer -> Pid =>
+    peer := PeerNode start
+    (Ets named: self.table) at: System uniqueId put: peer
+    peer
+
+  startPeers: count :: Integer -> List(Pid) =>
+    Parallel all: ((1 to: count) asList collect: [:_ | [self startPeer]])
+      |> collect: [:started | started unwrap]
+
+  /// What each peer answers. They all do it at the same time. `block` answers the
+  /// arguments for a peer's number.
+  on: peers :: List(Pid)
+      call: selector :: Symbol
+      args: block :: Block(Integer, List) -> List(Dynamic) =>
+    calls := (1 to: peers size) asList collect: [:n |
+      [PeerNode on: (peers at: n) run: {#'bt@peer_locks', selector, #(nil) ++ (block value: n)}]
+    ]
+    (Parallel all: calls timeout: 60000) collect: [:done | done unwrap]
+
   // === After the end of a holder ===
   testTheNextOneGetsItAtOnce -> Nil =>
     (1 to: 20) do: [:n |
@@ -143,12 +191,39 @@ typed TestCase subclass: DirectoryLockTest
     self assert: (refusal printString includesSubstring: "another engine, which does not answer")
     self assert: self.dir isHeldBy: "first"
 
+  // Anybody who may write to the directory can have sent it.
+  testWhatAHolderSaysIsChecked -> Nil =>
+    long := "x" repeat: 5000
+    #(
+      {"engine é", "engine é"},
+      {"line\nanother", nil},
+      {(Binary fromBytes: #(27)) asStringUnchecked ++ "[31mred", nil},
+      {"", nil},
+      {long, long take: DirectoryLock longestHolder}
+    )
+      do: [:each |
+        {sent, shown} := each
+        lock := self start: sent
+        self assert: (DirectoryLock holderOf: self.dir) equals: {#held, shown}
+        lock stop
+      ]
+    self assert: (DirectoryLock holderFrom: (Binary fromBytes: #(255, 254))) equals: nil
+
   // === Failures ===
   testADirectoryThatCannotHaveALock -> Nil =>
     (File mkdirAll: self.dir) unwrap
     (File writeAll: self.dir ++ "/lock" contents: "") unwrap
     refusal := self refusalOf: [self start: "first"]
     self assert: refusal notNil
+
+  testAFailureLeavesNothingInTheTemporaryDirectory -> Nil =>
+    part := "directory-with-a-long-name-"
+    long := "{self.dir}/{part}{part}{part}/{part}{part}{part}"
+    before := self linksInTemp
+    failed := Result
+      tryDo: [DirectoryLock withAddressOf: "1" in: long do: [:_ | self error: "a failure"]]
+    self assert: failed isError
+    self assert: self linksInTemp equals: before
 
   // === Reloads ===
   testAReloadDoesNotGiveItUp -> Nil =>
