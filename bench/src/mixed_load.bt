@@ -1,0 +1,185 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A steady load of different workflows for some time, while execution
+/// processes and parts of the engine are killed.
+///
+/// Every workflow must end with the right result. A request that an engine
+/// without one of its parts refuses is sent again. The rows show what the node
+/// uses, to see whether anything grows with time and not only with the number of
+/// histories that are kept.
+///
+/// ## Examples
+/// ```
+/// beamtalk run --optimize LoadTest main: mixed <dir> 30 60 20
+/// ```
+typed Object subclass: MixedLoad
+
+  /// `{rows, seconds, rate}`: start `rate` workflows per second, and print `rows` rows,
+  /// one every `seconds`.
+  class runIn: dir :: String with: numbers :: List(Integer) -> Nil =>
+    #[rows, seconds, rate] := numbers asArray
+    client := LoadTest connect: dir
+    self printRow: 0 in: dir
+    ended := (Time monotonic: #millisecond) + (rows * seconds * 1000)
+    clients := 40
+    // Each client starts one every `gap` milliseconds.
+    gap := clients * 1000 div: rate
+    blocks :: List(Block) := (1 to: clients) asList
+      collect: [:number :: Integer | [self load: client from: number every: gap until: ended]]
+    others :: List(Block) := #(
+      [self killIn: client until: ended],
+      [self watchIn: dir rows: rows every: seconds]
+    )
+    counts := (Parallel all: blocks ++ others) collect: [:result | result unwrap]
+    started := (counts take: clients)
+      inject: 0
+      into: [:sum :: Integer :each :: Integer | sum + each]
+    // Nothing is left to do, and garbage is gone.
+    Timer sleep: 5000
+    NodeFigures collect
+    Timer sleep: 1000
+    self printRow: "after" in: dir
+    records := client list: #{}
+    open := records reject: [:record | record isClosed]
+    suspended := records reject: [:record | record suspended isNil]
+    LoadTest print: "# {started} workflows, {records size} executions with their children; still open: {open size}, suspended: {suspended size}; kills: {counts at: clients + 1}"
+    open isEmpty ifFalse: [self error: "Some workflows did not end"]
+    began := LoadTest now
+    client list: #{#status => #running}
+    LoadTest print: "# list: takes {LoadFigures ms: LoadTest now - began} ms"
+    client destroy
+    nil
+
+  /// Run one workflow after another, and answer how many.
+  class load: client :: ExduraClient
+      from: number :: Integer
+      every: gap :: Integer
+      until: ended :: Integer -> Integer =>
+    Timer sleep: (gap * number div: 40)
+    count := 0
+    due := Time monotonic: #millisecond
+    [(Time monotonic: #millisecond) < ended] whileTrue: [
+      self run: "mixed-{number}-{count}" kind: (number + count) % 6 with: client
+      count := count + 1
+      due := due + gap
+      left := due - (Time monotonic: #millisecond)
+      left > 0 ifTrue: [Timer sleep: left]
+    ]
+    count
+
+  class run: id :: String kind: kind :: Integer with: client :: ExduraClient -> Nil =>
+    {job, expected} := kind match: [
+      0 -> {{#steps, 1}, 1};
+      1 -> {{#steps, 5}, 5};
+      2 -> {{#nap, 100}, 100};
+      3 -> {{#parent, 2}, 2};
+      4 -> {{#runs, 2}, 0};
+      _ -> {#wait, id}
+    ]
+    self retry: [LoadTest start: id job: job with: client] unless: #executionExists
+    job =:= #wait
+      ifTrue: [self retry: [client signal: id name: "go" payload: id] unless: #notRunning]
+    result := self retry: [(WorkflowHandle for: id client: client) result] unless: #none
+    result =:= expected ifFalse: [self failed: "{id} answered {result}"]
+    nil
+
+  /// Evaluate `request` until it is not refused for the state of the engine.
+  /// `done` is the reason that says that an earlier try did it. Fails after two
+  /// minutes.
+  class retry: request :: Block(Object) unless: done :: Symbol -> Object =>
+    ended := (Time monotonic: #millisecond) + 120000
+    [(Time monotonic: #millisecond) < ended] whileTrue: [
+      (Result tryDo: request) match: [
+        Result ok: answer -> ^answer;
+        Result error: e -> [
+          (self reasonOf: e) match: [
+            {#engineNotRunning} -> Timer sleep: 20;
+            {#outcomeUnknown, _} -> Timer sleep: 20;
+            {known, _} when: [known =:= done] -> ^nil;
+            other -> self failed: "{other}"
+          ]
+        ] value
+      ]
+    ]
+    self failed: "The engine did not come back within 2 minutes"
+
+  class reasonOf: e :: Exception -> Object =>
+    e match: [
+      known :: EventStoreError -> known reason;
+      other -> {other message}
+    ]
+
+  /// Kill a random execution's process each second, and a part of the engine
+  /// each minute. Answers how many of each.
+  class killIn: client :: ExduraClient until: ended :: Integer -> Tuple =>
+    parts := #("Pool", "Registry", "Tasks", "Executions", "Lock", "Stopper")
+    executions := 0
+    engines := 0
+    second := 0
+    [(Time monotonic: #millisecond) < ended] whileTrue: [
+      Timer sleep: 1000
+      second := second + 1
+      second % 60 =:= 15
+        ifTrue: [
+          name := "{client supervisor name}{parts at: engines % 6 + 1}" asAtom
+          engines := engines + 1
+          self killNamed: name
+        ]
+        ifFalse: [
+          (self randomProcessIn: client) match: [
+            process :: ExecutionProcess -> [
+              process kill
+              executions := executions + 1
+            ] value;
+            _ -> nil
+          ]
+        ]
+    ]
+    {executions, engines}
+
+  class killNamed: name :: Symbol -> Nil =>
+    (NodeFigures processNamed: name) match: [
+      pid :: Pid -> pid kill;
+      _ -> LoadTest print: "# no process {name}"
+    ]
+    nil
+
+  class randomProcessIn: client :: ExduraClient -> ExecutionProcess | Nil =>
+    (Result tryDo: [
+      supervisor := (ExecutionSupervisor named: "{client supervisor name}Executions" asAtom) unwrap
+      children := supervisor children
+      children isEmpty ifTrue: [nil] ifFalse: [children at: (Random nextInteger: children size)]
+    ]
+    ) valueOr: nil
+
+  /// Print a row every `seconds`.
+  class watchIn: dir :: String rows: rows :: Integer every: seconds :: Integer -> Nil =>
+    1
+      to: rows
+      do: [:number |
+        Timer sleep: seconds * 1000
+        self printRow: number * seconds in: dir
+      ]
+
+  /// Print a failure when it happens, and raise it for the end.
+  class failed: text :: String -> Never =>
+    LoadTest print: "# FAILED: {text}"
+    self error: text
+
+  class printRow: label :: Object in: dir :: String -> Nil =>
+    path := "{dir}/data/events"
+    histories := (File listDirectory: path) match: [
+      Result ok: names -> names size;
+      _ -> 0
+    ]
+    LoadTest row: #(
+      label,
+      histories,
+      (NodeFigures erlangBytes div: 1048576),
+      (NodeFigures residentKib div: 1024),
+      NodeFigures processes,
+      NodeFigures openFiles,
+      (NodeFigures kibOf: "{dir}/data") div: 1024,
+      LoadFigures fixed: NodeFigures cpuMs / 1000
+    )

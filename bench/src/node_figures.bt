@@ -1,0 +1,49 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// What this node uses of the machine. Needs Linux.
+///
+/// ## Examples
+/// ```beamtalk
+/// NodeFigures openFiles   // => 31
+/// ```
+typed Object subclass: NodeFigures
+
+  /// The memory of the OS process, in KiB.
+  class residentKib -> Integer =>
+    line := (self read: "/proc/self/status") lines detect: [:each | each startsWith: "VmRSS:"]
+    (line words at: 2) asInteger
+
+  /// The memory that the Erlang runtime has given out, in bytes.
+  class erlangBytes -> Integer =>
+    bytes :: Integer := (Erlang erlang) memory: #total
+    bytes
+
+  /// The CPU time of the OS process so far, in milliseconds.
+  class cpuMs -> Integer =>
+    fields := (self read: "/proc/self/stat") words
+    // In hundredths of a second.
+    ((fields at: 14) asInteger + (fields at: 15) asInteger) * 10
+
+  class openFiles -> Integer =>
+    (File listDirectory: "/proc/self/fd") unwrap size
+
+  /// The process with this registered name, or `undefined`.
+  class processNamed: name :: Symbol -> Object => (Erlang erlang) whereis: name
+
+  class processes -> Integer =>
+    pids :: List := (Erlang erlang) processes
+    pids size
+
+  /// The space that a directory takes, in KiB.
+  class kibOf: path :: String -> Integer =>
+    ((OS run: "du -sk '{path}' | cut -f1" timeout: 600000) trim) asInteger
+
+  /// Collect the garbage of every process, so that what is left is in use.
+  class collect -> Nil =>
+    pids :: List := (Erlang erlang) processes
+    pids do: [:pid :: Pid | (Erlang erlang) garbage_collect: pid]
+    nil
+
+  class read: path :: String -> String =>
+    ((File readBinary: path) unwrap) asString unwrap

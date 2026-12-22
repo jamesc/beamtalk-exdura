@@ -1,5 +1,7 @@
 # Build outputs
 /_build/
+/bench/_build/
+/bench/_data/
 *.beam
 *.core
 

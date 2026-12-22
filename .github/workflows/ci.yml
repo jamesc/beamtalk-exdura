@@ -48,11 +48,43 @@ jobs:
       - name: Test
         run: beamtalk test --warnings-as-errors
 
-  # The check that main requires. It passes if every version did.
+  # Runs the load test in small, to see that it still works. It checks results,
+  # and no times.
+  bench:
+    name: Load test, in small
+    runs-on: ubuntu-latest
+    # It takes about 5 minutes. A load test that hangs is a failure.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Erlang/OTP
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: '28'
+
+      - name: Install beamtalk
+        run: |
+          curl -fsSL https://beamtalk.dev/install.sh | sudo sh -s -- --edge --prefix /usr/local
+          beamtalk --version
+
+      - name: Format check
+        working-directory: bench
+        run: beamtalk fmt-check
+
+      - name: Lint
+        working-directory: bench
+        run: beamtalk lint --warnings-as-errors
+        continue-on-error: true
+
+      - name: Load test
+        run: bench/run.sh tiny
+
+  # The check that main requires. It passes if every version did, and the load test.
   ci:
-    needs: test
+    needs: [test, bench]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: All versions passed
-        run: test "${{ needs.test.result }}" = success
+      - name: All jobs passed
+        run: test "${{ needs.test.result }} ${{ needs.bench.result }}" = "success success"
