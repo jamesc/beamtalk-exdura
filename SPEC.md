@@ -877,10 +877,15 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   appears between the last look and the rename, two system calls apart, is replaced with what
   it holds.
 - **Staging files.** A new file is written as `<name>.etf.<n>.new`, `<name>.cancelled.<n>.new`
-  or `<name>.etf.torn.<n>.new`, where `<n>` differs each time, so a late write of a dead
-  process never touches the staging file of another. A rename or delete that a dead process
-  asked for is waited for first. Node start deletes all staging files that are left. The
-  process that follows one that died deletes those of its own execution.
+  or `<name>.etf.torn.<n>.new` in the directory `events/staging/`, and then renamed into
+  `events/`. `<n>` differs each time, so a late write of a dead process never touches the staging
+  file of another. Only `events/` is fsynced after the rename: a staging file that a power loss
+  brings back is one that a crash left. `events/staging/` is inside `events/` so that both are on
+  one file system, without which there is no atomic rename. A rename or delete that a dead process
+  asked for is waited for first. Node start deletes all staging files that are left, also
+  those that earlier builds wrote to `events/` itself. The process that follows one that died
+  deletes those of its own execution. It lists only `events/staging/`, so that takes no longer
+  with many histories.
 - **Permissions.** New files can be read and written by their owner only (`0600`). A file that
   replaces another keeps the mode of the old one. If the file system refuses to set a mode, the
   engine logs a warning and goes on.

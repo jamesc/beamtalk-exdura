@@ -26,14 +26,16 @@
 /// - `FORMAT`: `exdura-3`, written before any event file.
 /// - `events/<id>.etf`: the history of the current run: the header of
 ///   `FileIdentity`, and then `EventFrame`s.
-/// - `events/<id>.etf.<n>.new`: a new file for the history, until it is
+/// - `events/staging/<id>.etf.<n>.new`: a new file for the history, until it is
 ///   renamed over the old one. `<n>` is another number each time, so a late
-///   write or open never touches the file of another process.
+///   write or open never touches the file of another process. The directory only
+///   holds what is being written or was left by a crash, so it is quick to list.
+///   It is inside `events/` to be on the same file system, whatever that is.
 /// - `events/<id>.etf.torn`: bytes `takeOver:` cut from the history. It adds
 ///   to those that are there.
 /// - `events/<id>.cancelled`: the record of an execution that was cancelled
 ///   although its history could not be appended to (§6.3). It is written
-///   through `events/<id>.cancelled.<n>.new`.
+///   through `events/staging/<id>.cancelled.<n>.new`.
 ///
 /// An operation that fails raises an `EventStoreError`. An append that
 /// raised may or may not have reached the file, and may have left a torn
@@ -64,7 +66,7 @@ typed Value subclass: HistoryStore
   class openAt: dataDir :: String -> HistoryStore =>
     self check: dataDir
     formatPath := "{dataDir}/FORMAT"
-    DurableFile makeDirectory: "{dataDir}/events"
+    DurableFile makeDirectory: "{dataDir}/events/staging"
     (self formatIn: formatPath) isNil
       ifTrue: [DurableFile replace: formatPath contents: self format staging: "{formatPath}.tmp"]
     self dataDir: dataDir
@@ -331,17 +333,19 @@ typed Value subclass: HistoryStore
 
   /// Delete the staging files that earlier processes of this execution left
   /// when they were killed. Its next process may call this once it runs, because
-  /// the names cannot be those of another execution. It lists the whole
-  /// directory. One that cannot be deleted stays.
+  /// the names cannot be those of another execution. One that cannot be deleted
+  /// stays.
   ///
   ///   store deleteLeftoversOf: "wf-1"   // => #("wf-1.etf.7.new")
   deleteLeftoversOf: workflowId :: String -> List(String) =>
     DurableFile settle
     id := workflowId replaceAll: "." with: "\\."
     pattern := "\\A{id}\\.(etf|etf\\.torn|cancelled)\\.[0-9]+\\.new\\z"
-    self deleteAll: ((DurableFile namesIn: self eventsDir)
-      select: [:name | name matchesRegex: pattern]
-    )
+    self
+      deleteAll: ((DurableFile namesIn: self stagingDir)
+        select: [:name | name matchesRegex: pattern]
+      )
+      in: self stagingDir
 
   /// Delete a history file that holds no part of a frame, as `takeOver:` leaves it when
   /// the first append of an execution was cut short. Answers whether it did.
@@ -358,7 +362,7 @@ typed Value subclass: HistoryStore
 
   /// Delete the files a crash left behind before their rename. Answers their
   /// names. One that cannot be deleted is logged and stays, and does not keep
-  /// the others.
+  /// the others. It looks in `events/` too, where earlier builds had them.
   ///
   /// Only call it while no execution has a running process, because the file
   /// may be one that a process is about to rename.
@@ -366,19 +370,22 @@ typed Value subclass: HistoryStore
   ///   store deleteLeftovers   // => #("wf-1.etf.7.new")
   deleteLeftovers -> List(String) =>
     DurableFile settle
-    leftovers := (DurableFile namesIn: self eventsDir) select: [:name |
+    (self deleteLeftoversIn: self stagingDir) ++ (self deleteLeftoversIn: self eventsDir)
+
+  deleteLeftoversIn: directory :: String -> List(String) =>
+    leftovers := (DurableFile namesIn: directory) select: [:name |
       // Builds before v0.3.0 staged markers in `.cancelled.tmp`.
       (name endsWith: ".cancelled.tmp") or: [
         (name endsWith: ".new")
           and: [(name includesSubstring: ".etf.") or: [name includesSubstring: ".cancelled."]]
       ]
     ]
-    self deleteAll: leftovers
+    self deleteAll: leftovers in: directory
 
   /// Delete these files, and answer the names of those that are gone.
-  deleteAll: names :: List(String) -> List(String) =>
+  deleteAll: names :: List(String) in: directory :: String -> List(String) =>
     names select: [:name |
-      (Result tryDo: [DurableFile delete: "{self eventsDir}/{name}"]) match: [
+      (Result tryDo: [DurableFile delete: "{directory}/{name}"]) match: [
         Result ok: _ -> true;
         Result error: e -> [
           Logger warning: "exdura: kept the leftover {name}: {e message}" metadata: #{#file => name}
@@ -507,6 +514,8 @@ typed Value subclass: HistoryStore
   // --- Private ---
   eventsDir -> String => "{self.dataDir}/events"
 
+  stagingDir -> String => "{self eventsDir}/staging"
+
   /// Every path is built here, from an id that passed the id rules, so none
   /// can leave the events directory.
   historyPath: workflowId :: String -> String =>
@@ -516,7 +525,8 @@ typed Value subclass: HistoryStore
     "{self eventsDir}/{WorkflowId requireAnyId: workflowId}.cancelled"
 
   /// The file that is renamed over `path`, another one each time.
-  stagingFor: path :: String -> String => "{path}.{System uniqueId}.new"
+  stagingFor: path :: String -> String =>
+    "{self stagingDir}/{path drop: self eventsDir size + 1}.{System uniqueId}.new"
 
   stamp: events :: List(ExduraEvent) after: lastEventId :: Integer -> List(ExduraEvent) =>
     now := Time nowMs

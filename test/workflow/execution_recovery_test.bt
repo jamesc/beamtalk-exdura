@@ -442,11 +442,13 @@ typed TestCase subclass: ExecutionRecoveryTest
     (File writeBinary: (self path: "a.etf.new") contents: <<1>>) unwrap
     self block: "b.etf.new"
     (File writeBinary: (self path: "c.cancelled.new") contents: <<1>>) unwrap
+    (File writeBinary: (self path: "staging/d.etf.7.new") contents: <<1>>) unwrap
     self given: "wf-1" steps: #({#sleep, 1}) after: #()
     self engine restart
     self assert: (self resultOf: "wf-1") equals: #(nil)
     self deny: (File exists: (self path: "a.etf.new"))
     self deny: (File exists: (self path: "c.cancelled.new"))
+    self deny: (File exists: (self path: "staging/d.etf.7.new"))
 
   // The next run cannot be written.
   testASwapThatCannotBeFinishedSuspends -> Nil =>
