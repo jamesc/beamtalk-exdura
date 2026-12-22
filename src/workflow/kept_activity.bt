@@ -1,0 +1,56 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The activity of a workflow body that was lost to a reload. The activity runs
+/// on while the body is replaced, until the new body is in the same step.
+///
+/// `reports` is what waits until then: how the attempt ended, and what is due,
+/// each `{selector, arguments}` of an `ExecutionProcess`. Its start and its
+/// heartbeats are noted in `step` at once.
+///
+/// ## Examples
+/// ```beamtalk
+/// kept := KeptActivity step: aStep reports: #()
+/// kept isAbout: aToken   // => true
+/// ```
+typed Value subclass: KeptActivity
+  field: step :: ActivityStep
+  field: reports :: List(Tuple) = #()
+
+  /// Whether `token` names the attempt.
+  ///
+  ///   kept isAbout: token
+  isAbout: token :: Object -> Boolean => self.step token =:= token
+
+  /// Whether the attempt has reported its outcome. Its process then ends, which
+  /// says nothing more.
+  ///
+  ///   kept hasEnded   // => false
+  hasEnded -> Boolean =>
+    self.reports anySatisfy: [:report :: Tuple |
+      {selector, _args} := report
+      #(
+        #activityCompleted:result:, #activityFailed:error:errorClass:,
+        #activityLostCode:error:errorClass:
+      ) includes: selector
+    ]
+
+  /// This activity with one more report.
+  ///
+  /// It replaces an earlier one of its kind, in the same place, so that a
+  /// heartbeating activity does not fill the list.
+  ///
+  ///   kept report: #flushDue: with: #(token)
+  report: selector :: Symbol with: args :: List -> KeptActivity =>
+    report := {selector, args}
+    known := false
+    reports := self.reports collect: [:each :: Tuple |
+      {earlier, _args} := each
+      earlier =:= selector
+        ifTrue: [
+          known := true
+          report
+        ]
+        ifFalse: [each]
+    ]
+    self withReports: (known ifTrue: [reports] ifFalse: [reports add: report])

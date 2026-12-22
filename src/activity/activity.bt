@@ -57,6 +57,14 @@
 /// These messages are for the process that runs the activity. In any other
 /// process, one that the activity starts included, they raise an
 /// `ActivityContextError`. So they do in an activity of the v0.2.0 engine.
+///
+/// ## Reloading
+///
+/// A running activity of `ExduraCore` goes on through one reload of its class.
+/// The second kills it, because the runtime keeps two versions of a class. That
+/// is not a failure: the attempt runs again with the new code, under the same
+/// number and without using a retry, and can read the last details it sent.
+/// Reloading the workflow's class does not affect the activity.
 typed Object subclass: Activity
 
   /// Say that this attempt is alive, which starts its `#heartbeatTimeout`

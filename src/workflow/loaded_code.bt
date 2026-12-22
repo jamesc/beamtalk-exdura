@@ -1,0 +1,58 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Tells whether a process or a block may have lost its code to a reload.
+///
+/// The runtime keeps two versions of a class's code. Loading a third purges
+/// the oldest: every process that still runs it is killed, and every block
+/// made by it raises `badfun` when it is evaluated. A killed process does not
+/// say why it was killed. But the version it ran must have been replaced
+/// before it could be purged, so a purge always comes after a load that the
+/// process lived through.
+///
+/// So the engine notes a `mark` before it starts an attempt or a body. If the
+/// attempt or the body is killed after the mark moved, a purge is taken to be
+/// the cause. This cannot miss the purge of a class. It can take another kill
+/// for one, if a class happened to be loaded meanwhile. What is then run again
+/// starts with a new mark, so that happens at most once per move of the mark.
+///
+/// Native Erlang modules do not move the mark.
+///
+/// ## Examples
+/// ```beamtalk
+/// mark := LoadedCode mark
+/// LoadedCode movedSince: mark   // => false
+/// ```
+typed Object subclass: LoadedCode
+
+  /// A value that changes with every load of a class.
+  ///
+  /// The standard library has nothing for this. A `ClassLoaded` announcement
+  /// is delivered asynchronously, so it could come after the kill. This is the
+  /// generation with which the runtime tags what it derives from the loaded
+  /// classes. It moves before a load is over. The function is internal to the
+  /// runtime; `LoadedCodeTest` fails if it goes away or stops moving.
+  ///
+  ///   LoadedCode mark   // => -861
+  class mark -> Integer =>
+    // The runtime's own modules have no types here. A public method of the
+    // standard library would (BT-6755).
+    @expect type
+    (Erlang beamtalk_class_derived_cache) generation
+
+  /// Whether a class was loaded since `mark` was taken.
+  ///
+  ///   LoadedCode movedSince: mark
+  class movedSince: mark :: Integer | Nil -> Boolean => mark =/= self mark
+
+  /// Whether `problem` was raised because the code of a block is gone.
+  ///
+  ///   LoadedCode isMissingFor: (Result tryDo: [aBlock value]) error
+  class isMissingFor: problem :: Exception -> Boolean =>
+    problem match: [
+      error :: RuntimeError -> error reason match: [
+        {#badfun, _ :: Block} -> true;
+        _ -> false
+      ];
+      _ -> false
+    ]

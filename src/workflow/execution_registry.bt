@@ -36,6 +36,9 @@ typed Server subclass: ExecutionRegistry
   state: heartbeatWriteInterval :: Integer = 5000
   // Keyed by `WorkflowId caseKey:`, because ids are unique regardless of case.
   state: entries :: Dictionary(String, RegistryEntry) = #{}
+  // When each execution's process was admitted, and how often one was lost to a
+  // reload, by the same key.
+  state: losses :: Dictionary(String, ReloadLosses) = #{}
   // Whether the engine is stopping its executions. It then starts no more.
   state: stopping :: Boolean = false
 
@@ -316,7 +319,10 @@ typed Server subclass: ExecutionRegistry
   /// the history would cut off the first.
   ///
   /// A process that ends an execution or suspends it reports that first. One
-  /// that asks again without such a report has crashed.
+  /// that asks again without such a report has crashed. If a class was loaded
+  /// since its predecessor was admitted, that one may have been killed by the
+  /// purge of its old code, or the new code may have cured the crash, so it is
+  /// not counted, unless that happens too often (`ReloadLosses`, SPEC.md §7).
   ///
   ///   registry admit: "order-123" process: self   // => true
   admit: workflowId :: String process: process :: ExecutionProcess -> Boolean =>
@@ -334,7 +340,13 @@ typed Server subclass: ExecutionRegistry
     now := Time monotonic: #millisecond
     recent := entry crashes select: [:at | now - at < self class crashWindow]
     // `launch:` entered the first process itself.
-    crashed := owner notNil and: [owner =/= process]
+    died := owner notNil and: [owner =/= process]
+    before := self.losses at: key ifAbsent: [ReloadLosses new]
+    lost := died and: [before mayBeReload and: [before isSpent not]]
+    self.losses := self.losses
+      at: key
+      put: (lost ifTrue: [before counted] ifFalse: [before]) started
+    crashed := died and: [lost not]
     crashes := crashed ifTrue: [recent addFirst: now] ifFalse: [recent]
     admitted := crashes size < self class crashLimit
     self.entries := self.entries at: key put: (entry withCrashes: crashes |> withProcess: process)
