@@ -655,7 +655,10 @@ typed Server subclass: ExecutionProcess
       purged := reason =:= #killed and: [self.bodyLosses mayBeReload]
       (self.renewing or: [purged])
         ifTrue: [self replayBody]
-        ifFalse: [self stopWith: {#bodyDied, reason}]
+        ifFalse: [
+          self noteCrash: "its body died: {reason printString}"
+          self stopWith: {#bodyDied, reason}
+        ]
       ^nil
     ]
     (self.kept ifNil: [false] ifNotNil: [:running | running hasEnded]) ifTrue: [^nil]
@@ -828,8 +831,15 @@ typed Server subclass: ExecutionProcess
     execution := self
     self.bodyLosses := self.bodyLosses started
     self.bodyVersion := LoadedCode versionOf: workflowType
-    self.body := (Erlang erlang)
-      spawn_link: [WorkflowBody run: workflowClass input: input for: execution]
+    // This raises if the node is full of processes.
+    self.body := [
+      (Erlang erlang) spawn_link: [WorkflowBody run: workflowClass input: input for: execution]
+    ]
+      on: Exception
+      do: [:e |
+        self crash: e
+        nil
+      ]
     nil
 
   // A run that was asked to cancel closes cancelled, however its body ended.
@@ -1067,12 +1077,26 @@ typed Server subclass: ExecutionProcess
   /// End this process at once, because of an error in a call. The caller is not
   /// answered, and the supervisor starts the process again.
   crash: problem :: Exception -> Nil =>
+    reason := ProcessLimit causeOf: problem
     self engineRuns ifTrue: [
       Logger
-        error: "exdura: the process of {self.workflowId} crashed: {problem message}"
+        error: "exdura: the process of {self.workflowId} crashed: {reason}"
         metadata: #{#workflowId => self.workflowId}
     ]
+    self noteCrash: reason
     self kill
+    nil
+
+  /// Tell the registry why this process is about to crash. It has noted that
+  /// when this answers, and so before it is asked to admit the next process.
+  noteCrash: reason :: String -> Nil =>
+    // Without a registry the engine starts again, and nobody counts the crash.
+    Result tryDo: [
+      self registryProcess
+        perform: #crashing:reason:process:
+        withArguments: #(self.workflowId, reason, self)
+        timeout: #infinity
+    ]
     nil
 
   /// Whether the registry and the pool are there.

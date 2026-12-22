@@ -157,8 +157,9 @@ typed Server subclass: ExecutionRegistry
       Result error: e -> [
         waiters := (self.entries at: key) waiters
         self.entries := self.entries removeKey: key
-        starter replyError: e
-        waiters do: [:waiter | waiter caller replyError: e]
+        problem := self notStarted: workflowId because: e
+        starter replyError: problem
+        waiters do: [:waiter | waiter caller replyError: problem]
       ] value
     ]
     workflowId
@@ -376,12 +377,30 @@ typed Server subclass: ExecutionRegistry
     crashed := died and: [lost not]
     crashes := crashed ifTrue: [recent addFirst: now] ifFalse: [recent]
     admitted := crashes size < self class crashLimit
-    self.entries := self.entries at: key put: (entry withCrashes: crashes |> withProcess: process)
+    self.entries := self.entries
+      at: key
+      put: (entry withCrashes: crashes |> withCrashReason: nil |> withProcess: process)
     admitted ifFalse: [
-      self suspended: workflowId reason: "Its process crashed {crashes size} times within a minute"
+      why := entry crashReason ifNil: [""] ifNotNil: [:reason | ". The last crash: {reason}"]
+      self
+        suspended: workflowId
+        reason: "Its process crashed {crashes size} times within a minute{why}"
       ^#refused
     ]
     (died or: [entry ended notNil]) ifTrue: [#again] ifFalse: [#first]
+
+  /// An execution's process is about to crash. If that is the crash that
+  /// suspends the execution, its record has `reason`.
+  ///
+  ///   registry crashing: "order-123" reason: "its body died: killed" process: self
+  crashing: workflowId :: String
+      reason: reason :: String
+      process: process :: ExecutionProcess -> Nil =>
+    key := WorkflowId caseKey: workflowId
+    entry := self.entries at: key ifAbsent: [^nil]
+    entry process =:= process
+      ifTrue: [self.entries := self.entries at: key put: (entry withCrashReason: reason)]
+    nil
 
   /// An execution's record changed. Sent with `!`, after the change is
   /// stored.
@@ -590,7 +609,7 @@ typed Server subclass: ExecutionRegistry
       put: (entry withRecord: record)
     (self launch: record cancelling: record) match: [
       Result ok: _ -> nil;
-      Result error: e -> self suspended: workflowId reason: e message
+      Result error: e -> self cannotStart: workflowId because: e
     ]
 
   /// Start the process of an execution that is entered here. It is known at
@@ -642,8 +661,21 @@ typed Server subclass: ExecutionRegistry
   launchOrSuspend: record :: ExecutionRecord -> Nil =>
     (self launch: record) match: [
       Result ok: _ -> nil;
-      Result error: e -> self suspended: record workflowId reason: e message
+      Result error: e -> self cannotStart: record workflowId because: e
     ]
+
+  /// The error of `start:id:args:` if the execution's process could not be
+  /// started. Nothing was written, and the id is still free.
+  notStarted: workflowId :: String because: problem :: Error -> Error =>
+    self errorFrom: [
+      Error signal: "Workflow {workflowId} was not started: {ProcessLimit causeOf: problem}"
+    ]
+
+  /// Suspend an execution on disk whose process could not be started.
+  cannotStart: workflowId :: String because: problem :: Error -> Nil =>
+    self
+      suspended: workflowId
+      reason: "Its process could not be started: {ProcessLimit causeOf: problem}"
 
   logSuspended: record :: ExecutionRecord reason: reason :: String -> Nil =>
     Logger

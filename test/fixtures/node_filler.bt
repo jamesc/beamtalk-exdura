@@ -1,0 +1,60 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Uses up the processes that a node may have, so that an engine there has room
+/// for no more, or for just a few.
+///
+/// ## Examples
+/// ```beamtalk
+/// fillers := NodeFiller fillBut: 2 with: core
+/// NodeFiller free: fillers
+/// ```
+typed Object subclass: NodeFiller
+
+  /// Start processes until there is room for only `room` more, and answer them.
+  ///
+  /// The node may still have processes that end by themselves, so it is full only
+  /// when the number has not changed for a while.
+  ///
+  ///   NodeFiller fillBut: 2 with: core
+  class fillBut: room :: Integer with: core :: ExduraCore -> List(Pid) =>
+    fillers :: List(Pid) := #()
+    quiet := 0
+    [quiet < 10] whileTrue: [
+      quiet := quiet + 1
+      [self hasRoom] whileTrue: [
+        fillers := fillers addFirst: ((Erlang erlang) spawn: #timer with: #sleep with: #(#infinity))
+        quiet := 0
+      ]
+      Timer sleep: 20
+    ]
+    self stopPromotions: core
+    (fillers take: room) do: [:filler | filler kill]
+    // Their places are free a moment later.
+    Timer sleep: 50
+    fillers drop: room
+
+  class hasRoom -> Boolean =>
+    count :: Object := (Erlang erlang) system_info: #process_count
+    count match: [
+      n :: Integer -> n < ProcessLimit size;
+      _ -> false
+    ]
+
+  /// Keep the runtime from starting processes of its own in the room that is left.
+  ///
+  /// It caches where it finds a method. When a method is looked up for the second
+  /// time, it may start a short process that moves the entry to a faster cache.
+  /// If there is no room for that process, the message itself raises, once, and
+  /// the runtime does not try again until a class is loaded. So have it raise
+  /// here. `count` stands for any method that nothing has looked up before.
+  class stopPromotions: core :: ExduraCore -> Nil =>
+    1 to: 3 do: [:_ | Result tryDo: [core count]]
+    nil
+
+  /// End the processes that `fillBut:` answered.
+  ///
+  ///   NodeFiller free: fillers
+  class free: fillers :: List(Pid) -> Nil =>
+    fillers do: [:filler | filler kill]
+    nil

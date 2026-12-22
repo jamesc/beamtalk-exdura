@@ -1,0 +1,66 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Run on a second node with a low limit of processes, to use an engine while
+/// the node is full. No method sends to `self`: the test calls the compiled class
+/// methods directly, with no class object to send to.
+///
+/// Every call from the test needs a process on that node, so each of these does
+/// all of it in one call. The workflow is a `ScriptedWorkflow` that waits for the
+/// signal "go", and then answers its payload.
+///
+/// ## Examples
+/// ```beamtalk
+/// peer := PeerNode start: #("+P", "1024")
+/// PeerNode on: peer run: {#'bt@crowded_node', #class_startIn:, #(nil, dir)}
+/// ```
+typed Object subclass: CrowdedNode
+
+  /// Start a workflow when there is no room for a process, and again when there
+  /// is. Answers what the first start raised, the ids on disk after it, and the
+  /// result of the second.
+  ///
+  ///   CrowdedNode startIn: "data"   // => {"...", #(), #(7)}
+  class startIn: dataDir :: String -> Tuple =>
+    core := ScratchCore open: #{#dataDir => dataDir, #name => #crowdedNode}
+    script := #{#table => #none, #steps => #({#signal, "go", #infinity})}
+    fillers := NodeFiller fillBut: 0 with: core
+    problem := (Result tryDo: [core start: ScriptedWorkflow id: "wf-1" args: #(script)]) error
+    NodeFiller free: fillers
+    onDisk := core store workflowIds
+    core start: ScriptedWorkflow id: "wf-1" args: #(script)
+    core signal: "wf-1" name: "go" payload: 7
+    {problem message, onDisk, core resultOf: "wf-1" timeout: 10000}
+
+  /// Start a workflow when there is room for its own process, and none for its
+  /// body. Then resume it when there is no room at all, and again when there is.
+  /// Answers why it was suspended each time, and its result.
+  ///
+  ///   CrowdedNode suspendIn: "data"   // => {"...", "...", #(7)}
+  class suspendIn: dataDir :: String -> Tuple =>
+    core := ScratchCore open: #{#dataDir => dataDir, #name => #crowdedNode}
+    script := #{#table => #none, #steps => #({#signal, "go", #infinity})}
+    fillers := NodeFiller fillBut: 1 with: core
+    core start: ScriptedWorkflow id: "wf-1" args: #(script)
+    first := ScratchCore await: "wf-1" in: core
+    NodeFiller free: fillers
+    fillers := NodeFiller fillBut: 0 with: core
+    core resume: "wf-1"
+    second := ScratchCore await: "wf-1" in: core
+    NodeFiller free: fillers
+    core resume: "wf-1"
+    core signal: "wf-1" name: "go" payload: 7
+    {first suspended, second suspended, core resultOf: "wf-1" timeout: 10000}
+
+  /// Run a workflow of one activity when there is room for the workflow only.
+  /// Answers its error.
+  ///
+  ///   CrowdedNode runActivityIn: "data"   // => "Activity failed: ..."
+  class runActivityIn: dataDir :: String -> String | Nil =>
+    core := ScratchCore open: #{#dataDir => dataDir, #name => #crowdedNode}
+    script := #{#table => #none, #steps => #({#uncaught, {#activity, "a"}})}
+    fillers := NodeFiller fillBut: 2 with: core
+    core start: ScriptedWorkflow id: "wf-1" args: #(script)
+    record := ScratchCore await: "wf-1" in: core
+    NodeFiller free: fillers
+    record error
