@@ -1,0 +1,276 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The engine stops, or one of its parts dies, while workflows run. That is
+/// never the workflows' fault: each goes on from its history when the engine
+/// runs again (SPEC.md §6.2, §7).
+typed TestCase subclass: EngineStopTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "engineStopTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  pidOf: part :: String -> Pid | Nil =>
+    found :: Object := (Erlang erlang) whereis: "engineStopTest{part}" asAtom
+    found match: [
+      pid :: Pid -> pid;
+      _ -> nil
+    ]
+
+  registryPid -> Pid =>
+    registry :: Pid := self pidOf: "Registry"
+    registry
+
+  /// Kill a part of the engine, and wait until the engine has started again.
+  replace: part :: String -> Nil =>
+    registry := self registryPid
+    (self pidOf: part) ifNotNil: [:pid | pid kill]
+    self awaitEngineAfter: registry
+
+  // === Many rounds ===
+  childSteps -> List(Tuple) =>
+    (1 to: 40) asList collect: [:_ | {#childOf, ChildDoubler, #run:, #(1)}]
+
+  activitySteps -> List(Tuple) =>
+    (1 to: 40) asList collect: [:_ | {#activity, "a"}]
+
+  /// Run 24 workflows through eight rounds of `interrupt`. The engine gives
+  /// up at more than ten restarts in a minute.
+  run: steps :: List(Tuple) through: interrupt :: Block(Object) -> Nil =>
+    self engine open
+    ids := (1 to: 24) asList collect: [:n | "wf-{n}"]
+    ids do: [:id | self engine run: id steps: steps ++ #({#signal, "end", #infinity})]
+    (1 to: 8) do: [:_ |
+      Timer sleep: (Random nextInteger: 25)
+      interrupt value
+    ]
+    ids do: [:id |
+      self engine core signal: id name: "end" payload: #end
+      record := self engine await: id
+      self assert: record suspended equals: nil
+      self assert: record error equals: nil
+      answers :: List := record result
+      self assert: (answers select: [:answer :: Object | answer isKindOf: Tuple]) equals: #()
+      self assert: answers size equals: steps size + 1
+      history := self engine history: id
+      self assert: (history collect: [:event | event eventId]) equals: (1 to: history size) asList
+    ]
+
+  testStopsWhileChildrenStart -> Nil =>
+    self run: self childSteps through: [self engine restart]
+
+  testStopsWhileActivitiesRun -> Nil =>
+    self run: self activitySteps through: [self engine restart]
+
+  testRegistryKillsWhileChildrenStart -> Nil =>
+    self run: self childSteps through: [self replace: "Registry"]
+
+  testRegistryKillsWhileActivitiesRun -> Nil =>
+    self run: self activitySteps through: [self replace: "Registry"]
+
+  testPoolKillsWhileChildrenStart -> Nil =>
+    self run: self childSteps through: [self replace: "Pool"]
+
+  testPoolKillsWhileActivitiesRun -> Nil =>
+    self run: self activitySteps through: [self replace: "Pool"]
+
+  testTaskSupervisorKillsWhileActivitiesRun -> Nil =>
+    self run: self activitySteps through: [self replace: "Tasks"]
+
+  testExecutionSupervisorKillsWhileChildrenStart -> Nil =>
+    self run: self childSteps through: [self replace: "Executions"]
+
+  // === One interruption, step by step ===
+
+  /// Kill a part of the engine, and keep the engine from starting again until
+  /// `block` has run.
+  without: part :: String do: block :: Block(Object) -> Nil =>
+    registry := self registryPid
+    core := self holdCore
+    (self pidOf: part) ifNotNil: [:pid | pid kill]
+    ScratchCore waitFor: "{part} to die" until: [(self pidOf: part) isNil]
+    block value
+    self letGo: core since: registry
+
+  /// Keep the engine's supervisor from doing anything, and answer it.
+  holdCore -> Pid =>
+    {_, core :: Pid} := (Erlang erlang) process_info: self registryPid with: #parent
+    (Erlang sys) suspend: core
+    core
+
+  letGo: core :: Pid since: registry :: Pid -> Nil =>
+    (Erlang sys) resume: core
+    self awaitEngineAfter: registry
+
+  /// Wait until the engine has another registry than this one.
+  awaitEngineAfter: registry :: Pid -> Nil =>
+    ScratchCore
+      waitFor: "another engine"
+      until: [
+        now := self pidOf: "Registry"
+        now notNil and: [now =/= registry]
+      ]
+
+  waitToDie: process :: ExecutionProcess -> Nil =>
+    ScratchCore waitFor: "the process to die" until: [process isAlive not]
+
+  // The child is recorded, and then the registry is not there to start it.
+  testAChildThatCannotBeStartedNow -> Nil =>
+    self engine open
+    self engine run: "wf-1" steps: #({#hold, "a"}, {#childOf, ChildDoubler, #run:, #(1)}, {#now})
+    self engine awaitHold: "a"
+    process := self engine processOf: "wf-1"
+    self
+      without: "Registry"
+      do: [
+        self engine release: "a"
+        self waitToDie: process
+        self
+          assert: (self engine typesOf: "wf-1")
+          equals: #(#WorkflowStarted, #ChildWorkflowStarted)
+      ]
+    self assert: (self engine await: "wf-1") status equals: #completed
+    self engine awaitChildren: 1 of: "wf-1"
+    nil
+
+  // The activity is recorded, and then the pool is not there to run it. The
+  // process is started again at once, and must not go on without a pool.
+  testAnActivityThatCannotBeStartedNow -> Nil =>
+    self engine open
+    self engine run: "wf-1" steps: #({#hold, "a"}, {#activity, "b"})
+    self engine awaitHold: "a"
+    process := self engine processOf: "wf-1"
+    self
+      without: "Pool"
+      do: [
+        self engine release: "a"
+        self waitToDie: process
+        supervisor := (ExecutionSupervisor named: #engineStopTestExecutions) unwrap
+        ScratchCore waitFor: "no process" until: [supervisor children isEmpty]
+        self assert: (self engine core getExecution: "wf-1") suspended equals: nil
+      ]
+    self
+      assert: (self engine await: "wf-1") status
+      equals: #completed
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #WorkflowCompleted)
+
+  // It ran, but nothing says how it ended, so it runs again.
+  testAnActivityThatDiesWithTheEngineDidNotFail -> Nil =>
+    self engine run: "wf-1" steps: #({#activity, "a"})
+    self engine awaitActivity: "a"
+    process := self engine processOf: "wf-1"
+    self
+      without: "Tasks"
+      do: [
+        self waitToDie: process
+        self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted, #ActivityScheduled)
+      ]
+    self engine open
+    self assert: (self engine await: "wf-1") status equals: #completed
+    self assert: (self engine attemptsOf: "a") equals: 2
+
+  // === Requests while the engine does not run ===
+  assert: block :: Block(Object) fails: reason :: Tuple -> Nil =>
+    self assert: (ScratchStore reasonFrom: block) equals: reason
+
+  requestsFail -> Nil =>
+    core := self engine core
+    #(
+      [core start: ScriptedWorkflow id: "wf-2" args: #()],
+      [core getExecution: "wf-1"],
+      [core signal: "wf-1" name: "go" payload: 1],
+      [core cancel: "wf-1"],
+      [core resume: "wf-1"],
+      [core list: #{}],
+      [core query: "wf-1" name: "status"],
+      [core resultOf: "wf-1"]
+    )
+      do: [:request | self assert: request fails: {#engineNotRunning}]
+    nil
+
+  testRequestsDuringARestart -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    self without: "Registry" do: [self requestsFail]
+    self engine core signal: "wf-1" name: "go" payload: 1
+    self assert: (self engine await: "wf-1") result equals: #(1)
+
+  testRequestsAfterAStop -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    self engine core stop
+    self requestsFail
+
+  /// The reason that a request fails with if the registry dies before it has
+  /// handled it.
+  reasonAfterDeath: request :: Block(Object) -> Object =>
+    registry := self registryPid
+    (Erlang erlang) suspend_process: registry
+    table := self engine table
+    (Erlang erlang) spawn: [(Ets named: table) at: #reason put: (ScratchStore reasonFrom: request)]
+    ScratchCore
+      waitFor: "the request"
+      until: [
+        {_, count :: Integer} := (Erlang erlang) process_info: registry with: #message_queue_len
+        count > 0
+      ]
+    registry kill
+    ScratchCore waitFor: "the answer" until: [(Ets named: table) includesKey: #reason]
+    reason := (Ets named: table) at: #reason
+    (Ets named: table) removeKey: #reason
+    self awaitEngineAfter: registry
+    reason
+
+  // Nobody can tell whether it did what it was asked to.
+  testARegistryThatDiesInARequest -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    core := self engine core
+    self
+      assert: (self reasonAfterDeath: [core start: ScriptedWorkflow id: "wf-2" args: #()])
+      equals: {#outcomeUnknown, "wf-2"}
+    self
+      assert: (self reasonAfterDeath: [core resume: "wf-1"])
+      equals: {#outcomeUnknown, "wf-1"}
+    self
+      assert: (self reasonAfterDeath: [core getExecution: "wf-1"])
+      equals: {#engineNotRunning}
+
+  // === The order of a stop ===
+
+  // The registry answers until the last execution has stopped, and starts
+  // nothing new.
+  testARegistryThatStopsStartsNothing -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    process := self engine processOf: "wf-1"
+    registry := self engine core registry
+    registry stopping
+    self assert: [self engine run: "wf-2" steps: #()] fails: {#engineNotRunning}
+    process kill
+    supervisor := (ExecutionSupervisor named: #engineStopTestExecutions) unwrap
+    ScratchCore waitFor: "no process" until: [supervisor children isEmpty]
+    self assert: (self engine core getExecution: "wf-1") suspended equals: nil
+
+  // The stopper is stopped first, with the rest of the engine still there.
+  testExecutionsStopFirst -> Nil =>
+    (1 to: 3) do: [:n | self engine run: "wf-{n}" steps: #({#signal, "go", #infinity})]
+    processes := (1 to: 3) asList collect: [:n | self engine processOf: "wf-{n}"]
+    children := self engine core whichChildren
+    self assert: children last childClass equals: ExecutionStopper
+    stopper :: ExecutionStopper := (self engine core which: ExecutionStopper) unwrap
+    core := self holdCore
+    registry := self registryPid
+    stopper stopWith: #shutdown
+    self assert: (processes noneSatisfy: [:process | process isAlive])
+    self assert: (self pidOf: "Registry") equals: registry
+    self letGo: core since: registry
+    self engine core signal: "wf-1" name: "go" payload: 1
+    self assert: (self engine await: "wf-1") result equals: #(1)

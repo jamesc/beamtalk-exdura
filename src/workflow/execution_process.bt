@@ -40,6 +40,13 @@
 /// - It crashes, or the body's process dies without a report: the supervisor
 ///   starts it again and it replays.
 ///
+/// Once an event is on disk, no error may reach the body, a sender, or a retry
+/// of the same message: an error in a call would roll the state back to before
+/// the event. So whatever goes wrong after that is a crash. The usual cause is
+/// that the registry or the pool has died, which starts the whole engine again.
+/// A process that starts without them stops at once, so this never counts as a
+/// crash of the execution.
+///
 /// A suspended execution can be cancelled without running its body. A process
 /// started with `cancelling` only does that (§6.3).
 ///
@@ -118,8 +125,12 @@ typed Server subclass: ExecutionProcess
   ///
   ///   self continueWith: #begin
   begin -> Nil =>
-    registry := (ExecutionRegistry named: self.registry) unwrap
-    admitted :: Boolean := registry
+    // If not, the engine starts again, and resumes this execution then.
+    self engineRuns ifFalse: [
+      self stopWith: #normal
+      ^nil
+    ]
+    admitted :: Boolean := self registryProcess
       perform: #admit:process:
       withArguments: #(self.workflowId, self)
       timeout: #infinity
@@ -250,6 +261,14 @@ typed Server subclass: ExecutionProcess
   ///   self.execution version: "payment-flow" default: 2 max: 2   // => 2
   version: name :: String default: default :: Integer max: max :: Integer -> Integer =>
     caller := self deferReply
+    [self takeVersion: name default: default max: max caller: caller]
+      on: Exception
+      do: [:e | self crash: e]
+
+  takeVersion: name :: String
+      default: default :: Integer
+      max: max :: Integer
+      caller: caller :: ReplyTo -> Nil =>
     (self isFree: caller) ifFalse: [^nil]
     inputs := self.unread takeWhile: [:event | self isInput: event]
     later := self.unread drop: inputs size
@@ -563,13 +582,17 @@ typed Server subclass: ExecutionProcess
       ^nil
     ]
     self.step match: [
-      step :: ActivityStep ->
-        (step task notNil and: [step task =:= source]) ifTrue: [
-          self
-            activityFailed: step token
-            error: "The activity's process died: {reason printString}"
-            errorClass: "ExitError"
-        ];
+      step :: ActivityStep -> (step task notNil and: [step task =:= source]) ifTrue: [
+        // It died with its supervisor, and the engine starts again.
+        (ActivityPool named: self.pool) unwrap hasTasks ifFalse: [
+          self stopWith: {#shutdown, #engineNotRunning}
+          ^nil
+        ]
+        self
+          activityFailed: step token
+          error: "The activity's process died: {reason printString}"
+          errorClass: "ExitError"
+      ];
       _ -> nil
     ]
     nil
@@ -780,6 +803,21 @@ typed Server subclass: ExecutionProcess
       type -> type asString
     ]
 
+  /// End this process at once, because of an error in a call. The caller is not
+  /// answered, and the supervisor starts the process again.
+  crash: problem :: Exception -> Nil =>
+    self engineRuns ifTrue: [
+      Logger
+        error: "exdura: the process of {self.workflowId} crashed: {problem message}"
+        metadata: #{#workflowId => self.workflowId}
+    ]
+    self kill
+    nil
+
+  /// Whether the registry and the pool are there.
+  engineRuns -> Boolean =>
+    (ExecutionRegistry named: self.registry) isOk and: [(ActivityPool named: self.pool) isOk]
+
   report -> Nil => self registryProcess update: self.record!
 
   registryProcess -> ExecutionRegistry =>
@@ -881,6 +919,16 @@ typed Server subclass: ExecutionProcess
       asked: asked :: String
       caller: caller :: ReplyTo
       step: step :: Block(ExduraEvent, WorkflowStep | RecordedAnswer | Nil) -> Nil =>
+    [self takeCommand: type payload: payload agreeing: keys asked: asked caller: caller step: step]
+      on: Exception
+      do: [:e | self crash: e]
+
+  takeCommand: type :: Symbol
+      payload: payload :: Dictionary(Symbol, Dynamic)
+      agreeing: keys :: List(Symbol)
+      asked: asked :: String
+      caller: caller :: ReplyTo
+      step: step :: Block(ExduraEvent, WorkflowStep | RecordedAnswer | Nil) -> Nil =>
     ((self isFree: caller) and: [self deliverWaitingInputs: caller]) ifFalse: [^nil]
     self.unread isEmpty ifTrue: [
       recorded := self record: type payload: payload
@@ -936,7 +984,10 @@ typed Server subclass: ExecutionProcess
           recorded :: Dictionary(Dynamic, Dynamic) := event payload
           wait withCommandId: event eventId |> withDeadline: (recorded at: #deadline)
         ];
-      _ -> (self isFree: wait caller) ifTrue: [self park: wait] ifFalse: [nil]
+      _ ->
+        [(self isFree: wait caller) ifTrue: [self park: wait] ifFalse: [nil]]
+          on: Exception
+          do: [:e | self crash: e]
     ]
 
   /// Whether the body is in no other step. It can be in one if it runs
@@ -1093,6 +1144,9 @@ typed Server subclass: ExecutionProcess
   /// Record an input, answer its sender, and act on it.
   input: type :: Symbol payload: payload :: Dictionary -> Nil =>
     sender := self deferReply
+    [self take: type payload: payload from: sender] on: Exception do: [:e | self crash: e]
+
+  take: type :: Symbol payload: payload :: Dictionary from: sender :: ReplyTo -> Nil =>
     (self record: type payload: payload) match: [
       nil -> [
         sender replyError: (self errorOf: [

@@ -23,6 +23,9 @@
 ///   it is running or closed.
 /// - `{#outcomeUnknown, workflowId}`: the execution failed while it handled
 ///   the request, which may or may not be recorded (SPEC.md §4.5).
+/// - `{#engineNotRunning}`: the engine has stopped, or is starting again after
+///   one of its parts crashed. The request did nothing, and can be sent again
+///   once the engine runs.
 /// - `{#unknownQuery, workflowId, name}`: the execution has no handler for
 ///   that query.
 /// - `{#queryFailed, workflowId, name}`: the query's handler raised an error.
@@ -38,3 +41,19 @@
 /// // => {#damaged, "wf-1", 120}
 /// ```
 Error subclass: EventStoreError
+
+  /// Raise the error for a request that did nothing, because the engine does
+  /// not run.
+  ///
+  ///   EventStoreError engineNotRunning
+  class engineNotRunning -> Never =>
+    self signal: "The engine is not running" reason: {#engineNotRunning}
+
+  /// Raise the error for a request that may or may not have been carried out,
+  /// because a process died before it answered.
+  ///
+  ///   EventStoreError outcomeUnknown: "order-123"
+  class outcomeUnknown: workflowId :: String -> Never =>
+    self
+      signal: "The process that handled a request for workflow {workflowId} died before it answered, so the outcome is unknown"
+      reason: {#outcomeUnknown, workflowId}
