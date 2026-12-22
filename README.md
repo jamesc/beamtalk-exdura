@@ -174,7 +174,9 @@ curl localhost:4100/api/v1/workflows/double-1
 | `POST /api/v1/workflows/:id/cancel` | cancel |
 | `POST /api/v1/workflows/:id/resume` | replay a suspended workflow with the current code |
 
-The arguments of a workflow that is started here are decoded JSON, so the keys of an object are
+A result, an argument or a payload that JSON has no form for, such as a tuple, is written as the
+text that it prints as. Read it in Beamtalk if you need the exact value. The arguments of a
+workflow that is started here are decoded JSON, so the keys of an object are
 strings, not symbols. `:id` and `:name` are percent-encoded. Send the `#` in the id of a child workflow as `%23`.
 
 An error is `{"error": "..."}` with one of these codes:

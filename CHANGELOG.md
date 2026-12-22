@@ -51,6 +51,8 @@ lists every difference in behaviour.
 - HTTP: `:id` and `:name` are percent-encoded.
 - HTTP: errors answered 400 or 404. They can be 409, 500 and 503 too; the README has the list.
 - HTTP: an unknown `?status=` is a 400, where it listed everything.
+- HTTP: a value that JSON has no form for, such as a tuple, is written as the text that it prints
+  as. It made the whole answer a 500.
 - `ExduraWorker start:` keeps the `#workflows` that are given inside `#http`.
 - Removed: `WorkflowEngine`, `EventStore`, `WorkflowExecution`, `ActivityWorkerPool`,
   `TimerManager`, the replay snapshots, and `setSupervisor:`, `setHttpServer:`,

@@ -1,0 +1,58 @@
+/// JSON for an HTTP answer, whatever the values in it are.
+///
+/// A workflow may answer any Beamtalk value, and JSON has no form for a tuple,
+/// a block, a process or a `Binary` that is not UTF-8. `Json generate:` raises
+/// for them, wherever they stand. Here such a value, or a dictionary's key, is
+/// replaced by its `printString`, and everything around it stays as it is.
+///
+/// ## Examples
+/// ```beamtalk
+/// JsonText from: #{"result" => #(1, {#ok, 2})}
+/// // => {"result":[1,"{#ok, 2}"]}
+/// ```
+typed Object subclass: JsonText
+
+  /// The JSON text of a value. It does not raise.
+  ///
+  ///   JsonText from: #(1, 2)   // => "[1,2]"
+  class from: value :: Object -> String =>
+    [Json generate: value] on: Error do: [:_ | Json generate: (self replace: value within: #())]
+
+  // --- Private ---
+  // `value` with the parts that JSON cannot represent replaced. `outer` holds
+  // the objects whose `asJson` led here, as one may lead back to itself.
+  class replace: value :: Object within: outer :: List -> Object =>
+    (self canWrite: value) ifTrue: [^value]
+    [self replaceParts: value within: outer] on: Error do: [:_ | self describe: value]
+
+  class replaceParts: value :: Object within: outer :: List -> Object =>
+    value match: [
+      parts :: Dictionary -> [
+        all := #{}
+        parts keysAndValuesDo: [:key :: Object :part :: Object |
+          written := (self canWrite: (#{} at: key put: nil))
+            ifTrue: [key]
+            ifFalse: [self describe: key]
+          all := all at: written put: (self replace: part within: outer)
+        ]
+        all
+      ] value;
+      parts :: List -> parts collect: [:part :: Object | self replace: part within: outer];
+      _ -> self replaceObject: value within: outer
+    ]
+
+  class replaceObject: value :: Object within: outer :: List -> Object =>
+    ((outer includes: value) or: [(value respondsTo: #asJson) not]) ifTrue: [^self describe: value]
+    parts :: Object := value perform: #asJson
+    self replace: parts within: (outer addFirst: value)
+
+  // The class's name if the value cannot even be printed.
+  class describe: value :: Object -> String =>
+    text := [value printString] on: Error do: [:_ | value class name asString]
+    (self canWrite: text) ifTrue: [text] ifFalse: [value class name asString]
+
+  class canWrite: value :: Object -> Boolean =>
+    [
+      Json generate: value
+      true
+    ] on: Error do: [:_ | false]
