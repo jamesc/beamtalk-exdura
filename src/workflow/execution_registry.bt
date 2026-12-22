@@ -287,8 +287,8 @@ typed Server subclass: ExecutionRegistry
     entry record
 
   /// The query state an execution closed with. Raises an `EventStoreError` if
-  /// the execution is not closed, closed before the engine started (SPEC.md
-  /// §4.6), or was cancelled while it was suspended.
+  /// the execution is not closed, closed before its body began or before the
+  /// engine started (SPEC.md §4.6), or was cancelled while it was suspended.
   ///
   ///   (registry closedQueriesOf: "order-123") answer: "getStatus" for: "order-123"
   closedQueriesOf: workflowId :: String -> QueryState =>
@@ -300,7 +300,7 @@ typed Server subclass: ExecutionRegistry
         // Only an execution that this engine has closed had a process here.
         why := entry ended isNil
           ifTrue: ["it closed before the engine last started"]
-          ifFalse: ["it was closed without running its code, as when it is cancelled while it is suspended"]
+          ifFalse: ["it closed before its body began, or was cancelled while it was suspended"]
         EventStoreError
           signal: "The query state of workflow {workflowId} is not available: {why}"
           reason: {#queryStateNotAvailable, workflowId}

@@ -226,9 +226,9 @@ typed Supervisor subclass: ExduraCore
   ///
   /// Raises an `EventStoreError` with reason `{#unknownQuery, workflowId,
   /// name}`, `{#queryFailed, workflowId, name}` if the handler raised,
-  /// `{#queryStateNotAvailable, workflowId}` if the execution closed before
-  /// this engine started, was cancelled while it was suspended, or closed before
-  /// its handler's code was reloaded twice, or
+  /// `{#queryStateNotAvailable, workflowId}` if the execution closed before its
+  /// body began or before this engine started, was cancelled while it was
+  /// suspended, or closed before its handler's code was reloaded twice, or
   /// `{#notRunning, workflowId}` if it is suspended.
   ///
   ///   core query: "order-123" name: "getStatus"   // => "pending"
