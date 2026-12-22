@@ -38,7 +38,16 @@ typed TestCase subclass: HeartbeatWriteTest
     // Nothing was held back, so the end of the attempt writes nothing more.
     self assert: self detailsOfFirstRun equals: #(1, 100)
 
-  testWritesAreNoCloserThanTheInterval -> Nil =>
+  testWritesAreNoCloserThanTheInterval -> Nil => self checkGapsOfWrites
+
+  // The second heartbeat is written late. The interval to the third counts from
+  // the end of that write.
+  testAfterASlowWriteTheyAreNoCloserThanTheInterval -> Nil =>
+    path := "{(ScratchCore storeOf: self engine name) dataDir}/events/wf-1.etf"
+    BlockableStore slow: path after: 3
+    self checkGapsOfWrites
+
+  checkGapsOfWrites -> Nil =>
     self engine run: "wf-1" steps: #({#drive, "a", #{}})
     self command: 1 is: {#beat, "a"}
     self command: 2 is: {#beat, "b"}

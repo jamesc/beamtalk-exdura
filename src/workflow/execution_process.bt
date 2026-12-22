@@ -1455,10 +1455,19 @@ typed Server subclass: ExecutionProcess
       _ -> nil
     ]
 
+  /// Write the details that are not written yet, if there are any. The interval
+  /// to the next write begins once they are on disk.
   writeHeartbeat -> Nil =>
     events := self unwrittenHeartbeat
-    events isEmpty ifFalse: [self recordAll: events]
-    nil
+    events isEmpty ifTrue: [^nil]
+    self recordAll: events
+    self.step match: [
+      step :: ActivityStep -> [
+        self.step := step withWrittenAt: (Time monotonic: #millisecond)
+        nil
+      ] value;
+      _ -> nil
+    ]
 
   /// The event for the details of the parked step that are not written yet,
   /// if there are any. The caller records it.
@@ -1469,7 +1478,7 @@ typed Server subclass: ExecutionProcess
         step unwritten match: [
           nil -> #();
           held -> [
-            self.step := step withUnwritten: nil |> withWrittenAt: (Time monotonic: #millisecond)
+            self.step := step withUnwritten: nil
             #(
               (ExduraEvent new: #{
                 #eventType => #ActivityHeartbeat,

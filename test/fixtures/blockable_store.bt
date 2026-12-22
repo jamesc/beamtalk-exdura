@@ -43,6 +43,13 @@ typed HistoryStore subclass: BlockableStore
   ///   BlockableStore holdMarker: "{dir}/events/wf-1.cancelled"
   class holdMarker: path :: String -> Nil => (File mkdir: "{path}.hold") unwrap
 
+  /// Have the append after event `eventId` to the history `path` begin 100 ms
+  /// late, as on a busy machine.
+  ///
+  ///   BlockableStore slow: "{dir}/events/wf-1.etf" after: 3
+  class slow: path :: String after: eventId :: Integer -> Nil =>
+    (File mkdir: "{path}.slow{eventId}") unwrap
+
   append: workflowId :: String
       after: lastEventId :: Integer
       events: events :: List(ExduraEvent)
@@ -50,6 +57,8 @@ typed HistoryStore subclass: BlockableStore
     // It opens, and then refuses every write.
     (File isDirectory: "{self historyPath: workflowId}.full")
       ifTrue: [DurableFile append: "/dev/full" contents: <<0:8>>]
+    (File isDirectory: "{self historyPath: workflowId}.slow{lastEventId}")
+      ifTrue: [Timer sleep: 100]
     super append: workflowId after: lastEventId events: events to: held
 
   stagingFor: path :: String -> String =>
