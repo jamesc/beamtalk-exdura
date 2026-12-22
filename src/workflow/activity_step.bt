@@ -7,8 +7,6 @@
 /// `token` names the current attempt, or the wait before the next one.
 /// `task` is the attempt's process once it has started.
 ///
-/// `code` is the `LoadedCode mark` of when the attempt was dispatched.
-///
 /// The rest is about the attempt's heartbeats. Times are milliseconds of the
 /// monotonic clock. `unwritten` holds the details that are not recorded yet,
 /// in a List of one, because they can be nil. `cancel` is the error that the
@@ -28,7 +26,6 @@ typed Value subclass: ActivityStep
   field: attempt :: Integer
   field: token :: Reference
   field: task :: Pid | Nil = nil
-  field: code :: Integer | Nil = nil
   field: lastBeat :: Integer = 0
   field: unwritten :: List | Nil = nil
   field: writtenAt :: Integer | Nil = nil

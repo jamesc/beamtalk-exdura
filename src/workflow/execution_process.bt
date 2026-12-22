@@ -97,13 +97,18 @@ typed Server subclass: ExecutionProcess
   state: unread :: List(ExduraEvent) = #()
   state: body :: Pid | Nil = nil
   state: step :: WorkflowStep | Nil = nil
-  // The `LoadedCode mark` of when the body was started.
-  state: bodyCode :: Integer | Nil = nil
+  // When the body and the running attempt were started, and how often one was
+  // lost to a reload.
+  state: bodyLosses :: ReloadLosses = ReloadLosses new
+  state: attemptLosses :: ReloadLosses = ReloadLosses new
   // Whether the body is being killed, to be started again.
   state: renewing :: Boolean = false
   // The activity that ran when the body was lost, until the new body is in its
   // step.
   state: kept :: KeptActivity | Nil = nil
+  // Whether the body enters a step whose recorded events are not all taken yet.
+  // An activity of that step was not dispatched by this process, or is `kept`.
+  state: entering :: Boolean = false
   // Its reports, once the new body is in its step, until they are acted on.
   state: postponed :: List(Tuple) = #()
   state: inbox :: SignalInbox = SignalInbox new
@@ -431,7 +436,7 @@ typed Server subclass: ExecutionProcess
   ///
   ///   execution bodyLostCode: "badfun"!
   bodyLostCode: message :: String -> Nil =>
-    (LoadedCode movedSince: self.bodyCode) ifTrue: [self renew] ifFalse: [self bodyFailed: message]
+    self.bodyLosses mayBeReload ifTrue: [self renew] ifFalse: [self bodyFailed: message]
 
   // === From clients ===
 
@@ -500,27 +505,20 @@ typed Server subclass: ExecutionProcess
   // === From activity tasks ===
   //
   // Each carries the token of its attempt. One whose attempt is no longer
-  // the current one is discarded. One about a kept attempt is postponed.
+  // the current one is discarded. What a kept attempt says of itself is noted at
+  // once, and what became of it is postponed.
 
   /// An attempt began, so its timeouts start now. Sent with `!`.
   ///
   ///   execution activityStarted: token task: self pid!
   activityStarted: token :: Reference task: task :: Pid -> Nil =>
-    (self postpone: #activityStarted:task: with: #(token, task)) ifTrue: [
-      // Its exit must be known from here on.
-      self.kept := self.kept ifNotNil: [:running | running withStep: (running step withTask: task)]
-      ^nil
-    ]
-    (self currentStep: token) match: [
+    (self attempt: token) match: [
       step :: ActivityStep -> [
-        self.step := step withTask: task
+        self putAttempt: (step withTask: task |> withLastBeat: (Time monotonic: #millisecond))
         timeout := step options startToCloseTimeout
         timeout isNil ifFalse: [self send: {#attemptTimedOut, token} after: timeout]
         silence := step options heartbeatTimeout
-        silence isNil ifFalse: [
-          self.step := step withTask: task |> withLastBeat: (Time monotonic: #millisecond)
-          self send: {#heartbeatDue, token} after: silence
-        ]
+        silence isNil ifFalse: [self send: {#heartbeatDue, token} after: silence]
         nil
       ] value;
       _ -> nil
@@ -567,8 +565,8 @@ typed Server subclass: ExecutionProcess
     (self postpone: #activityLostCode:error:errorClass: with: #(token, error, errorClass))
       ifTrue: [^nil]
     (self currentStep: token) match: [
-      step :: ActivityStep ->
-        (LoadedCode movedSince: step code)
+      _ :: ActivityStep ->
+        (self.attemptLosses mayBeReload and: [self.attemptLosses isSpent not])
           ifTrue: [self runAgain]
           ifFalse: [self activityFailed: token error: error errorClass: errorClass];
       _ -> nil
@@ -579,26 +577,26 @@ typed Server subclass: ExecutionProcess
   ///
   ///   execution activityHeartbeat: token!
   activityHeartbeat: token :: Reference -> Nil =>
-    (self postpone: #activityHeartbeat: with: #(token)) ifTrue: [^nil]
-    (self currentStep: token) match: [
-      step :: ActivityStep -> [
-        // One that was asked to stop gets no more time.
-        step cancel isNil ifTrue: [self.step := step withLastBeat: (Time monotonic: #millisecond)]
-        nil
-      ] value;
+    (self attempt: token) match: [
+      // One that was asked to stop gets no more time.
+      step :: ActivityStep ->
+        step cancel isNil
+          ifTrue: [self putAttempt: (step withLastBeat: (Time monotonic: #millisecond))];
       _ -> nil
     ]
+    nil
 
   /// A heartbeat with details to store. Sent with `!`.
   ///
   ///   execution activityHeartbeat: token details: 500!
   activityHeartbeat: token :: Reference details: details :: Object -> Nil =>
-    (self postpone: #activityHeartbeat:details: with: #(token, details)) ifTrue: [^nil]
     self activityHeartbeat: token
-    (self currentStep: token) match: [
+    (self attempt: token) match: [
       step :: ActivityStep -> [
-        self.step := step withUnwritten: #(details)
-        self writeHeartbeatWhenDue
+        self putAttempt: (step withUnwritten: #(details))
+        // They are written once the new body is in the step.
+        (self postpone: #flushDue: with: #(token)) ifFalse: [self writeHeartbeatWhenDue]
+        nil
       ] value;
       _ -> nil
     ]
@@ -621,7 +619,7 @@ typed Server subclass: ExecutionProcess
   onLinkedExit: source :: Pid | Port reason: reason :: Object -> Nil =>
     source =:= self.body ifTrue: [
       // It is dead without a report, so replay (SPEC.md §7).
-      purged := reason =:= #killed and: [LoadedCode movedSince: self.bodyCode]
+      purged := reason =:= #killed and: [self.bodyLosses mayBeReload]
       (self.renewing or: [purged])
         ifTrue: [self replayBody]
         ifFalse: [self stopWith: {#bodyDied, reason}]
@@ -760,7 +758,7 @@ typed Server subclass: ExecutionProcess
     args := self.record args
     input := (args isNil or: [args isEmpty]) ifTrue: [nil] ifFalse: [args first]
     execution := self
-    self.bodyCode := LoadedCode mark
+    self.bodyLosses := self.bodyLosses started
     self.body := (Erlang erlang)
       spawn_link: [WorkflowBody run: workflowClass input: input for: execution]
     nil
@@ -782,6 +780,7 @@ typed Server subclass: ExecutionProcess
     closing := self record: type payload: payload
     closing isNil ifTrue: [^nil]
     self stopActivity
+    self stopKept
     type =:= #WorkflowContinuedAsNew ifTrue: [^self startNextRun: closing]
     self.ended := true
     self registryProcess closed: self.record queries: self.queries!
@@ -806,7 +805,8 @@ typed Server subclass: ExecutionProcess
     self.record := ExecutionRecord fromHistory: self.workflowId events: events
     self.lastEventId := events last eventId
     self.unread := #()
-    self.heldQueries := #()
+    // Queries that still wait are answered by the new run.
+    self.heldQueries := self.heldQueries ifNil: [#()]
     self.queryProgress := QueryProgress new
     self forgetBody
     self report
@@ -839,9 +839,14 @@ typed Server subclass: ExecutionProcess
     self.body := nil
     self stopActivity
     self.step := nil
+    self stopKept
+    self.unread := #()
+    nil
+
+  /// The body will not be in the step of the kept activity again.
+  stopKept -> Nil =>
     self.kept ifNotNil: [:running | self stopAttempt: running step]
     self.kept := nil
-    self.unread := #()
     nil
 
   // --- Private: replacing a body that lost its code ---
@@ -851,11 +856,12 @@ typed Server subclass: ExecutionProcess
   // come meanwhile are recorded as ever, and wait in `unread` for the new body.
   //
   // A new body has a new mark, so one body is replaced at most once for each
-  // move of the mark.
+  // move of the mark. If that is too often (`ReloadLosses`), the execution is
+  // suspended, as after too many crashes.
 
   /// Whether `problem` is due to a reload. The body is then replaced.
   renewsFor: problem :: Exception -> Boolean =>
-    lost := (LoadedCode isMissingFor: problem) and: [LoadedCode movedSince: self.bodyCode]
+    lost := (LoadedCode isMissingFor: problem) and: [self.bodyLosses mayBeReload]
     lost ifTrue: [self renew]
     lost
 
@@ -864,8 +870,9 @@ typed Server subclass: ExecutionProcess
   /// taken for the new one's.
   renew -> Nil =>
     self.renewing ifTrue: [^nil]
-    self setAside
     self.renewing := true
+    self setAside
+    self.bodyLosses isSpent ifTrue: [^self suspendForLosses]
     self.body isNil ifFalse: [self.body kill]
     nil
 
@@ -875,7 +882,9 @@ typed Server subclass: ExecutionProcess
     self.queryProgress := self.queryProgress restarted
     self.heldQueries := self.heldQueries ifNil: [#()]
     self.step match: [
-      running :: ActivityStep -> self.kept := KeptActivity step: running reports: #();
+      // If the body only enters the step, a running activity is `kept` still.
+      running :: ActivityStep ->
+        self.entering ifFalse: [self.kept := KeptActivity step: running reports: #()];
       _ -> nil
     ]
     self.step := nil
@@ -883,8 +892,15 @@ typed Server subclass: ExecutionProcess
 
   /// The old body has ended. Start a new one on the history.
   replayBody -> Nil =>
-    self.renewing ifFalse: [self setAside]
+    self.renewing ifFalse: [
+      self setAside
+      self.bodyLosses isSpent ifTrue: [^self suspendForLosses]
+    ]
     self.renewing := false
+    self.bodyLosses := self.bodyLosses counted
+    Logger
+      warning: "exdura: a reload took the code of workflow {self.workflowId}; it is replayed"
+      metadata: #{#workflowId => self.workflowId}
     (Result tryDo: [self.store read: self.workflowId]) match: [
       Result ok: events -> [
         self forgetBody
@@ -894,6 +910,9 @@ typed Server subclass: ExecutionProcess
       ] value;
       Result error: e -> self suspend: e message
     ]
+
+  suspendForLosses -> Nil =>
+    self suspend: "Its body was lost {ReloadLosses limit} times within a minute, while classes were loaded"
 
   /// Keep a report about the kept activity for when the new body is in its
   /// step. Answers false if it is about another attempt.
@@ -912,6 +931,15 @@ typed Server subclass: ExecutionProcess
     self.postponed := kept reports
     self.kept := nil
     true
+
+  /// Go on with the kept activity if it is that of the step the body enters, so
+  /// that whatever stops the step stops it too.
+  adoptKept -> Nil =>
+    self.step match: [
+      activity :: ActivityStep -> self adopt: activity;
+      _ -> nil
+    ]
+    nil
 
   /// Act on what was reported about the adopted activity.
   handlePostponed -> Nil =>
@@ -1161,8 +1189,10 @@ typed Server subclass: ExecutionProcess
   /// and if they do not end it, starts what it waits for (SPEC.md §6.2).
   park: step :: WorkflowStep -> Nil =>
     self.step := step
+    self.entering := true
     self checkWait
     self catchUp
+    self.entering := false
     self.step match: [
       // One that is asked to stop was adopted for that.
       activity :: ActivityStep ->
@@ -1264,6 +1294,7 @@ typed Server subclass: ExecutionProcess
 
   /// Raise an error from the parked step. What it waited for is given up.
   interruptStep: problem :: Error -> Nil =>
+    self adoptKept
     self writeHeartbeat
     self stopActivity
     self failStep: problem
@@ -1414,7 +1445,9 @@ typed Server subclass: ExecutionProcess
       other -> self errorOf: [Error signal: other message]
     ]
 
+  // What a lost body still sends must not count for the new one.
   queriesChanged: queries :: QueryState -> Nil =>
+    self.renewing ifTrue: [^nil]
     self.queries := queries
     self.queryProgress := self.queryProgress changed
     self releaseQueries
@@ -1440,7 +1473,7 @@ typed Server subclass: ExecutionProcess
       Result ok: answer -> caller reply: answer;
       Result error: e -> [
         lost := (self asError: e) reason =:= {#queryStateNotAvailable, self.workflowId}
-        (lost and: [LoadedCode movedSince: self.bodyCode]) ifFalse: [
+        (lost and: [self.bodyLosses mayBeReload]) ifFalse: [
           caller replyError: (self asError: e)
           ^nil
         ]
@@ -1452,7 +1485,8 @@ typed Server subclass: ExecutionProcess
 
   // --- Private: activities ---
   dispatch: step :: ActivityStep -> Nil =>
-    self.step := step withCode: LoadedCode mark
+    self.step := step
+    self.attemptLosses := self.attemptLosses started
     pool := (ActivityPool named: self.pool) unwrap
     pool dispatch: (ActivityDispatch
       token: step token
@@ -1471,6 +1505,20 @@ typed Server subclass: ExecutionProcess
       step -> step token =:= token ifTrue: [step] ifFalse: [nil]
     ]
 
+  /// The attempt that `token` names, if it is the current one or is kept.
+  attempt: token :: Reference -> WorkflowStep | Nil =>
+    self.kept match: [
+      nil -> self currentStep: token;
+      kept -> (kept isAbout: token) ifTrue: [kept step] ifFalse: [self currentStep: token]
+    ]
+
+  /// Take the changes of the step that `attempt:` answered.
+  putAttempt: step :: ActivityStep -> Nil =>
+    (self.kept ifNil: [false] ifNotNil: [:running | running isAbout: step token])
+      ifTrue: [self.kept := self.kept ifNotNil: [:running | running withStep: step]]
+      ifFalse: [self.step := step]
+    nil
+
   attemptTimedOut: token :: Reference -> Nil =>
     (self postpone: #attemptTimedOut: with: #(token)) ifTrue: [^nil]
     (self currentStep: token) match: [
@@ -1485,8 +1533,7 @@ typed Server subclass: ExecutionProcess
   /// The heartbeat timeout may have passed. A heartbeat since it was set
   /// puts it off.
   heartbeatDue: token :: Reference -> Nil =>
-    (self postpone: #heartbeatDue: with: #(token)) ifTrue: [^nil]
-    (self currentStep: token) match: [
+    (self attempt: token) match: [
       step :: ActivityStep -> [
         silence := step options heartbeatTimeout
         silence ifNotNil: [:limit |
@@ -1494,7 +1541,9 @@ typed Server subclass: ExecutionProcess
           left > 0
             ifTrue: [self send: {#heartbeatDue, token} after: left]
             ifFalse: [
-              self timeOut: step reason: #heartbeatTimeout error: "No heartbeat for {limit} ms"
+              (self postpone: #heartbeatDue: with: #(token)) ifFalse: [
+                self timeOut: step reason: #heartbeatTimeout error: "No heartbeat for {limit} ms"
+              ]
             ]
         ]
         nil
@@ -1531,10 +1580,7 @@ typed Server subclass: ExecutionProcess
   ///
   /// A kept attempt is running, so it is stopped as it would have been.
   deliverCancel: problem :: Error -> Nil =>
-    self.step match: [
-      activity :: ActivityStep -> self adopt: activity;
-      _ -> nil
-    ]
+    self adoptKept
     self.step match: [
       nil -> nil;
       activity :: ActivityStep -> (self canStopGently: activity)
@@ -1665,7 +1711,13 @@ typed Server subclass: ExecutionProcess
     self.step match: [
       nil -> nil;
       step :: ActivityStep -> step cancel match: [
-        nil -> self dispatch: (step forAttempt: step attempt);
+        nil -> [
+          self.attemptLosses := self.attemptLosses counted
+          Logger
+            warning: "exdura: a reload took the code of {step activityClass}>>{step selector} in workflow {self.workflowId}; attempt {step attempt} runs again"
+            metadata: #{#workflowId => self.workflowId}
+          self dispatch: (step forAttempt: step attempt)
+        ] value;
         problem -> self failStep: problem
       ];
       _ -> nil

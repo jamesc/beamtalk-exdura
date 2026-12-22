@@ -12,3 +12,7 @@ typed Object subclass: GatedBlocks
 
   /// A block that doubles a number.
   class doubler -> Block => [:number :: Integer | number * 2]
+
+  /// A condition that holds once `n` is at least `count`.
+  class reaches: count :: Integer -> Block =>
+    [:vars :: Dictionary | (vars at: #n) >= count]

@@ -164,7 +164,11 @@ Limits:
 - A workflow or activity that catches every error also catches the `{badfun, ...}` error of a
   block without code, and the engine does not see it.
 - The engine takes a kill for the work of a reload if a class was loaded since the attempt
-  began. An activity that something else killed after a load gets one more run.
+  began. An activity that something else killed after a load gets one more run. Each such run, and
+  each replay, is logged as a warning.
+- At most 20 losses of a workflow's activities within a minute are put down to reloads, and at
+  most 20 of its body. After that, a lost attempt has failed, and a lost body suspends the
+  execution.
 - A new version of a native Erlang module does not count as a load, so what it kills has failed.
 - A process that waits in `core resultOf:` is killed if `ExduraCore` itself is reloaded twice.
   The execution goes on, and another process can ask again.

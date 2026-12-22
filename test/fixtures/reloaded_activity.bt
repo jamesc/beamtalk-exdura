@@ -49,7 +49,8 @@ typed Activity subclass: ReloadedActivity
     double value: 21
 
   /// Heartbeat with the number of beats this activity has made, until the test
-  /// releases `key`. An attempt goes on from what the last one stored.
+  /// releases `key`. An attempt goes on from what the last one stored. One that
+  /// hears of a cancel request is counted under `{#heard, key}`.
   class beat: args :: List -> Symbol =>
     #[tableName, key] := args
     table := Ets named: tableName
@@ -58,8 +59,28 @@ typed Activity subclass: ReloadedActivity
     table at: {#from, key} put: done
     [(table at: {#released, key} ifAbsent: [false])] whileFalse: [
       done := done + 1
-      Activity heartbeat: done
+      [Activity heartbeat: done]
+        on: CancellationError
+        do: [:e |
+          GateActivity count: {#heard, key} in: tableName by: 1
+          e signal
+        ]
       table at: {#beats, key} put: done
       Timer sleep: 2
+    ]
+    #worked
+
+  /// Heartbeat every 200 ms until the test releases `key`, but not while
+  /// `{#quiet, key}` is true.
+  class beatSlowly: args :: List -> Symbol =>
+    #[tableName, key] := args
+    table := Ets named: tableName
+    GateActivity count: {#holding, key} in: tableName by: 1
+    [(table at: {#released, key} ifAbsent: [false])] whileFalse: [
+      (table at: {#quiet, key} ifAbsent: [false]) ifFalse: [
+        Activity heartbeat
+        GateActivity count: {#slowBeats, key} in: tableName by: 1
+      ]
+      Timer sleep: 200
     ]
     #worked

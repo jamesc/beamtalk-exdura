@@ -4,8 +4,9 @@
 /// The activity of a workflow body that was lost to a reload. The activity runs
 /// on while the body is replaced, until the new body is in the same step.
 ///
-/// `reports` is what was reported about the attempt meanwhile, each
-/// `{selector, arguments}` of an `ExecutionProcess`.
+/// `reports` is what waits until then: how the attempt ended, and what is due,
+/// each `{selector, arguments}` of an `ExecutionProcess`. Its start and its
+/// heartbeats are noted in `step` at once.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -39,7 +40,7 @@ typed Value subclass: KeptActivity
   /// It replaces an earlier one of its kind, in the same place, so that a
   /// heartbeating activity does not fill the list.
   ///
-  ///   kept report: #activityHeartbeat: with: #(token)
+  ///   kept report: #flushDue: with: #(token)
   report: selector :: Symbol with: args :: List -> KeptActivity =>
     report := {selector, args}
     known := false

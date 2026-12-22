@@ -12,6 +12,15 @@ typed TestCase subclass: ExecutionHotReloadTest
   // A load can be noticed by every engine on the node.
   class serial -> Boolean => true
 
+  // These compile and load many classes, which is slow on a busy machine.
+  class testTimeouts -> Dictionary =>
+    #{
+      #testTheClassesOfAnExecutionTwice => 120000,
+      #testTheClassesOfTheEngineTwice => 120000,
+      #testTheClassesOfActivitiesTwice => 120000,
+      #testTheProcessClassesTenTimes => 120000
+    }
+
   setUp -> Self =>
     self.bench := EngineBench start: "executionHotReload{System uniqueId}"
     self
@@ -144,6 +153,9 @@ typed TestCase subclass: ExecutionHotReloadTest
       checkAll: #(
         WorkflowBody,
         LoadedCode,
+        ReloadLosses,
+        KeptActivity,
+        QueryProgress,
         QueryState,
         SignalInbox,
         WaitStep,

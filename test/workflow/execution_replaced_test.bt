@@ -144,10 +144,16 @@ typed TestCase subclass: ExecutionReplacedTest
     self assertClean: "wf-1"
 
   testARetryIsStillMadeAfterTheBodyWasLostInTheBackoff -> Nil =>
-    policy := #{#maximumAttempts => 2, #initialInterval => 300}
+    // Compiled before the backoff begins, which must not end before the reload.
+    versions := Reloader versions: 2 of: ReloadedWorkflow
+    policy := #{#maximumAttempts => 2, #initialInterval => 1000}
     self start: "wf-1" mode: {#activity, #failOnce:, #{#retryPolicy => policy}}
     self engine await: "wf-1" event: #ActivityAttemptFailed
-    self reload: ReloadedWorkflow
+    self table at: {#gate, "wf-1"} put: true
+    Reloader load: versions every: 0
+    ScratchCore waitFor: "the new body" until: [(self count: {#runs, "wf-1"}) =:= 2]
+    self awaitReport
+    self letTheNextGo
     self assert: (self resultOf: "wf-1") equals: {0, #worked}
     self assert: (self engine attemptsOf: "wf-1") equals: 2
 
@@ -211,6 +217,8 @@ typed TestCase subclass: ExecutionReplacedTest
     self assert: (self engine await: "wf-1") status equals: #cancelled
     self assert: (self count: {#holding, "wf-1"}) equals: 1
     self assert: (self count: {#noted, "wf-1"}) equals: 1
+    // It was asked to stop, not killed.
+    self assert: (self count: {#heard, "wf-1"}) equals: 1
 
   // === Blocks of the body ===
   testABlockThatDiesInTheBodyIsMadeAgain -> Nil =>
@@ -334,3 +342,252 @@ typed TestCase subclass: ExecutionReplacedTest
     self engine release: "wf-1"
     self assert: (self resultOf: "wf-1") equals: {0, #worked}
     self assertClean: "wf-1"
+
+  // === An activity that must not outlive its step ===
+  taskOf: process :: ExecutionProcess -> Pid =>
+    step :: ActivityStep := process fieldAt: #step
+    step task match: [
+      task :: Pid -> task;
+      _ -> self error: "The activity has no process"
+    ]
+
+  testAnErrorInAHandlerStopsTheActivityOfTheLostBody -> Nil =>
+    self start: "wf-1" mode: #caught
+    self engine awaitEntry: {#holding, "wf-1"}
+    task := self taskOf: self process
+    self reload: ReloadedParts
+    self signal: "wf-1" name: "refuse"
+    {_, second :: String} := self resultOf: "wf-1"
+    self assert: (second includesSubstring: "died: #killed")
+    self deny: task isAlive
+    self assert: (self count: {#holding, "wf-1"}) equals: 1
+
+  testTheNextRunDoesNotTakeOverAnActivityOfTheLastOne -> Nil =>
+    self start: "wf-1" mode: #again
+    self engine awaitEntry: {#holding, "wf-1"}
+    task := self taskOf: self process
+    self reload: ReloadedParts
+    self signal: "wf-1" name: "refuse"
+    // It has the same command id in the next run.
+    self engine awaitEntry: {#holding, "wf-1 next"}
+    self deny: task isAlive
+    self engine release: "wf-1 next"
+    self assert: (self resultOf: "wf-1") equals: {0, #worked}
+    self assert: (self count: {#holding, "wf-1 next"}) equals: 1
+
+  testABodyThatIsLostAgainBeforeItsStepKeepsTheActivity -> Nil =>
+    self start: "wf-1" mode: {#activity, #work:, #{}}
+    self loseBodyAndHoldTheNext
+    self signal: "wf-1" name: "add"
+    // The new body has registered its handlers, and is not in the step yet.
+    self reload: ReloadedParts
+    self letTheNextGo
+    self engine release: "wf-1"
+    self assert: (self resultOf: "wf-1") equals: {1, #worked}
+    self assert: (self count: {#holding, "wf-1"}) equals: 1
+    self assertClean: "wf-1"
+
+  testAnAttemptThatWasAskedToStopDoesNotRunAgain -> Nil =>
+    self start: "wf-1" mode: {#activity, #work:, #{#heartbeatTimeout => 60000}}
+    self engine core cancel: "wf-1"
+    self reload: ReloadedActivity
+    self assert: (self engine await: "wf-1") status equals: #cancelled
+    self assert: (self count: {#holding, "wf-1"}) equals: 1
+
+  testAnActivityThatStartsWhileTheBodyIsReplacedIsKnown -> Nil =>
+    self start: "wf-1" mode: #late
+    // Fill the pool, so that the activity waits in its queue.
+    (1 to: 10) do: [:n | self engine run: "fill-{n}" steps: #({#activity, "fill-{n}"})]
+    (1 to: 10) do: [:n | self engine awaitActivity: "fill-{n}"]
+    self engine release: "wf-1"
+    ScratchCore
+      waitFor: "the activity to be scheduled"
+      until: [
+        ((self engine typesOf: "wf-1") select: [:type | type =:= #ActivityScheduled]) size =:= 2
+      ]
+    self loseBodyAndHoldTheNext
+    self engine open
+    self engine awaitEntry: {#holding, "wf-1 late"}
+    self reload: ReloadedActivity
+    self letTheNextGo
+    ScratchCore
+      waitFor: "the attempt to run again"
+      until: [(self count: {#holding, "wf-1 late"}) =:= 2]
+    self engine release: "wf-1 late"
+    self assert: (self resultOf: "wf-1") equals: {0, #worked}
+    self assertClean: "wf-1"
+
+  // === Heartbeats of a kept activity ===
+  testHeartbeatsCountWhileTheBodyIsReplaced -> Nil =>
+    versions := Reloader versions: 2 of: ReloadedWorkflow
+    self start: "wf-1" mode: {#activity, #beatSlowly:, #{#heartbeatTimeout => 1500}}
+    ScratchCore waitFor: "a beat" until: [(self count: {#slowBeats, "wf-1"}) > 0]
+    self table at: {#quiet, "wf-1"} put: true
+    self table at: {#gate, "wf-1"} put: true
+    process := self process
+    Reloader load: versions every: 0
+    ScratchCore waitFor: "the new body" until: [(self count: {#runs, "wf-1"}) =:= 2]
+    // The timeout is looked at before the first beat that the new body misses.
+    step := (process fieldAt: #kept) step
+    Timer send: {#later, 0, {#heartbeatDue, step token}} to: process after: 0
+    process fieldAt: #kept
+    self table at: {#quiet, "wf-1"} put: false
+    beats := self count: {#slowBeats, "wf-1"}
+    // Longer than the timeout.
+    ScratchCore waitFor: "more beats" until: [(self count: {#slowBeats, "wf-1"}) >= (beats + 10)]
+    self letTheNextGo
+    self engine release: "wf-1"
+    self assert: (self resultOf: "wf-1") equals: {0, #worked}
+    self assertClean: "wf-1"
+
+  testASilentActivityTimesOutWhileTheBodyIsReplaced -> Nil =>
+    self start: "wf-1" mode: {#activity, #work:, #{#heartbeatTimeout => 1000}}
+    self loseBodyAndHoldTheNext
+    self awaitReport
+    self letTheNextGo
+    self assert: (self engine await: "wf-1") status equals: #failed
+    self assert: ((self engine typesOf: "wf-1") includes: #ActivityTimedOut)
+
+  // === What a lost body still does ===
+
+  /// Queue a query whose handler has no code, and then what the body does once
+  /// `key` is released, so that both are handled before the body is dead.
+  queryThenRelease: key :: String -> Nil =>
+    self reload: ReloadedParts
+    process := self process
+    core := self engine core
+    (Erlang sys) suspend: process pid
+    [
+      self background: "query" do: [core query: "wf-1" name: "state"]
+      self await: 1 messagesFor: process
+      self engine release: key
+      self await: 2 messagesFor: process
+    ] ensure: [(Erlang sys) resume: process pid]
+    nil
+
+  await: count :: Integer messagesFor: process :: ExecutionProcess -> Nil =>
+    ScratchCore
+      waitFor: "{count} messages"
+      until: [
+        {_, waiting :: Integer} := (Erlang erlang)
+          process_info: process pid
+          with: #message_queue_len
+        waiting >= count
+      ]
+
+  testALostBodyTakesNoStep -> Nil =>
+    self start: "wf-1" mode: #own
+    self queryThenRelease: "wf-1"
+    self assert: (self answer: "query") equals: "noted"
+    self assert: (self resultOf: "wf-1") equals: {0, #held}
+    self assertClean: "wf-1"
+
+  // Its queries would be left without code.
+  testALostBodyDoesNotCloseTheExecution -> Nil =>
+    self start: "wf-1" mode: #last
+    self queryThenRelease: "wf-1"
+    self assert: (self answer: "query") equals: "noted"
+    self assert: (self resultOf: "wf-1") equals: #held
+    self assert: (self stateOf: "wf-1") equals: "noted"
+
+  testALostBodyDoesNotChangeTheQueryState -> Nil =>
+    self start: "wf-1" mode: #stage
+    self queryThenRelease: "wf-1"
+    self assert: (self answer: "query") equals: "noted"
+    self signal: "wf-1" name: "end"
+    self assert: (self resultOf: "wf-1") equals: {0, 1}
+
+  testASignalThatFindsItsHandlerDeadBetweenStepsIsNotLost -> Nil =>
+    self start: "wf-1" mode: #own
+    self reload: ReloadedParts
+    self signal: "wf-1" name: "add"
+    self engine release: "wf-1"
+    self assert: (self resultOf: "wf-1") equals: {1, #held}
+    self assertClean: "wf-1"
+
+  testAConditionThatHasNoCodeIsMadeAgain -> Nil =>
+    self start: "wf-1" mode: #inner
+    self reload: GatedBlocks
+    2 timesRepeat: [self signal: "wf-1" name: "add"]
+    self assert: (self resultOf: "wf-1") equals: {2, nil}
+    self assertClean: "wf-1"
+
+  testAHeldQueryIsAnsweredByTheNextRun -> Nil =>
+    self start: "wf-1" mode: #wait
+    self table at: {#gate, "wf-1"} put: true
+    core := self engine core
+    noted := "ctx runActivity: ReloadedActivity method: #note: with: #(table, key)"
+    // The changed body never gets as far as the lost one was.
+    changed := noted ++ "\n    key =:= ""wf-1"" ifTrue: [^ctx continueAsNew: (self next: table)]"
+    [
+      Reloader load: ReloadedWorkflow replacing: noted with: changed
+      self background: "query" do: [core query: "wf-1" name: "state"]
+      ScratchCore waitFor: "the query to be held" until: [self heldQueries =:= 1]
+      self letTheNextGo
+      self assert: (self answer: "query") equals: "new"
+    ] ensure: [Reloader restore: ReloadedWorkflow]
+    nil
+
+  // === No more than a few in a minute ===
+  testAnAttemptIsNotRunAgainForEver -> Nil =>
+    self start: "wf-1" mode: {#activity, #work:, #{}}
+    process := self process
+    limit := ReloadLosses limit
+    index := 0
+    (Reloader turns: limit + 1 of: GatedBlocks) do: [:version :: Object |
+      index := index + 1
+      Reloader load: #(version) every: 0
+      (self taskOf: process) kill
+      index <= limit ifTrue: [
+        ScratchCore
+          waitFor: "attempt {index} to run again"
+          until: [
+            (self count: {#holding, "wf-1"}) =:= (index + 1)
+              and: [(self taskOrNilOf: process) notNil]
+          ]
+      ]
+    ]
+    self assert: (self engine await: "wf-1") status equals: #failed
+    self assert: (self count: {#holding, "wf-1"}) equals: limit + 1
+
+  taskOrNilOf: process :: ExecutionProcess -> Pid | Nil =>
+    step :: ActivityStep := process fieldAt: #step
+    step task
+
+  testABodyIsNotReplacedForEver -> Nil =>
+    self start: "wf-1" mode: #wait
+    process := self process
+    limit := ReloadLosses limit
+    index := 0
+    (Reloader turns: limit + 1 of: GatedBlocks) do: [:version :: Object |
+      index := index + 1
+      body :: Pid := process fieldAt: #body
+      Reloader load: #(version) every: 0
+      body kill
+      index <= limit ifTrue: [
+        ScratchCore
+          waitFor: "body {index + 1}"
+          until: [(self count: {#runs, "wf-1"}) =:= (index + 1)]
+      ]
+    ]
+    record := self engine await: "wf-1"
+    self deny: record suspended isNil
+    self assert: (self count: {#runs, "wf-1"}) equals: limit + 1
+
+  // More often than a crash without a load may.
+  testAProcessThatIsKilledAfterALoadHasNotCrashed -> Nil =>
+    self start: "wf-1" mode: #wait
+    count := ExecutionRegistry crashLimit + 1
+    (Reloader turns: count of: GatedBlocks) do: [:version :: Object |
+      process := self process
+      Reloader load: #(version) every: 0
+      process kill
+      ScratchCore
+        waitFor: "a new process"
+        until: [
+          current := self engine processOfOrNil: "wf-1"
+          current isNil or: [current =/= process]
+        ]
+    ]
+    self signal: "wf-1" name: "end"
+    self assert: (self resultOf: "wf-1") equals: {0, 1}

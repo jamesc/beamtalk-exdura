@@ -23,6 +23,11 @@ typed Object subclass: ReloadedParts
     ]
     nil
 
+  /// Handle the signal "refuse" by raising an error.
+  class refuse: ctx :: WorkflowContext -> Nil =>
+    ctx onSignal: "refuse" do: [:_payload :_vars | self error: "refused"]
+    nil
+
   /// A condition that holds once `n` is at least `count`.
   class reaches: count :: Integer -> Block =>
     [:vars :: Dictionary | (vars at: #n) >= count]
