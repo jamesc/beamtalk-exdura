@@ -507,6 +507,18 @@ typed TestCase subclass: HeartbeatTest
     self cancel
     self cancelled: #(#ActivityScheduled, #CancelRequested)
 
+  // The new engine resumes the workflow itself, with the cancel request in its
+  // history and no outcome for the activity.
+  testAnEngineRestartWhileAnActivityStopsDoesNotRunItAgain -> Nil =>
+    self engine run: "wf-1" steps: #({#uncaught, (self drive: #{#heartbeatTimeout => 60000})})
+    self awaitAttempt: 1 of: "a"
+    self cancel
+    self engine await: "wf-1" event: #CancelRequested
+    self assert: (self engine core getExecution: "wf-1") status equals: #running
+    self engine restart
+    self cancelled: #(#ActivityScheduled, #CancelRequested)
+    self assert: (self engine attemptsOf: "a") equals: 1
+
   // === Outside an activity ===
   testOutsideAnActivityTheyRaise -> Nil =>
     #([Activity heartbeat], [Activity heartbeat: 1], [Activity lastHeartbeatDetails]) do: [:send |
