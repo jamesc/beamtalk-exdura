@@ -77,6 +77,22 @@ typed Server subclass: ExecutionRegistry
     ]
     nil
 
+  /// Make sure that no process of this engine outlives it.
+  ///
+  /// The supervisor of the executions stops them before the engine is started
+  /// again. If it was killed itself, they still handle what is in their
+  /// mailboxes, and would write beside the processes that take their place.
+  terminate: _reason :: Object -> Nil =>
+    supervised := (ExecutionSupervisor named: self.executions) match: [
+      Result ok: supervisor -> supervisor isAlive;
+      Result error: _ -> false
+    ]
+    supervised ifTrue: [^nil]
+    left := self.entries values collect: [:entry | entry process]
+      |> select: [:process | process notNil]
+    left do: [:process | process kill]
+    nil
+
   /// Start an execution, and answer its id once `WorkflowStarted` is on
   /// stable storage.
   ///
@@ -271,7 +287,14 @@ typed Server subclass: ExecutionRegistry
   // === From execution processes ===
 
   /// An execution's process asks to run. False means it must stop, because
-  /// it has crashed too often; its execution is then suspended.
+  /// it has crashed too often, and its execution is then suspended; or because
+  /// it is not the one that runs the execution.
+  ///
+  /// The supervisor also starts a process again that was killed after it had
+  /// suspended the execution, but before it stopped. The execution stays
+  /// suspended then, or belongs to the process that `resume:` has started. Two
+  /// processes must never run one execution, because the second to take over
+  /// the history would cut off the first.
   ///
   /// A process that ends an execution or suspends it reports that first. One
   /// that asks again without such a report has crashed.
@@ -282,10 +305,16 @@ typed Server subclass: ExecutionRegistry
     entry := self.entries
       at: key
       ifAbsent: [self entryFor: (ExecutionRecord new: #{#workflowId => workflowId})]
+    owner := entry process
+    refused := owner match: [
+      nil -> entry record suspended notNil;
+      other -> other =/= process and: [other isAlive]
+    ]
+    refused ifTrue: [^false]
     now := Time monotonic: #millisecond
     recent := entry crashes select: [:at | now - at < self class crashWindow]
     // `launch:` entered the first process itself.
-    crashed := entry process notNil and: [entry process =/= process]
+    crashed := owner notNil and: [owner =/= process]
     crashes := crashed ifTrue: [recent addFirst: now] ifFalse: [recent]
     admitted := crashes size < self class crashLimit
     self.entries := self.entries at: key put: (entry withCrashes: crashes |> withProcess: process)

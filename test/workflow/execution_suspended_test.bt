@@ -223,11 +223,13 @@ typed TestCase subclass: ExecutionSuspendedTest
   // Nothing may follow the closing event of the old run, so the swap is
   // finished first.
   testCancelInTheMiddleOfAContinueAsNew -> Nil =>
-    (File mkdir: (self path: "wf-1.etf.new")) unwrap
-    self engine run: "wf-1" steps: #({#again, #({#activity, "a"})})
+    self engine run: "wf-1" steps: #({#hold, "h"}, {#again, #({#activity, "a"})})
+    self engine awaitHold: "h"
+    BlockableStore block: (self path: "wf-1.etf")
+    self engine release: "h"
     self assert: (self engine await: "wf-1") suspended notNil
     old := (self record: "wf-1") runToken
-    (File deleteAll: (self path: "wf-1.etf.new")) unwrap
+    BlockableStore unblock: (self path: "wf-1.etf")
     self engine core cancel: "wf-1"
     self assert: (self record: "wf-1") status equals: #cancelled
     self deny: (self record: "wf-1") runToken =:= old
@@ -317,12 +319,12 @@ typed TestCase subclass: ExecutionSuspendedTest
 
   testACancelThatCannotBeStoredLeavesTheExecutionSuspended -> Nil =>
     self givenDamaged: #({#sleep, 1})
-    (File mkdir: (self path: "wf-1.cancelled.tmp")) unwrap
+    BlockableStore block: (self path: "wf-1.cancelled")
     core := self engine core
     self assert: (self reasonOf: [core cancel: "wf-1"]) equals: {#outcomeUnknown, "wf-1"}
     self assert: (self record: "wf-1") status equals: #running
     self assert: (self record: "wf-1") suspended notNil
-    (File deleteAll: (self path: "wf-1.cancelled.tmp")) unwrap
+    BlockableStore unblock: (self path: "wf-1.cancelled")
     core cancel: "wf-1"
     self assert: (self record: "wf-1") status equals: #cancelled
 

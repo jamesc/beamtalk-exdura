@@ -1,0 +1,392 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A process that is killed inside a write is dead at once, but its write goes
+/// on, and may reach the file only after the next process has read it. Nor may
+/// two living processes run one execution (SPEC.md §5.2).
+///
+/// A test cannot hold a write back inside the kernel. But such a write is no
+/// more than one to a descriptor that was opened before the process died. So
+/// the tests open one, kill the process, and write to it when they choose.
+typed TestCase subclass: ExecutionLateWriteTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "executionLateWriteTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  path -> String => "_build/bt-test-tmp/executionLateWriteTest/events/wf-1.etf"
+
+  executions -> ExecutionSupervisor =>
+    (ExecutionSupervisor named: #executionLateWriteTestExecutions) unwrap
+
+  go: payload :: Object -> Nil =>
+    self engine core signal: "wf-1" name: "go" payload: payload
+
+  /// Run "wf-1", which takes `count` signals "go".
+  waitFor: count :: Integer -> String =>
+    self engine run: "wf-1" steps: ((1 to: count) asList collect: [:_ | {#signal, "go", #infinity}])
+
+  /// The history, opened as `append:` does.
+  openToAppend -> Object =>
+    ((Erlang file) open: self path with: #(#append, #raw, #binary)) unwrap
+
+  signalled: payload :: Object -> ExduraEvent =>
+    ScratchStore event: #SignalReceived payload: #{#signalName => "go", #payload => payload}
+
+  /// The write of the dead process lands: `event`, with the id it had there.
+  land: event :: ExduraEvent id: id :: Integer on: fd :: Object -> Nil =>
+    frame := EventFrame encode: #(event withEventId: id |> withTimestamp: Time nowMs)
+    self assert: ((Erlang file) write: fd with: frame) isOk
+    (Erlang file) close: fd
+    nil
+
+  /// Kill the process, and wait until the next one has replayed.
+  replaceProcess -> Nil =>
+    killed := self engine processOf: "wf-1"
+    killed kill
+    ScratchCore
+      waitFor: "another process"
+      until: [
+        process := self engine processOfOrNil: "wf-1"
+        process notNil and: [process =/= killed]
+      ]
+    self replayed
+
+  /// Wait until the body has got as far as its history. A query is answered
+  /// only after the history is read.
+  replayed -> Nil =>
+    self engine core query: "wf-1" name: "status"
+    nil
+
+  /// The id and the signal payload of every event.
+  recorded -> List =>
+    (self engine history: "wf-1")
+      collect: [:event | {event eventId, event payload at: #payload ifAbsent: [event eventType]}]
+
+  // === A stale write ===
+  testOneThatLandsBeforeTheReadIsKept -> Nil =>
+    self waitFor: 2
+    self land: (self signalled: 1) id: 2 on: self openToAppend
+    self replaceProcess
+    self go: 2
+    self
+      assert: (self engine await: "wf-1") result
+      equals: #(1, 2)
+    self
+      assert: self recorded
+      equals: #({1, #WorkflowStarted}, {2, 1}, {3, 2}, {4, #WorkflowCompleted})
+
+  testOneThatLandsBetweenTheReadAndTheFirstAppendIsLost -> Nil =>
+    self waitFor: 2
+    fd := self openToAppend
+    self replaceProcess
+    self land: (self signalled: #stale) id: 2 on: fd
+    self go: 1
+    self go: 2
+    self endsWithoutTheStaleWrite
+
+  testOneThatLandsAfterTheFirstAppendIsLost -> Nil =>
+    self waitFor: 2
+    fd := self openToAppend
+    self replaceProcess
+    self go: 1
+    self land: (self signalled: #stale) id: 2 on: fd
+    self go: 2
+    self endsWithoutTheStaleWrite
+
+  endsWithoutTheStaleWrite -> Nil =>
+    self
+      assert: (self engine await: "wf-1") result
+      equals: #(1, 2)
+    self
+      assert: self recorded
+      equals: #({1, #WorkflowStarted}, {2, 1}, {3, 2}, {4, #WorkflowCompleted})
+
+  testStaleWritesOfSeveralProcessesAreLost -> Nil =>
+    self waitFor: 2
+    first := self openToAppend
+    self replaceProcess
+    second := self openToAppend
+    self replaceProcess
+    self land: (self signalled: #stale) id: 2 on: second
+    self go: 1
+    self land: (self signalled: #stale) id: 2 on: first
+    self go: 2
+    self endsWithoutTheStaleWrite
+
+  testAStaleHeartbeatIsLost -> Nil =>
+    self engine run: "wf-1" steps: #({#activity, "a"}, {#signal, "go", #infinity})
+    self engine awaitActivity: "a"
+    fd := self openToAppend
+    self replaceProcess
+    self
+      land: (ScratchStore event: #ActivityHeartbeat payload: #{#commandId => 2, #details => #stale})
+      id: 3
+      on: fd
+    self engine open
+    self engine await: "wf-1" event: #ActivityCompleted
+    self go: 1
+    self
+      assert: (self engine await: "wf-1") status
+      equals: #completed
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #ActivityCompleted, #SignalReceived,
+        #WorkflowCompleted
+      )
+
+  testOneOfTheOldRunIsLostAfterAContinueAsNew -> Nil =>
+    again := {#again, #({#signal, "go", #infinity}, {#signal, "go", #infinity})}
+    self engine run: "wf-1" steps: #({#hold, "a"}, again)
+    self engine awaitHold: "a"
+    old := (self engine core getExecution: "wf-1") runToken
+    fd := self openToAppend
+    self engine release: "a"
+    ScratchCore
+      waitFor: "the next run"
+      until: [(self engine core getExecution: "wf-1") runToken =/= old]
+    self replaceProcess
+    self go: 1
+    self land: (self signalled: #stale) id: 2 on: fd
+    self go: 2
+    self endsWithoutTheStaleWrite
+
+  // === A suspended execution ===
+
+  /// Suspend "wf-1" by three kills, and answer a descriptor of the last
+  /// process.
+  suspendByKills -> Object =>
+    self replaceProcess
+    self replaceProcess
+    fd := self openToAppend
+    (self engine processOf: "wf-1") kill
+    self assert: (self engine await: "wf-1") suspended notNil
+    fd
+
+  testOneThatLandsAfterAResumeIsLost -> Nil =>
+    self waitFor: 2
+    fd := self suspendByKills
+    self engine core resume: "wf-1"
+    self replayed
+    self land: (self signalled: #stale) id: 2 on: fd
+    self go: 1
+    self go: 2
+    self endsWithoutTheStaleWrite
+
+  testOneThatLandsAfterACancelIsLost -> Nil =>
+    self waitFor: 2
+    fd := self suspendByKills
+    self engine core cancel: "wf-1"
+    self land: (self signalled: #stale) id: 2 on: fd
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #CancelRequested, #WorkflowCancelled)
+
+  // === A history that is not in order ===
+
+  // Which of the two events 2 the workflow has acted on cannot be told.
+  testARepeatedEventSuspends -> Nil =>
+    self waitFor: 2
+    self engine core stop
+    self land: (self signalled: 1) id: 2 on: self openToAppend
+    self land: (self signalled: 2) id: 2 on: self openToAppend
+    self suspendsWith: "event 2 comes after event 2, where event 3 belongs"
+
+  testAMissingEventSuspends -> Nil =>
+    self waitFor: 2
+    self engine core stop
+    self land: (self signalled: 1) id: 3 on: self openToAppend
+    self suspendsWith: "event 3 comes after event 1, where event 2 belongs"
+
+  suspendsWith: problem :: String -> Nil =>
+    before := (File readBinary: self path) unwrap
+    self restartStopped
+    record := self engine await: "wf-1"
+    self assert: record status equals: #running
+    self assert: (record suspended includesSubstring: problem)
+    self assert: (File readBinary: self path) unwrap equals: before
+
+  restartStopped -> Nil =>
+    core := ScratchCore
+      restart: "executionLateWriteTest"
+      limit: 10
+      dataDir: "_build/bt-test-tmp/executionLateWriteTest"
+    (Ets named: self engine table) at: #core put: core
+    nil
+
+  // === A take-over that fails ===
+  testAHistoryThatCannotBeTakenOverIsLeftAsItIs -> Nil =>
+    self waitFor: 1
+    before := (File readBinary: self path) unwrap
+    BlockableStore block: self path
+    (self engine processOf: "wf-1") kill
+    self assert: ((self engine await: "wf-1") suspended includesSubstring: "wf-1.etf.new")
+    self assert: (File readBinary: self path) unwrap equals: before
+    BlockableStore unblock: self path
+    self engine core resume: "wf-1"
+    self go: 1
+    self assert: (self engine await: "wf-1") result equals: #(1)
+
+  // === Two living processes ===
+
+  /// Start one more process for "wf-1", as the supervisor does with one that
+  /// it does not know to be replaced, and wait until it has stopped.
+  startAnother -> Nil =>
+    another := (self executions startChild: #{
+      #workflowId => "wf-1",
+      #store => (ScratchCore storeOf: "executionLateWriteTest"),
+      #registry => #executionLateWriteTestRegistry,
+      #pool => #executionLateWriteTestPool
+    }
+    ) unwrap
+    ScratchCore waitFor: "the other process to stop" until: [another isAlive not]
+
+  testAnotherProcessOfARunningExecutionStops -> Nil =>
+    self waitFor: 2
+    process := self engine processOf: "wf-1"
+    self go: 1
+    self startAnother
+    self assert: (self engine processOf: "wf-1") equals: process
+    self go: 2
+    self endsWithoutTheStaleWrite
+
+  // It was killed after it had suspended the execution, but before it stopped.
+  testAnotherProcessOfASuspendedExecutionStops -> Nil =>
+    self waitFor: 2
+    self suspendByKills
+    self startAnother
+    self assert: (self engine core getExecution: "wf-1") suspended notNil
+    self engine core resume: "wf-1"
+    self startAnother
+    self go: 1
+    self go: 2
+    self endsWithoutTheStaleWrite
+
+  // Nobody stops the processes of a supervisor that was killed. One still
+  // takes the signal that is in its mailbox. It is held back here until the
+  // engine has started again.
+  testAProcessDoesNotOutliveItsEngine -> Nil =>
+    self waitFor: 2
+    old := self engine processOf: "wf-1"
+    registry := self engine core registry pid
+    (Erlang erlang) suspend_process: old pid
+    old signal: "go" payload: #stale!
+    supervisor :: Pid := (Erlang erlang) whereis: #executionLateWriteTestExecutions
+    supervisor kill
+    ScratchCore
+      waitFor: "another registry"
+      until: [(Result tryDo: [self engine core registry pid =/= registry]) valueOr: false]
+    self replayed
+    self deny: old isAlive
+    self go: 1
+    self go: 2
+    self endsWithoutTheStaleWrite
+
+  // === Random kills ===
+
+  // Two kills for each of 500 executions, since a third would suspend it. After
+  // the first, a write of the dead process lands at a random time. The second
+  // comes inside a file operation, if one is seen in time. Every signal that was
+  // answered must be there once, and no other more than once.
+  testKillsInTheMiddleOfWrites -> Nil =>
+    ids := (1 to: 500) asList collect: [:n | "kill-{n}"]
+    // Many at once, so that their writes and syncs keep each other waiting.
+    workers := (0 to: 19) asList collect: [:worker |
+      [
+        (ids drop: worker * 25)
+          |> take: 25
+          |> do: [:id | self killTwice: id steps: self twelveValues]
+      ]
+    ]
+    (Parallel all: workers timeout: 60000) do: [:done | done unwrap]
+    ids do: [:id |
+      self engine core signal: id name: "end" payload: #end
+      record := self engine await: id
+      history := self engine history: id
+      self assert: record suspended isNil
+      self assert: (history collect: [:event | event eventId]) equals: (1 to: history size) asList
+      kept := history select: [:event | event eventType =:= #ValueRecorded]
+      answers :: List := record result
+      self assert: (answers take: 12) equals: (kept collect: [:event | event payload at: #value])
+      self assert: kept size equals: 12
+      signals := history select: [:event | event eventType =:= #SignalReceived]
+      sent := signals collect: [:event | event payload at: #payload]
+      self assert: sent unique size equals: sent size
+      answered :: List := (Ets named: self engine table) at: {#answered, id}
+      self assert: (answered allSatisfy: [:n :: Integer | sent includes: n])
+      self assert: history size equals: 14 + sent size
+    ]
+
+  twelveValues -> List(Tuple) =>
+    values :: List(Tuple) := (1 to: 12) asList collect: [:_ | {#now}]
+    values add: {#signal, "end", #infinity}
+
+  killTwice: id :: String steps: steps :: List -> Nil =>
+    self engine run: id steps: steps
+    engine := self engine
+    sender := (Erlang erlang) spawn: [
+      answered := #()
+      (1 to: 8) do: [:n |
+        (ScratchStore reasonFrom: [engine core signal: id name: "note" payload: n]) isNil
+          ifTrue: [answered := answered add: n]
+      ]
+      (Ets named: engine table) at: {#answered, id} put: answered
+    ]
+    first := self killWithALateWrite: id
+    ScratchCore waitFor: "another process" until: [(self engine processOf: id) =/= first]
+    self killInAWrite: (self engine processOf: id)
+    ScratchCore waitFor: "the signals to be sent" until: [sender isAlive not]
+
+  /// Kill the process of an execution between two writes of its own, and have
+  /// one more land within the next milliseconds. Answers the process.
+  killWithALateWrite: id :: String -> ExecutionProcess =>
+    Timer sleep: (Random nextInteger: 4) - 1
+    process := self engine processOf: id
+    self freeze: process pid
+    path := self path replaceAll: "wf-1" with: id
+    next := (self engine history: id) size + 1
+    fd := ((Erlang file) open: path with: #(#append, #raw, #binary)) unwrap
+    frame := EventFrame encode: #(
+      (self signalled: #late) withEventId: next |> withTimestamp: Time nowMs
+    )
+    process kill
+    Timer sleep: (Random nextInteger: 4) - 1
+    (Erlang file) write: fd with: frame
+    (Erlang file) close: fd
+    process
+
+  /// Suspend a process while it is not in a file operation.
+  freeze: pid :: Pid -> Nil =>
+    [
+      (Erlang erlang) suspend_process: pid
+      ((Erlang erlang) process_info: pid with: #current_function) match: [
+        {_, {#prim_file, _, _}} -> true;
+        _ -> false
+      ]
+    ] whileTrue: [(Erlang erlang) resume_process: pid]
+    nil
+
+  /// Kill a process after a random time, and inside a file operation if it
+  /// comes to one soon. Answers the process.
+  killInAWrite: process :: ExecutionProcess -> ExecutionProcess =>
+    skip := (Random nextInteger: 60)
+    looks := 0
+    [looks < 2000 and: [skip > 0]] whileTrue: [
+      looks := looks + 1
+      ((Erlang erlang) process_info: process pid with: #current_function) match: [
+        {_, {#prim_file, _, _}} -> skip := skip - 1;
+        _ -> nil
+      ]
+    ]
+    process kill
+    process

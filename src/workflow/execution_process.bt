@@ -9,7 +9,8 @@
 /// known. Activities, timers and the end of the body arrive as messages, so
 /// nothing here waits.
 ///
-/// The process always begins by reading the history. With no history it
+/// The process always begins by taking over the history, so that a write its
+/// predecessor was killed in can no longer reach it. With no history it
 /// starts the first run. Otherwise it runs the body from the top and hands
 /// each step its recorded outcome until the history ends.
 ///
@@ -126,11 +127,13 @@ typed Server subclass: ExecutionProcess
       self stopWith: #normal
       ^nil
     ]
+    // A predecessor may have died while it wrote the marker.
+    DurableFile settle
     // Such an execution is closed, whatever its history holds (SPEC.md §6.3).
     (self.store isMarkedCancelled: self.workflowId) ifTrue: [
       ^(self.store recordFor: self.workflowId) ifNotNil: [:marked | self closeByMarker: marked]
     ]
-    (Result tryDo: [self.store repair: self.workflowId]) match: [
+    (Result tryDo: [self.store takeOver: self.workflowId]) match: [
       Result ok: events -> events isEmpty ifTrue: [self startRun] ifFalse: [self replay: events];
       Result error: e -> self cannotReplay: e message
     ]
@@ -575,11 +578,6 @@ typed Server subclass: ExecutionProcess
   startRun -> Nil =>
     (self.workflowType isNil or: [self.cancelling notNil])
       ifTrue: [^self cannotReplay: "It has no history"]
-    // A first append that was cut short leaves an empty file.
-    (Result tryDo: [self.store deleteEmpty: self.workflowId]) match: [
-      Result ok: _ -> nil;
-      Result error: e -> ^self suspend: e message
-    ]
     self.record := ExecutionRecord new: #{
       #workflowId => self.workflowId,
       #workflowType => self.workflowType,

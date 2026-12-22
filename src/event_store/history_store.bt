@@ -8,21 +8,29 @@
 /// value that any process can hold, and every operation runs in the caller,
 /// so one execution's appends never wait for another's. The store keeps
 /// no state in memory and takes no locks: only the process that owns an
-/// execution may append to, repair or delete its files (§5.2).
+/// execution may change its files (§5.2).
+///
+/// A write of a process that was killed can still happen after its death
+/// (see `DurableFile`). So a process becomes the owner with `takeOver:`, which
+/// gives the history a new file. The late write goes to the old one, and is
+/// lost. It was never acknowledged.
 ///
 /// The files, for a workflow id `<id>`:
 ///
 /// - `FORMAT`: `exdura-3`, written before any event file.
 /// - `events/<id>.etf`: the history of the current run, as `EventFrame`s.
-/// - `events/<id>.etf.new`: the next run, while continue-as-new swaps it in.
-/// - `events/<id>.etf.torn`: bytes `repair:` cut from the history. A second
-///   repair adds to it.
+/// - `events/<id>.etf.<n>.new`: a new file for the history, until it is
+///   renamed over the old one. `<n>` is another number each time, so a late
+///   write or open never touches the file of another process.
+/// - `events/<id>.etf.torn`: bytes `takeOver:` cut from the history. It adds
+///   to those that are there.
 /// - `events/<id>.cancelled`: the record of an execution that was cancelled
-///   although its history could not be appended to (§6.3).
+///   although its history could not be appended to (§6.3). It is written
+///   through `events/<id>.cancelled.<n>.new`.
 ///
 /// An operation that fails raises an `EventStoreError`. An append that
 /// raised may or may not have reached the file, and may have left a torn
-/// tail; the owner must stop appending, and call `repair:` before it goes on.
+/// tail; the owner must stop appending, and call `takeOver:` before it goes on.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -94,7 +102,7 @@ typed Value subclass: HistoryStore
   /// storage when this answers.
   ///
   /// Raises an `EventStoreError` if a write or fsync fails, if `lastEventId`
-  /// is 0 and the file already exists (`#eexist`), or if it is not 0 and there
+  /// is 0 and there is a history already (`#eexist`), or if it is not 0 and there
   /// is no file (`#noHistory`).
   ///
   ///   store append: "wf-1" after: 3 events: #(completed)
@@ -107,7 +115,16 @@ typed Value subclass: HistoryStore
     stamped := self stamp: events after: lastEventId
     frames := EventFrame encode: stamped
     lastEventId =:= 0
-      ifTrue: [DurableFile create: path contents: frames]
+      ifTrue: [
+        ((DurableFile sizeOf: path) ifNil: [0]) =:= 0 ifFalse: [
+          EventStoreError
+            signal: "There is a history of {workflowId} already"
+            reason: {#io, path, #eexist}
+        ]
+        // It appears whole or not at all, so a process that is killed here
+        // leaves nothing in the way of the next one.
+        DurableFile replace: path contents: frames staging: (self stagingFor: path)
+      ]
       ifFalse: [
         (DurableFile sizeOf: path) isNil ifTrue: [
           EventStoreError
@@ -188,35 +205,39 @@ typed Value subclass: HistoryStore
   // These change files. Only call them for an execution that has no
   // running process, or from that process before it appends.
 
-  /// Make a history fit to append to, and answer its events.
+  /// Make the caller the only writer of a history, and answer its events.
   ///
-  /// A torn final frame is moved to `<id>.etf.torn` and logged, and the
-  /// history is cut back to the frames before it; that can leave the file
-  /// empty (see `deleteEmpty:`). Then the file and its directory are fsynced,
-  /// because a process that died in an append may have left either unsynced.
-  /// Raises an `EventStoreError`, and changes nothing, if the history is
-  /// damaged in any other way.
+  /// The complete frames are copied to a new file, which is fsynced and renamed
+  /// over the old one. Whatever an earlier owner still writes goes to the old
+  /// file. A torn final frame is not copied. It is moved to `<id>.etf.torn` and
+  /// logged; that can leave an empty file (see `deleteEmpty:`).
   ///
-  ///   store repair: "wf-1"   // => #(ExduraEvent(1: WorkflowStarted), ...)
-  repair: workflowId :: String -> List(ExduraEvent) =>
+  /// Raises an `EventStoreError` if the history is damaged in any other way, or
+  /// if a file operation fails. The history is then as it was.
+  ///
+  ///   store takeOver: "wf-1"   // => #(ExduraEvent(1: WorkflowStarted), ...)
+  takeOver: workflowId :: String -> List(ExduraEvent) =>
     path := self historyPath: workflowId
+    DurableFile settle
     bytes := DurableFile contentsOf: path
     bytes isNil ifTrue: [^#()]
     scan := self decode: bytes for: workflowId
     scan ending =:= #torn ifTrue: [
       torn := bytes size - scan goodBytes
-      DurableFile append: "{path}.torn" contents: (bytes part: scan goodBytes size: torn);
-        syncDirectory: self eventsDir;
-        truncate: path to: scan goodBytes
+      DurableFile
+        append: "{path}.torn"
+        contents: (bytes part: scan goodBytes size: torn); syncDirectory: self eventsDir
       Logger
         warning: "exdura: moved {torn} bytes of an unfinished append from the history of {workflowId} to {path}.torn"
         metadata: #{#workflowId => workflowId, #offset => scan goodBytes, #size => torn}
     ]
-    DurableFile sync: path
-    DurableFile syncDirectory: self eventsDir
+    DurableFile
+      replace: path
+      contents: (bytes part: 0 size: scan goodBytes)
+      staging: (self stagingFor: path)
     scan events
 
-  /// Delete a history file that holds no bytes, as `repair:` leaves it when
+  /// Delete a history file that holds no bytes, as `takeOver:` leaves it when
   /// the first append of an execution was cut short. Answers whether it did.
   /// A file with a `.cancelled` marker is kept, and so is one with any bytes
   /// in it.
@@ -229,15 +250,20 @@ typed Value subclass: HistoryStore
     DurableFile delete: path
     true
 
-  /// Delete the files a crash left behind before their rename: next runs
-  /// that were never swapped in, and unfinished markers. Answers their names.
-  /// One that cannot be deleted is logged and stays, and does not keep the
-  /// others.
+  /// Delete the files a crash left behind before their rename. Answers their
+  /// names. One that cannot be deleted is logged and stays, and does not keep
+  /// the others.
   ///
-  ///   store deleteLeftovers   // => #("wf-1.etf.new")
+  /// Only call it while no execution has a running process, because the file
+  /// may be one that a process is about to rename.
+  ///
+  ///   store deleteLeftovers   // => #("wf-1.etf.7.new")
   deleteLeftovers -> List(String) =>
-    leftovers := (DurableFile namesIn: self eventsDir)
-      select: [:name | (name endsWith: ".etf.new") or: [name endsWith: ".cancelled.tmp"]]
+    DurableFile settle
+    leftovers := (DurableFile namesIn: self eventsDir) select: [:name |
+      (name endsWith: ".new")
+        and: [(name includesSubstring: ".etf.") or: [name includesSubstring: ".cancelled."]]
+    ]
     leftovers select: [:name |
       (Result tryDo: [DurableFile delete: "{self eventsDir}/{name}"]) match: [
         Result ok: _ -> true;
@@ -252,21 +278,29 @@ typed Value subclass: HistoryStore
   /// record, or nil if the id has none (SPEC.md §6.2).
   ///
   /// One with a `.cancelled` marker is closed, and its history is left as it
-  /// is. Otherwise the history is repaired, and deleted if nothing is left of
-  /// it. If it ends in `WorkflowContinuedAsNew`, it is replaced by that of the
-  /// next run. Raises an `EventStoreError` if the history is damaged, or if a
-  /// file operation fails.
+  /// is. Otherwise a torn tail is cut from the history, which is deleted if
+  /// nothing is left of it. If it ends in `WorkflowContinuedAsNew`, it is
+  /// replaced by that of the next run. A history that is open is only read: the
+  /// process that goes on with it must take it over. Raises an
+  /// `EventStoreError` if the history is damaged, or if a file operation fails.
   ///
   ///   (store recover: "wf-1") status   // => #running
   recover: workflowId :: String -> ExecutionRecord | Nil =>
     (self isMarkedCancelled: workflowId) ifTrue: [^self readMarker: workflowId]
-    events := self repair: workflowId
+    scan := self scan: workflowId
+    events := scan ending =:= #torn ifTrue: [self takeOver: workflowId] ifFalse: [scan events]
     events isEmpty ifTrue: [
       self deleteEmpty: workflowId
       ^nil
     ]
     record := ExecutionRecord fromHistory: workflowId events: events
     last := events last
+    record isClosed ifTrue: [
+      // The process that closed it may have died before the sync.
+      DurableFile sync: (self historyPath: workflowId)
+      DurableFile syncDirectory: self eventsDir
+      ^record
+    ]
     last eventType =:= #WorkflowContinuedAsNew ifFalse: [^record]
     next := record startOfNextRun: last
     ExecutionRecord fromHistory: workflowId events: (self startNextRun: workflowId events: #(next))
@@ -277,15 +311,18 @@ typed Value subclass: HistoryStore
   /// them as stored, numbered from 1.
   ///
   /// The caller has already appended `WorkflowContinuedAsNew`. The new run is
-  /// written to `<id>.etf.new`, fsynced and renamed over the history, so a
-  /// crash leaves one run or the other, whole.
+  /// written to a new file, fsynced and renamed over the history, so a crash
+  /// leaves one run or the other, whole.
   ///
   ///   store startNextRun: "wf-1" events: #(started)
   ///   // => #(ExduraEvent(1: WorkflowStarted))
   startNextRun: workflowId :: String events: events :: List(ExduraEvent) -> List(ExduraEvent) =>
     path := self historyPath: workflowId
     stamped := self stamp: events after: 0
-    DurableFile replace: path contents: (EventFrame encode: stamped) staging: "{path}.new"
+    DurableFile
+      replace: path
+      contents: (EventFrame encode: stamped)
+      staging: (self stagingFor: path)
     stamped
 
   // === Records ===
@@ -330,7 +367,7 @@ typed Value subclass: HistoryStore
     DurableFile
       replace: path
       contents: (EventFrame encodeTerm: closed asMarker)
-      staging: "{path}.tmp"
+      staging: (self stagingFor: path)
     closed
 
   /// Whether an execution has a `.cancelled` marker.
@@ -349,6 +386,9 @@ typed Value subclass: HistoryStore
 
   markerPath: workflowId :: String -> String =>
     "{self eventsDir}/{WorkflowId requireAnyId: workflowId}.cancelled"
+
+  /// The file that is renamed over `path`, another one each time.
+  stagingFor: path :: String -> String => "{path}.{System uniqueId}.new"
 
   stamp: events :: List(ExduraEvent) after: lastEventId :: Integer -> List(ExduraEvent) =>
     now := Time nowMs

@@ -67,6 +67,10 @@ typed TestCase subclass: DurableFileTest
       )
       equals: {1, 2}
 
+  testATakeOverIsOneWriteAndSyncsTheFileAndTheDirectory -> Nil =>
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    self assert: (self countIn: [self.store takeOver: "wf-1"]) equals: {1, 2}
+
   testReadingNeitherWritesNorSyncs -> Nil =>
     self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
     self
@@ -114,6 +118,48 @@ typed TestCase subclass: DurableFileTest
     reason := ScratchStore reasonFrom: [self.store startNextRun: "wf-1" events: #(self event)]
     {#io, failedPath, _} := reason
     self assert: failedPath equals: path
+
+  // === Renames of a process that has died ===
+
+  /// Run `write` in a process that is killed while its rename waits in the file
+  /// server. Meanwhile another process takes over "wf-1". Answers what that one
+  /// read.
+  takeOverDuring: write :: Block(Object) -> Object =>
+    store := self.store
+    table := Ets new: "taken{System uniqueId}" asAtom type: #set
+    (Erlang sys) suspend: #file_server_2
+    [
+      writer := (Erlang erlang) spawn: write
+      ScratchCore waitFor: "the rename to be asked for" until: [self waitingForFileServer >= 1]
+      writer kill
+      (Erlang erlang) spawn: [table at: #events put: (store takeOver: "wf-1")]
+      ScratchCore
+        waitFor: "the other process to wait or end"
+        until: [self waitingForFileServer >= 2 or: [table includesKey: #events]]
+    ] ensure: [(Erlang sys) resume: #file_server_2]
+    ScratchCore waitFor: "the history to be taken over" until: [table includesKey: #events]
+    DurableFile settle
+    table at: #events
+
+  waitingForFileServer -> Integer =>
+    server := (Erlang erlang) whereis: #file_server_2
+    {_, length} := (Erlang erlang) process_info: server with: #message_queue_len
+    length
+
+  testATakeOverWaitsForTheSwapOfADeadProcess -> Nil =>
+    store := self.store
+    store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1", self event)
+    taken := self
+      takeOverDuring: [store startNextRun: "wf-1" events: #(ScratchStore started: "wf-1")]
+    self assert: taken equals: (store read: "wf-1")
+    self assert: (store read: "wf-1") size equals: 1
+
+  testATakeOverWaitsForTheFirstAppendOfADeadProcess -> Nil =>
+    store := self.store
+    taken := self
+      takeOverDuring: [store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")]
+    self assert: taken equals: (store read: "wf-1")
+    self assert: (store read: "wf-1") size equals: 1
 
   // One history is a pipe that nobody reads, so its append cannot finish.
   // The other append must not wait for it.

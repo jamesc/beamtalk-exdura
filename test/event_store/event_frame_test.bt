@@ -89,6 +89,27 @@ typed TestCase subclass: EventFrameTest
     scan := EventFrame decode: (EventFrame encodeTerm: #{#eventId => 1})
     self assert: scan ending equals: #damaged
 
+  /// What is wrong with a history whose events have these ids.
+  problemOf: ids :: List(Integer) -> String | Nil =>
+    events := ids collect: [:id | self events first withEventId: id]
+    scan := EventFrame decode: (EventFrame encode: events)
+    self assert: scan ending equals: #damaged
+    scan problem
+
+  testIdsThatDoNotCountUpAreDamage -> Nil =>
+    self
+      assert: (self problemOf: #(1, 2, 2, 3))
+      equals: "event 2 comes after event 2, where event 3 belongs"
+    self
+      assert: (self problemOf: #(1, 3))
+      equals: "event 3 comes after event 1, where event 2 belongs"
+    self
+      assert: (self problemOf: #(1, 2, 3, 1))
+      equals: "event 1 comes after event 3, where event 4 belongs"
+    self
+      assert: (self problemOf: #(2))
+      equals: "event 2 is the first, where event 1 belongs"
+
   // After a restart the atoms in a payload may not exist yet. The event's
   // own atoms do, so only the payload value is hand-built here, as the
   // external format of a symbol nothing in this node has named.

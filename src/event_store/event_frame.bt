@@ -52,12 +52,14 @@ typed Object subclass: EventFrame
     <<size:32, lengthCrc:32, etfCrc:32, etf/binary>>
 
   /// Read consecutive frames up to the end of `bytes`, a torn frame, or a
-  /// damaged one.
+  /// damaged one. The events must have the ids 1, 2, 3 and so on. One that is
+  /// repeated, missing or out of order is damage too.
   ///
   ///   EventFrame decode: bytes   // => a HistoryScan
   class decode: bytes :: Binary -> HistoryScan =>
     events := #()
     offset := 0
+    lastId := 0
     total := bytes size
     [offset < total] whileTrue: [
       (self frameIn: bytes at: offset) match: [
@@ -66,6 +68,15 @@ typed Object subclass: EventFrame
           event isNil ifTrue: [
             ^self scan: events upTo: offset ending: #damaged problem: "the term is not an event"
           ]
+          event eventId =:= (lastId + 1) ifFalse: [
+            place := lastId =:= 0 ifTrue: ["is the first"] ifFalse: ["comes after event {lastId}"]
+            ^self
+              scan: events
+              upTo: offset
+              ending: #damaged
+              problem: "event {event eventId printString} {place}, where event {lastId + 1} belongs"
+          ]
+          lastId := lastId + 1
           events := events addFirst: event
           offset := next
         ] value;
