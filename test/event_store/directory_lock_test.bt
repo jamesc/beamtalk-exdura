@@ -134,6 +134,14 @@ typed TestCase subclass: DirectoryLockTest
     self assert: (DirectoryLock holderOf: self.dir) equals: {#held, "engine 4"}
     self assert: self names equals: #("4")
 
+  // The listing is old, and the file at its own number is that of another engine.
+  testOneWhoseNumberWasUsedAgainGivesWay -> Nil =>
+    arguments := #{#dataDir => self.dir, #holder => "stale", #usedAgain => true}
+    refusal :: Object := self refusalOf: [StaleDirectoryLock spawnWith: arguments]
+    self assert: (refusal printString includesSubstring: "is in use by engine 4")
+    self assert: (DirectoryLock holderOf: self.dir) equals: {#held, "engine 4"}
+    self assert: self names equals: #("1", "4")
+
   // The proof in the class needs this order.
   testOldNumbersAreDeletedInAscendingOrder -> Nil =>
     names := #("10", "x.new", "9", "12", "007", "2", "11", "notes")
@@ -141,22 +149,13 @@ typed TestCase subclass: DirectoryLockTest
 
   // === Many OS processes ===
 
-  // A peer that has the directory is killed, and the others try again at once.
-  testOneOfManyProcessesGetsADirectory -> Nil =>
+  // It takes seconds to start a peer, so both parts use the same ones.
+  testManyProcesses -> Nil =>
     peers := self startPeers: 4
-    (1 to: 4) do: [:round |
-      outcomes := self on: peers call: #class_take:as: args: [:n | #(self.dir, "{round}-{n}")]
-      won := (1 to: 4) asList select: [:n | (outcomes at: n) =:= #won]
-      self assert: won size equals: 1
-      winner := won first
-      self assert: (DirectoryLock holderOf: self.dir) equals: {#held, "{round}-{winner}"}
-      OS run: "kill -9 {PeerNode osPidOf: (peers at: winner)}"
-      peers := peers
-        collect: [:peer | peer =:= (peers at: winner) ifTrue: [self startPeer] ifFalse: [peer]]
-    ]
+    self assertNoTwoHaveItAtOnce: peers
+    self assertOneGetsItAfterAKill: peers
 
-  testNoTwoProcessesHaveADirectoryAtOnce -> Nil =>
-    peers := self startPeers: 4
+  assertNoTwoHaveItAtOnce: peers :: List(Pid) -> Nil =>
     marker := self.dir ++ "/marker"
     outcomes := self on: peers call: #class_race:marker:times: args: [:_ | #(self.dir, marker, 150)]
     outcomes do: [:outcome :: Tuple |
@@ -165,6 +164,23 @@ typed TestCase subclass: DirectoryLockTest
       self assert: clashes equals: 0
     ]
     self assert: (DirectoryLock holderOf: self.dir) equals: nil
+
+  // The peer that has the directory is killed, and the others and a new one try
+  // again at once.
+  assertOneGetsItAfterAKill: started :: List(Pid) -> Nil =>
+    peers := started
+    (1 to: 4) do: [:round |
+      outcomes := self on: peers call: #class_take:as: args: [:n | #(self.dir, "{round}-{n}")]
+      won := (1 to: 4) asList select: [:n | (outcomes at: n) =:= #won]
+      self assert: won size equals: 1
+      winner := won first
+      self assert: (DirectoryLock holderOf: self.dir) equals: {#held, "{round}-{winner}"}
+      OS run: "kill -9 {PeerNode osPidOf: (peers at: winner)}"
+      round < 4 ifTrue: [
+        peers := peers
+          collect: [:peer | peer =:= (peers at: winner) ifTrue: [self startPeer] ifFalse: [peer]]
+      ]
+    ]
 
   startPeer -> Pid =>
     peer := PeerNode start
@@ -279,6 +295,18 @@ typed TestCase subclass: DirectoryLockTest
     self assert: (refusal printString includesSubstring: "Failed to list {self.dir}/lock: ")
     self assert: (refusal printString includesSubstring: "enotdir")
 
+  // As on some file systems in user space. Each would let every engine in, or none.
+  testAFileSystemWhereALinkIsAnotherSocket -> Nil =>
+    #(#anotherFile, #nobodyListens) do: [:fault |
+      arguments := #{#dataDir => self.dir, #holder => "split", #fault => fault}
+      refusal :: Object := self refusalOf: [SplitDirectoryLock spawnWith: arguments]
+      self assert: (refusal printString includesSubstring: "Failed to lock {self.dir}/lock: ")
+      self assert: (refusal printString includesSubstring: "enotsup")
+      self assert: self names equals: #()
+    ]
+    self start: "first"
+    self assert: self.dir isHeldBy: "first"
+
   testNoPathIsShortEnough -> Nil =>
     name := "n" repeat: 100
     reason := ScratchStore
@@ -298,14 +326,12 @@ typed TestCase subclass: DirectoryLockTest
   testAReloadDoesNotGiveItUp -> Nil =>
     lock := self start: "first"
     #(DirectoryLock, DurableFile, EventStoreError) do: [:class |
-      Reloader reload: class times: 2 every: 0
+      // The second one is what the build made.
+      Reloader load: (Reloader turns: 2 of: class) every: 0
       self assert: lock isAlive
       self assert: self.dir isHeldBy: "first"
       self assert: self names equals: #("1")
     ]
-    Reloader restore: DirectoryLock
-    Reloader restore: DurableFile
-    Reloader restore: EventStoreError
     lock stop
     self start: "second"
     self assert: self.dir isHeldBy: "second"

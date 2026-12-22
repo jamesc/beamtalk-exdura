@@ -32,6 +32,15 @@ type LockProbe = Tuple | #dead | #gone
 /// number was linked after `k`, so its list had `k`, and it deleted `k` before
 /// `h`. So the file of `k` is gone when its engine looks.
 ///
+/// An engine knows its own file by the inode. A system can use the inode of a
+/// deleted file again, but not while a socket that is bound to it is open. So the
+/// engine must not close its socket before it has looked.
+///
+/// All this needs a file system where a second link to a socket is the same
+/// socket. Some that run in user space (FUSE) make it another one, where nobody
+/// listens, so every engine would look dead. An engine tries that out before it
+/// links a number, and does not start there.
+///
 /// The holder answers each connection with a line that says who it is.
 ///
 /// The socket is a file in the directory, so it does not matter by which path
@@ -355,6 +364,7 @@ typed Server subclass: DirectoryLock
     lock := DirectoryLock
     staging := "{lock freshName}.new"
     self.socket := lock listenAt: staging in: self.dataDir
+    self checkLinksTo: staging
     path := lock pathOf: number printString in: self.dataDir
     file := lock fileAt: (lock pathOf: staging in: self.dataDir)
     linked := (Erlang file) make_link: (lock pathOf: staging in: self.dataDir) with: path
@@ -375,6 +385,32 @@ typed Server subclass: DirectoryLock
           ifTrue: [number]
           ifFalse: [self giveWay]
     ]
+
+  /// Raise an error if a second link to the socket `name` is not the same socket
+  /// on this file system. It leaves no file behind then. If the link cannot be
+  /// made, or somebody deletes it, that shows when the number is linked.
+  checkLinksTo: name :: String -> Nil =>
+    lock := DirectoryLock
+    twin := "{lock freshName}.new"
+    [
+      (self link: name to: twin) isOk ifFalse: [^nil]
+      file := lock fileAt: (lock pathOf: name in: self.dataDir)
+      other := lock fileAt: (lock pathOf: twin in: self.dataDir)
+      sameFile := file isNil or: [other isNil or: [file =:= other]]
+      (sameFile and: [(lock isDead: twin in: self.dataDir) not]) ifTrue: [^nil]
+    ] ensure: [(Erlang file) delete: (lock pathOf: twin in: self.dataDir)]
+    (Erlang file) delete: (lock pathOf: name in: self.dataDir)
+    path := "{self.dataDir}/lock"
+    EventStoreError
+      signal: "Failed to lock {path}: this file system does not support hard links to sockets, so a second engine could not be kept out. Use a data directory on another file system"
+      reason: {#io, path, #enotsup}
+
+  /// Give the socket `name` a second name.
+  link: name :: String to: other :: String -> Result =>
+    lock := DirectoryLock
+    (Erlang file)
+      make_link: (lock pathOf: name in: self.dataDir)
+      with: (lock pathOf: other in: self.dataDir)
 
   lastNumber -> Integer => DirectoryLock lastNumberIn: self.dataDir
 

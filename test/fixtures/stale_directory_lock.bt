@@ -5,13 +5,15 @@
 /// if others are deleted while the directory is read.
 ///
 /// It is held up before it links 1. Meanwhile engines have had 1, 2 and 3. While
-/// it looks, engine 3 ends, and engine 4 takes the directory.
+/// it looks, engine 3 ends, and engine 4 takes the directory. With `usedAgain`,
+/// one more engine was as late, and has linked 1 again.
 ///
 /// ## Examples
 /// ```beamtalk
 /// StaleDirectoryLock spawnWith: #{#dataDir => dir, #holder => "stale"}   // raises
 /// ```
 typed DirectoryLock subclass: StaleDirectoryLock
+  state: usedAgain :: Boolean = false
   late state: third :: DirectoryLock
 
   tryNumber: number :: Integer -> Integer =>
@@ -22,6 +24,7 @@ typed DirectoryLock subclass: StaleDirectoryLock
   lastNumber -> Integer =>
     self.third stop
     self engine: "engine 4"
+    self.usedAgain ifTrue: [(File writeAll: "{self.dataDir}/lock/1" contents: "") unwrap]
     1
 
   engine: name :: String -> DirectoryLock =>
