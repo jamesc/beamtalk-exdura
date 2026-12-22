@@ -79,16 +79,53 @@ typed TestCase subclass: LoadedCodeTest
     (Erlang code) purge: module
     self assert: (self settle: "GatedBlocks" since: version) < 500
 
-  // The code server then expects the one that asked to load the module. If that
-  // were not taken back, the load at the end would wait for ever.
+  // The code server then expects the one that asked to load the module. If it
+  // did not give that up, the load at the end would wait for ever.
   testAwaitingALoadOfADeletedModule -> Nil =>
     module :: Symbol := LoadedCode moduleOf: "GatedBlocks"
     (Erlang code) purge: module
-    self assert: ((Erlang code) delete: module)
-    self assert: (LoadedCode awaitLoadOf: module) equals: nil
-    self deny: ((Erlang erlang) module_loaded: module)
-    Reloader restore: GatedBlocks
+    [
+      self assert: ((Erlang code) delete: module)
+      self assert: (LoadedCode awaitLoadOf: module within: 10000)
+      self deny: ((Erlang erlang) module_loaded: module)
+    ] ensure: [Reloader restore: GatedBlocks]
     self assert: ((Erlang erlang) module_loaded: module)
+
+  // As on a release of Erlang/OTP that has another request for this.
+  testARequestTheCodeServerDoesNotKnow -> Nil =>
+    self deny: (LoadedCode askCodeServer: {#exdura_no_such_request, #lists} within: 50)
+    self assert: (LoadedCode askCodeServer: {#get_object_code_for_loading, #lists} within: 10000)
+
+  // The class does not get to register, as if its load hung.
+  testSettleGivesUpOnALoadThatHangs -> Nil =>
+    versions := Reloader versions: 2 of: GatedBlocks
+    first := LoadedCode versionOf: "GatedBlocks"
+    Reloader load: (versions take: 1) every: 0
+    second := LoadedCode versionOf: "GatedBlocks"
+    module :: Symbol := LoadedCode moduleOf: "GatedBlocks"
+    @expect type
+    class :: Pid := (Erlang beamtalk_class_registry) whereis_class: #GatedBlocks
+    (Erlang sys) suspend: class
+    logged := [
+      [Reloader load: versions rest every: 0] fork
+      ScratchCore waitFor: "the purge" until: [((Erlang erlang) check_old_code: module) not]
+      self logOf: [LoadedCode settle: "GatedBlocks" since: first within: 100]
+    ] ensure: [(Erlang sys) resume: class]
+    self assert: (logged includesSubstring: "class GatedBlocks was not loaded within 100 ms")
+    // The load goes on once the class answers.
+    ScratchCore waitFor: "the load" until: [(LoadedCode versionOf: "GatedBlocks") =/= second]
+
+  /// The warnings that are logged while a block runs.
+  logOf: block :: Block(Object) -> String =>
+    path := "_build/bt-test-tmp/loaded-code-{System uniqueId}.log"
+    config := #{#level => #warning, #config => #{#file => (Binary fromIolist: path) toBytes}}
+    ((Erlang logger) add_handler: #loadedCodeTest module: #logger_std_h config: config) unwrap
+    block value
+    (Erlang logger_std_h) filesync: #loadedCodeTest
+    (Erlang logger) remove_handler: #loadedCodeTest
+    text := (File readAll: path) unwrap
+    (File delete: path) unwrap
+    text
 
   // The load purges the oldest version, and then has the class registered. The
   // class is held up here, so the purge is over and the new version not current.
