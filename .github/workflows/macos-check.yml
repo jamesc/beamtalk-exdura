@@ -16,8 +16,11 @@ jobs:
         run: |
           curl -fsSL https://beamtalk.dev/install.sh | sudo sh -s -- --edge --prefix /usr/local
           beamtalk --version
-      - name: Lock tests
-        run: beamtalk test test/event_store/directory_lock_test.bt
+      - name: Lock tests, three times
+        run: for i in 1 2 3; do beamtalk test test/event_store/directory_lock_test.bt || exit 1; done
       - name: Engine lock tests
         if: always()
         run: beamtalk test test/workflow/engine_lock_test.bt
+      - name: Links left behind
+        if: always()
+        run: ls "$TMPDIR" | grep exdura- && exit 1 || true
