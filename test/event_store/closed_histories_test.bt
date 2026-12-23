@@ -270,9 +270,11 @@ typed TestCase subclass: ClosedHistoriesTest
       equals: "Order-1"
     (File writeBinary: path contents: <<0:128>>) unwrap
     // The spelling is lost with the first event.
-    self
-      assert: (self.store closedIdOf: "Order-1")
-      equals: "order-1"
-    self
-      assert: (ScratchStore reasonFrom: [self.store requireUnusedId: "ORDER-1"])
-      equals: {#executionExists, "order-1"}
+    #("Order-1", "order-1") do: [:id |
+      self
+        assert: (self.store closedIdOf: id)
+        equals: id
+      self
+        assert: (ScratchStore reasonFrom: [self.store requireUnusedId: id])
+        equals: {#executionExists, id}
+    ]

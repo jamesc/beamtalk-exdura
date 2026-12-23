@@ -311,7 +311,7 @@ typed Value subclass: HistoryStore
       ((WorkflowId caseKey: id) =:= key and: [self hasExecution: id])
         ifTrue: [self refuseUsed: workflowId for: id]
     ]
-    (self closedIdOf: key) ifNotNil: [:id | self refuseUsed: workflowId for: id]
+    (self closedIdOf: workflowId) ifNotNil: [:id | self refuseUsed: workflowId for: id]
     workflowId
 
   refuseUsed: workflowId :: String for: id :: String -> Never =>
@@ -320,18 +320,17 @@ typed Value subclass: HistoryStore
       reason: {#executionExists, id}
 
   /// The id that a closed execution was started with, if its files are in
-  /// `closed/`, or nil. `workflowId` may be any spelling of it. If the first event
-  /// and the marker cannot be read, that spelling is lost, and this answers the id
-  /// in lower case.
+  /// `closed/`, or nil. `workflowId` may be any spelling of it. If neither the
+  /// first event nor the marker can be read, nothing tells the right one, and this
+  /// answers `workflowId`.
   ///
   ///   store closedIdOf: "order-1"   // => "Order-1"
   closedIdOf: workflowId :: String -> String | Nil =>
     (self closed statusOf: workflowId) isNil ifTrue: [^nil]
-    key := WorkflowId caseKey: workflowId
-    id := (self partialRecordFor: key) workflowId
+    id := (self partialRecordFor: workflowId) workflowId
     // One that was cancelled before its first event has only the marker.
-    (id =:= key and: [self isMarkedCancelled: key])
-      ifTrue: [(self readMarker: key) workflowId]
+    (id =:= workflowId and: [self isMarkedCancelled: workflowId])
+      ifTrue: [(self readMarker: workflowId) workflowId]
       ifFalse: [id]
 
   /// The ids that have a history file or a `.cancelled` marker in `events/`,
