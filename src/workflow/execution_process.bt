@@ -189,6 +189,11 @@ typed Server subclass: ExecutionProcess
       perform: #admit:process:
       withArguments: #(self.workflowId, self)
       timeout: #infinity
+    // Even if this process must stop: the execution may be suspended now.
+    (admission =:= #first or: [self killOrphans]) ifFalse: [
+      self stopWith: #normal
+      ^nil
+    ]
     admission =:= #refused ifTrue: [
       self stopWith: #normal
       ^nil
@@ -211,6 +216,18 @@ typed Server subclass: ExecutionProcess
       Result error: e -> self cannotTake: e
     ]
     nil
+
+  /// Have the pool kill what an earlier process of this execution left running,
+  /// so that nothing runs beside it from here on. Answers false if there is no
+  /// pool. The engine starts again then.
+  killOrphans -> Boolean =>
+    (Result tryDo: [
+      (ActivityPool named: self.pool) unwrap
+        perform: #killOrphans
+        withArguments: #()
+        timeout: #infinity
+    ]
+    ) isOk
 
   /// Whether this process may go on. If it is to begin an execution that a caller
   /// waits for, and the node can open no file for long, it stops and the caller
