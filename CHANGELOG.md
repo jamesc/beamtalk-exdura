@@ -2,8 +2,8 @@
 
 ## 0.3.0
 
-The engine is new. It has nothing in common with 0.2.0: it does not read its data, and does not
-keep its API. [SPEC.md](SPEC.md) is the contract, and the README shows how to use it.
+The engine is new. It does not read data of 0.2.0, and code for 0.2.0 may need changes.
+[SPEC.md](SPEC.md) is the contract, and the README shows how to use it.
 
 It needs Beamtalk 0.10.0 and Erlang/OTP 28 or 29.
 
@@ -25,4 +25,4 @@ It needs Beamtalk 0.10.0 and Erlang/OTP 28 or 29.
   `ctx version:defaultVersion:maxVersion:` keeps old and new code apart.
 - **`ctx now` and `ctx random`** answer the same in a replay.
 - **One engine per data directory.** `connect:` raises if another one uses it.
-- **An HTTP API** does all of this as JSON.
+- **An HTTP API** starts, lists, signals, queries, cancels and resumes workflows as JSON.
