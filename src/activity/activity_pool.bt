@@ -5,8 +5,8 @@
 /// order they came (SPEC.md §7).
 ///
 /// It only starts tasks and hears that they ended. It waits for none, except for
-/// one that it kills to be dead (`withdraw:`). An outcome goes from the task
-/// straight to its execution process.
+/// one that it kills to be dead (`withdraw:`, `killOrphans`). An outcome goes from
+/// the task straight to its execution process.
 ///
 /// If the node has no room for another process, no task can start. Those that
 /// have a place then keep it, and the pool tries to start them again, in their
@@ -22,7 +22,7 @@ typed Server subclass: ActivityPool
   state: limit :: Integer = 10
   // The registered name of the ActivityTaskSupervisor.
   state: tasks :: Symbol
-  // The running tasks, each `{token, task}`, by monitor.
+  // The running tasks, each `{token, owner, task}`, by monitor.
   state: running :: Dictionary(Reference, Tuple) = #{}
   state: waiting :: Queue(ActivityDispatch) = Queue new
   // Those that have a place, and could not start for lack of room on the node.
@@ -62,7 +62,7 @@ typed Server subclass: ActivityPool
   ///   pool cancel: aDispatch token!
   cancel: token :: Reference -> Nil =>
     self.running values do: [:entry |
-      {started, _} := entry
+      {started, _, _} := entry
       started =:= token ifTrue: [(Ets named: self tableName) at: token put: true]
     ]
     nil
@@ -79,11 +79,41 @@ typed Server subclass: ActivityPool
     self.delayed := self.delayed reject: [:job | job token =:= token]
     self.delayed isEmpty ifTrue: [self stopTimer]
     self.running values do: [:entry |
-      {started, task} := entry
+      {started, _, task} := entry
       started =:= token ifTrue: [self kill: task]
     ]
     // An error in a call would not end the pool, as `start:` needs it to.
     self continueWith: #admit
+    nil
+
+  /// Kill every attempt whose execution process is dead. The link to that process
+  /// does not end one that traps exits. This answers once they are dead.
+  ///
+  ///   pool killOrphans
+  killOrphans -> Nil =>
+    self.running values do: [:entry |
+      {_, owner, task} := entry
+      owner isAlive ifFalse: [self kill: task]
+    ]
+    nil
+
+  /// The engine stops, or the pool crashes. The supervisor of the tasks stops
+  /// after the pool, and stops them then. If it was killed itself, it can't, and
+  /// one that traps exits would run beside its next attempt. So they are killed
+  /// here.
+  ///
+  /// Nothing does this if the pool is killed at almost the same moment as that
+  /// supervisor.
+  terminate: _reason :: Object -> Nil =>
+    supervised := (ActivityTaskSupervisor named: self.tasks) match: [
+      Result ok: supervisor -> supervisor isAlive;
+      Result error: _ -> false
+    ]
+    supervised ifTrue: [^nil]
+    self.running values do: [:entry |
+      {_, _, task} := entry
+      self kill: task
+    ]
     nil
 
   /// A task ended, so there is a place for another. Or it is time to try again
@@ -105,7 +135,7 @@ typed Server subclass: ActivityPool
   forget: monitor :: Reference -> Nil =>
     ended :: Tuple | Nil := self.running at: monitor ifAbsent: [nil]
     ended ifNotNil: [:entry |
-      {token, _} := entry
+      {token, _, _} := entry
       (Ets named: self tableName) removeKey: token
     ]
     self.running := self.running removeKey: monitor
@@ -176,7 +206,8 @@ typed Server subclass: ActivityPool
     tasks := (ActivityTaskSupervisor named: self.tasks) unwrap
     child := tasks startChild: #{#dispatch => job, #cancellations => self tableName}
     child match: [
-      Result ok: task -> self.running := self.running at: task monitor put: {job token, task};
+      Result ok: task ->
+        self.running := self.running at: task monitor put: {job token, job owner, task};
       Result error: e -> [
         // The call has no timeout. So if it failed because the supervisor went
         // down, that one is dead by now, and its name is gone.

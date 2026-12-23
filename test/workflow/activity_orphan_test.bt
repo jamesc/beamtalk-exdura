@@ -1,0 +1,58 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// An activity that traps exits doesn't die with the process of its execution.
+/// It is dead all the same before that execution goes on (SPEC.md §7).
+///
+/// Nothing is killed by hand in the first tests: the workflow has linked its body
+/// to a process, and that one fails while the activity runs.
+typed TestCase subclass: ActivityOrphanTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "activityOrphanTest"
+    self
+
+  tearDown -> Nil =>
+    self engine open
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  awaitAttempt: number :: Integer -> Nil =>
+    ScratchCore waitFor: "attempt {number}" until: [(self engine attemptsOf: "a") >= number]
+
+  testTheNextAttemptStartsOnceTheLastIsDead -> Nil =>
+    self engine run: "wf-1" steps: #({#link, "fault"}, {#stay, "a"})
+    self awaitAttempt: 1
+    first := self engine onlyTask
+    self engine release: "fault"
+    self awaitAttempt: 2
+    self deny: first isAlive
+    self engine open
+    self assert: (self engine await: "wf-1") result equals: #(#linked, 2)
+
+  testNoAttemptOutlivesASuspension -> Nil =>
+    self engine run: "wf-1" steps: #({#link, "fault"}, {#stay, "a"})
+    (1 to: ExecutionRegistry crashLimit) do: [:number |
+      self awaitAttempt: number
+      self engine release: "fault"
+    ]
+    self assert: (self engine await: "wf-1") suspended notNil
+    tasks := (ActivityTaskSupervisor named: #activityOrphanTestTasks) unwrap
+    ScratchCore waitFor: "every attempt to die" until: [tasks children isEmpty]
+
+  // The tasks' supervisor can't stop them any more, so the pool does.
+  testNoAttemptOutlivesItsKilledSupervisor -> Nil =>
+    self engine run: "wf-1" steps: #({#stay, "a"})
+    self awaitAttempt: 1
+    first := self engine onlyTask
+    supervisor :: Pid := (Erlang erlang) whereis: #activityOrphanTestTasks
+    supervisor kill
+    self awaitAttempt: 2
+    self deny: first isAlive
+    self engine open
+    self assert: (self engine await: "wf-1") result equals: #(2)
