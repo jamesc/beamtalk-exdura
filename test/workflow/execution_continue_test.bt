@@ -457,7 +457,7 @@ typed TestCase subclass: ExecutionContinueTest
         assert: (self engine typesOf: id)
         equals: #(#WorkflowStarted, #ValueRecorded, #WorkflowCompleted)
     ]
-    children := self store workflowIds select: [:id | WorkflowId isChildId: id]
+    children := (ScratchStore idsIn: self store) select: [:id | WorkflowId isChildId: id]
     self assert: children size equals: 80
     children do: [:childId |
       self assert: (self engine await: childId) error equals: "Parent workflow closed"

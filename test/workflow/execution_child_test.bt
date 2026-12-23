@@ -25,11 +25,11 @@ typed TestCase subclass: ExecutionChildTest
   /// Check that replaying an execution ends the same way, and neither starts
   /// a child nor changes another history.
   replaysTheSame: id :: String -> Nil =>
-    before := ScratchStore contentsUnder: self store dataDir
-    ids := self store workflowIds
+    before := ScratchStore filesOf: self store
+    ids := ScratchStore idsIn: self store
     self assert: (self engine replayedOutcomeOf: id) equals: (self engine outcomeOf: id)
-    self assert: self store workflowIds equals: (ids add: (self engine copyOf: id)) sort
-    after := ScratchStore contentsUnder: self store dataDir
+    self assert: (ScratchStore idsIn: self store) equals: (ids add: (self engine copyOf: id)) sort
+    after := ScratchStore filesOf: self store
     before keysAndValuesDo: [:path :: String :contents :: Binary |
       self assert: (after at: path) equals: contents
     ]
@@ -291,7 +291,7 @@ typed TestCase subclass: ExecutionChildTest
     self assert: tag equals: #raised
     self assert: class equals: #EventStoreError
     self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted, #WorkflowCompleted)
-    self assert: self store workflowIds equals: #("wf-1")
+    self assert: (ScratchStore idsIn: self store) equals: #("wf-1")
 
   // It has not closed, so there is nothing to answer.
   testAParentKeepsWaitingForASuspendedChild -> Nil =>
@@ -327,7 +327,7 @@ typed TestCase subclass: ExecutionChildTest
       self assert: (self engine core getExecution: current) status equals: #completed
     ]
     self assert: (self engine childIdsOf: current) isEmpty
-    self assert: self store workflowIds size equals: 7
+    self assert: (ScratchStore idsIn: self store) size equals: 7
 
   // === Close policies ===
 
@@ -726,7 +726,7 @@ typed TestCase subclass: ExecutionChildTest
     reason := (self engine await: "wf-1") suspended ifNil: [""]
     self assert: (reason includesSubstring: "event 2: recorded child workflow ScriptedWorkflow, but the workflow code asked for child workflow PassthroughWorkflow"
     )
-    self assert: self store workflowIds equals: #("wf-1")
+    self assert: (ScratchStore idsIn: self store) equals: #("wf-1")
 
   // === The close policy after a crash (review case 4) ===
   closing: type :: Symbol -> ExduraEvent =>

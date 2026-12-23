@@ -305,7 +305,7 @@ typed Supervisor subclass: ExduraCore
       ]
       ifMoved: [
         EventStoreError
-          signal: "The query state of workflow {workflowId} is not available: it is no longer in memory"
+          signal: "The query state of workflow {workflowId} is not available: it closed before the engine last started, or is not among those that closed last"
           reason: {#queryStateNotAvailable, workflowId}
       ]
 

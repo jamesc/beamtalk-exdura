@@ -24,7 +24,19 @@ typed Object subclass: ScratchCore
   ///
   ///   ScratchCore restart: "my-test" limit: 10 dataDir: dir
   class restart: name :: String limit: limit :: Integer dataDir: dataDir :: String -> ExduraCore =>
-    self open: #{#dataDir => dataDir, #name => name asAtom, #maxConcurrentActivities => limit}
+    self restart: name limit: limit dataDir: dataDir keepClosed: 1000
+
+  /// Like `restart:limit:dataDir:`, for an engine that keeps only `count` closed
+  /// executions in memory once their files have moved.
+  ///
+  ///   ScratchCore restart: "my-test" limit: 10 dataDir: dir keepClosed: 0
+  class restart: name :: String
+      limit: limit :: Integer
+      dataDir: dataDir :: String
+      keepClosed: count :: Integer -> ExduraCore =>
+    self
+      open: #{#dataDir => dataDir, #name => name asAtom, #maxConcurrentActivities => limit}
+      keepClosed: count
 
   /// Start an engine on a new data directory that writes heartbeat details at
   /// most once per `interval` milliseconds.
@@ -40,12 +52,16 @@ typed Object subclass: ScratchCore
   /// Start an engine, and wait until it has read the histories on disk. Its
   /// store is a `BlockableStore`.
   class open: options :: CoreOptions -> ExduraCore =>
+    self open: options keepClosed: 1000
+
+  class open: options :: CoreOptions keepClosed: count :: Integer -> ExduraCore =>
     HistoryStore openAt: (options at: #dataDir)
     core := ExduraCore spawnWith: #{
       #store => (BlockableStore new: #{#dataDir => (options at: #dataDir)}),
       #limit => (options at: #maxConcurrentActivities ifAbsent: [10]),
       #heartbeatWriteInterval => (options at: #heartbeatWriteInterval ifAbsent: [5000]),
-      #name => (options at: #name ifAbsent: [#exduraCore])
+      #name => (options at: #name ifAbsent: [#exduraCore]),
+      #keepClosed => count
     }
     // The registry does so before it answers its first call.
     ScratchStore reasonFrom: [core getExecution: "none"]

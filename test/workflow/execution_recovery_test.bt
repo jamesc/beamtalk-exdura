@@ -294,11 +294,11 @@ typed TestCase subclass: ExecutionRecoveryTest
     ids := #("wf-1", "wf-2", "wf-3")
     records := ids collect: [:id | self engine await: id]
     self assert: (records collect: [:r | r status]) equals: #(#completed, #failed, #cancelled)
-    before := ScratchStore contentsUnder: self store dataDir
+    before := ScratchStore filesOf: self store
     self engine restart
     ids do: [:id | self assert: (self engine processOfOrNil: id) isNil]
     self assert: (ids collect: [:id | self engine core getExecution: id]) equals: records
-    self assert: (ScratchStore contentsUnder: self store dataDir) equals: before
+    self assert: (ScratchStore filesOf: self store) equals: before
     #("a", "b", "c") do: [:key | self assert: (self engine attemptsOf: key) equals: 1]
 
   // A marker wins over a history that could go on, even one that cannot be
@@ -317,7 +317,7 @@ typed TestCase subclass: ExecutionRecoveryTest
       self assert: (self engine core getExecution: id) status equals: #cancelled
       self assert: (self engine processOfOrNil: id) isNil
       self assert: (self engine attemptsOf: id) equals: 0
-      self assert: (File exists: (self path: "{id}.etf"))
+      self assert: (self store hasHistory: id)
     ]
 
   // === One bad execution does not stop the others ===
@@ -436,7 +436,7 @@ typed TestCase subclass: ExecutionRecoveryTest
       assert: (self engine typesOf: "wf-1")
       equals: #(#WorkflowStarted, #TimerStarted, #TimerFired, #WorkflowCompleted)
     self
-      assert: (File readBinary: (self path: "wf-1.etf.torn")) unwrap
+      assert: ((ScratchStore filesOf: self store) at: "wf-1.etf.torn")
       equals: (frame part: 0 size: 30)
 
   // The second leftover is a directory with a file in it, which cannot be

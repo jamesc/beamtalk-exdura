@@ -63,6 +63,44 @@ typed Object subclass: ScratchStore
     skipped := (FileIdentity isHeaded: bytes) ifTrue: [FileIdentity headerSize] ifFalse: [0]
     bytes part: skipped size: bytes size - skipped
 
+  /// The files of all executions in a data directory by their names, in lower case,
+  /// with their contents as `framesAt:` has them. It does not matter which of them
+  /// have moved to `closed/`, or do so meanwhile.
+  ///
+  ///   ScratchStore filesOf: store   // => #{"wf-1.etf" => <<...>>}
+  class filesOf: store :: HistoryStore -> Dictionary(String, Binary) =>
+    found := #{}
+    // Files move in this direction only, so this misses none.
+    folders := #("{store dataDir}/events")
+      ++ (ClosedFolder statuses flatMap: [:status |
+        ClosedFolder parts collect: [:part | "{store dataDir}/closed/{status asString}/{part}"]
+      ]
+      )
+    folders do: [:folder |
+      (DurableFile namesIn: folder) do: [:name |
+        path := "{folder}/{name}"
+        (DurableFile contentsOf: path) match: [
+          nil -> nil;
+          _ :: Binary -> found := found at: name lowercase put: (self framesAt: path)
+        ]
+      ]
+    ]
+    found
+
+  /// The ids of all executions in a data directory that have a history, sorted.
+  ///
+  ///   ScratchStore idsIn: store   // => #("wf-1")
+  class idsIn: store :: HistoryStore -> List(String) =>
+    open := store workflowIds
+    keys := open collect: [:id | WorkflowId caseKey: id]
+    moved := ClosedFolder statuses flatMap: [:status | store closed keysOf: status]
+      |> reject: [:key | keys includes: key]
+      |> collect: [:key |
+        id :: String := store closedIdOf: key
+        id
+      ]
+    (open ++ moved) sort
+
   /// Every file under `path`, with its contents. That is `framesAt:` for a
   /// history. The sockets of a `DirectoryLock` have none, and are left out.
   ///

@@ -230,6 +230,8 @@ typed Value subclass: EngineBench
   ///
   ///   bench processOfOrNil: "wf-1"
   processOfOrNil: id :: String -> ExecutionProcess | Nil =>
+    // The registry may no longer know one that has closed.
+    ((ScratchCore storeOf: self.name) closed statusOf: id) notNil ifTrue: [^nil]
     self core registry processOf: id
 
   /// Give `id` a history that begins with the start of a `ScriptedWorkflow`,

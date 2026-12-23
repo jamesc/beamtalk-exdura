@@ -219,7 +219,7 @@ typed TestCase subclass: ExecutionSuspendedTest
     self engine restart
     self
       assert: (self messageOf: [self engine core query: "wf-1" name: "status"])
-      equals: "The query state of workflow wf-1 is not available: it closed before the engine last started"
+      equals: "The query state of workflow wf-1 is not available: it closed before the engine last started, or is not among those that closed last"
     self
       assert: (self record: "wf-1")
       equals: record
