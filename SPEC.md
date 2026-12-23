@@ -68,6 +68,9 @@ Two ways of breaking guarantee 3 are not detected:
 
 - **A body that is not deterministic.** Direct I/O, wall-clock reads and random numbers
   inside a body make a replay diverge; use activities, `ctx now` and `ctx random`.
+  So does going through a Dictionary, if the order shows in the steps: it can hand out the same
+  entries in another order after a restart of the node. Sort the keys first:
+  `order keys sort do: [:key | ...]`.
 - **A code change that keeps the identity fields.** Arguments are not compared (§6.3). If
   changed code reorders or drops one of two calls to the same activity class and selector,
   replay hands each remaining call the result recorded at its position, which may belong to
