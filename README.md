@@ -376,16 +376,14 @@ AGENTS.md         Agent development guide
 
 ## Spec
 
-[SPEC.md](SPEC.md) is the contract for v0.3.0. [CHANGELOG.md](CHANGELOG.md) says what to
-change in code written for v0.2.0.
+[SPEC.md](SPEC.md) is the contract of the engine.
 
-- SPEC.md §12 lists every difference from v0.2.0. v0.3.0 does not read v0.2.0 data:
-  `connect:` refuses the directory. Let your workflows finish on v0.2.0, then use a new
-  directory.
 - One engine at a time can use a data directory. A second one does not start, and the error
   names the first. This does not cover engines on different machines that share a network file
   system, nor Windows.
-- SPEC.md §13 lists what is not implemented, including task queues, sagas and metrics.
+- A data directory must be new or empty. `connect:` refuses one with other files in it, or with
+  data in another format.
+- SPEC.md §12 lists what is not implemented, including task queues, sagas and metrics.
 
 ## License
 

@@ -1,12 +1,9 @@
 # Exdura — Durable Workflow Engine Specification
 
-Status: contract for v0.3.0. It describes the engine that was rewritten in
-[BT-6645](https://linear.app/beamtalk/issue/BT-6645), not v0.2.0. Where the two differ,
-§12 says how and names the issue that makes the change. §13 lists what is deliberately not
-built. §14 records the decisions taken while it was written.
+Status: the contract of the engine. §12 lists what is deliberately not built. §13 records the
+decisions taken while this was written.
 
-Words used with a fixed meaning: **must** is a requirement on the engine; **today** means
-v0.2.0 behaviour that this document replaces.
+The word **must** is a requirement on the engine.
 
 ## 1. Purpose and scope
 
@@ -24,7 +21,7 @@ In scope:
 - a Beamtalk client and an optional HTTP API.
 
 Out of scope: more than one node, storage backends other than local files, compatibility with
-Temporal's protocol or SDKs, task queues, scheduling. §13 has the full list.
+Temporal's protocol or SDKs, task queues, scheduling. §12 has the full list.
 
 ## 2. Terms
 
@@ -104,7 +101,7 @@ workflow's result. An error that leaves the body fails the workflow.
 
 Everything stored in a history must survive `term_to_binary`: activity arguments and results,
 signal payloads, workflow arguments and results. Blocks, pids and actor references must not
-appear in them. The engine does not validate this (§13).
+appear in them. The engine does not validate this (§12).
 
 ### 4.2 Activities
 
@@ -277,7 +274,7 @@ execution answers from the state it closed with, for as long as the engine runs.
 `{#queryStateNotAvailable, workflowId}` if there is no such state: the execution closed before
 its body began or before the engine last started, or was cancelled while it was suspended, or
 the code of the handler is gone because its class was reloaded twice since. Answering it would
-mean replaying closed histories on demand, which v0.3.0 does not do.
+mean replaying closed histories on demand, which the engine does not do.
 
 ### 4.7 Child workflows
 
@@ -560,7 +557,7 @@ children (§4.7), and stops. No separate record store is written. The only recor
 write-once `.cancelled` marker (§6.3).
 
 Start-up reads every history, so its cost grows with the number of executions kept. Nothing
-deletes a closed history in v0.3.0.
+deletes a closed history.
 
 ## 6. Replay
 
@@ -824,7 +821,7 @@ client destroy
   has an execution, running or closed, and for an id outside the allowed set (§4.7). An id is
   never reused, so every history is kept and a closed execution's file is never replaced. To
   run the same work again, choose a new id. `taskQueue:` and `options:` are accepted and
-  ignored (§13).
+  ignored (§12).
 - `handle result` answers the result, or raises if the workflow failed or was cancelled.
   After a continue-as-new it follows the workflow id to the new run and answers that run's
   outcome. A handle names only a workflow id, so it still works after a node restart.
@@ -1057,61 +1054,11 @@ record's `suspended` says why.
 
 The event history is the audit trail and is readable through `client eventStore
 readEvents: id fromSeq: 1` and the HTTP history route. Lifecycle steps are logged with the
-workflow id in the log context. There are no metrics (§13).
+workflow id in the log context. There are no metrics (§12).
 
-## 12. Changes from v0.2.0
+## 12. Not implemented
 
-Each row is behaviour that v0.2.0 has and this document replaces.
-
-| Area | v0.2.0 | v0.3.0 | Issue |
-|---|---|---|---|
-| Activity duration | an activity longer than 5 s fails with a call timeout | no limit unless an option sets one | BT-6646 |
-| Concurrency | every activity runs inside the one engine process, so activities of all workflows run one at a time | §3 guarantee 5 | BT-6646 |
-| Replay matching | compares event types only; pairs a command with the event directly after it | §6.3, with `commandId` | BT-6646 |
-| History writer | the engine appends `SignalReceived` when a signal arrives; the workflow's own events are appended separately | one writer, which records inputs in the order they arrive (§5.2) | BT-6649 |
-| Signal during a timer | leaves `TimerStarted, SignalReceived, TimerFired`; replay then appends a second `TimerFired` and runs the next completed activity again (`ReplayPinTest`) | replays cleanly | BT-6649 |
-| Signal handlers | run only inside `waitForSignal:` / `waitForCondition:`, once per polling round | once, at delivery (§4.5) | BT-6649 |
-| Waits | poll every 50 ms; the deadline restarts on replay; expiry raises a plain `Error` | no polling, recorded deadline, `WaitTimeoutError`, `#infinity` | BT-6649 |
-| Timers | the workflow process sleeps | scheduled message (§4.4) | BT-6649 |
-| Result handles | `handle result` polls the execution record every 100 ms | parks until the close is delivered (§7) | BT-6649 |
-| Retry backoff | the activity worker sleeps between attempts, holding its pool slot | scheduled message (§7) | BT-6646 |
-| Queries | answered by the engine from a snapshot taken after the last command | answered by the execution's process (§4.6) | BT-6649 |
-| Cancellation | `WorkflowCancelled` is written at the request, before cleanup events | `CancelRequested` when the request arrives, `WorkflowCancelled` when the body ends (§4.8) | BT-6649 |
-| `#requestCancel` | when the parent is cancelled, the same as `#terminate`; when it completes or fails, the child is left running, as with `#abandon` | the child runs its cleanup (§4.7) | BT-6650 |
-| Closing a child | the parent's engine appends the child's `WorkflowFailed` or `WorkflowCancelled` to the child's history and updates its record; the child's body is not stopped and keeps running | the child's own process stops its body and appends its closing event (§4.7) | BT-6650 |
-| Version point on a history with no marker | appends a `VersionMarker` to that history and answers `defaultVersion` (`ReplayPinTest`) | answers `0`, records nothing (§4.10) | BT-6650 |
-| `maxVersion` | ignored | checked on replay, and never below `defaultVersion` (§4.10) | BT-6650 |
-| Replay snapshots | `StateSnapshot` events and `ReplaySnapshot` are written; replay still starts at event 1 with the full history | removed; continue-as-new bounds history | BT-6650 |
-| `ctx now`, `ctx random` | absent | §4.11 | BT-6650 |
-| Replay of a closed history | appends another `WorkflowCompleted` | appends nothing (§6.1) | BT-6646 |
-| Execution records | written to `<dataDir>/executions/<id>.etf` on every create and update (#65), reloaded at start, and reconciled with the history when a `#running` record has a closed history; before #65, memory only | memory only, built from the histories at node start; no `executions/` files (§5.3) | BT-6648 |
-| Non-determinism and killed bodies | a mismatch is not detected (event types only); a dead body process fails the workflow | the execution is suspended, and a killed body replays (§6.3, §7) | BT-6646 |
-| v0.2.0 data | (n/a) | not read; `connect:` refuses a v0.2.0 data directory (§9) | BT-6648 |
-| Start-up | nothing resumes | §6.2 | BT-6647 |
-| Continue-as-new | clears the in-memory history; the file keeps the old run's events | §9 | BT-6650 |
-| Child workflow ids | `"<parent id>-child-<n>"`, which repeats across continue-as-new runs and can equal a caller-chosen id | `"<run token>#<n>"`, with `#` reserved (§4.7) | BT-6650 |
-| Child in flight at a restart | not handled: nothing resumes | the parent starts a child that was never created, or collects a child that closed meanwhile (§4.7, §6.2) | BT-6647 |
-| Heartbeats | absent | §4.3 | BT-6653 |
-| Activity attempts | only the final outcome is recorded; a restart starts again from attempt 1 | `ActivityAttemptFailed` per retried attempt (§4.2) | BT-6646 |
-| Event timestamps | seconds, except `TimerStarted` in milliseconds | milliseconds throughout (§5.1) | BT-6648 |
-| Reusing an id | allowed, even while the first execution is running; the new run appends to the same file | `start:` raises (§8) | BT-6648 |
-| Event file format | bare ETF terms, written without fsync. Since #65, a tail that does not decode is cut off: the readable prefix is kept and the original is saved as `.corrupt`, so a torn tail and corruption are treated alike | framed events with a checksummed header, fsynced. Only a torn final frame is cut off; any other damage suspends the execution and the prefix is not used (§9) | BT-6648 |
-| Workflow ids | since #65, the event store rejects an empty id, `.`, `..`, and ids with a path separator or NUL; anything else, including any case and length, is used as the file name | `[A-Za-z0-9._-]`, at most 200 characters, unique regardless of case, enforced by `start:` and HTTP (§4.7) | BT-6646 |
-| Two engines on one data directory | nothing prevents it | a lock; `connect:` raises (§9) | BT-6756 |
-| Start of an execution's process | (n/a) | the history gets a new file, so that no earlier process can still write to it (§9) | BT-6745 |
-| Permissions of the files | the default of the OS process | `0600` for new files (§9) | BT-6754 |
-| Reloading a class twice while it runs | a body that is killed fails its workflow | a lost body replays in place, and a lost activity attempt runs again without using a retry (§4.2, §7) | BT-6755 |
-
-The v0.2.0 column describes the last state of `main` before the rewrite. It includes #65
-(BT-6648), which persists execution records and recovers damaged event files. v0.3.0 replaces
-both, and refuses a data directory that #65 wrote, as it refuses any v0.2.0 directory (§9).
-The rows for the history writer, replay snapshots, execution records, start-up and
-continue-as-new come from reading that source. The two `ReplayPinTest` rows and the two
-activity rows were reproduced by running it.
-
-## 13. Not implemented
-
-Named so that nothing here is assumed to exist. Each was in the v0.2.0 specification.
+Named so that nothing here is assumed to exist.
 
 - **Workflows as actors with `state:` fields**, `self runActivity:`, `>>` method references:
   the API is the `ctx` API in §4.
@@ -1132,7 +1079,7 @@ Named so that nothing here is assumed to exist. Each was in the v0.2.0 specifica
 - **Scheduler, visibility store, metrics.**
 - **Other storage backends** (Khepri, PostgreSQL) and **multi-node operation.**
 
-## 14. Decisions
+## 13. Decisions
 
 These were open questions while the contract was written. Each is now decided, and the body
 of the document states it. They are listed here with the alternative that was turned down.
@@ -1148,8 +1095,8 @@ of the document states it. They are listed here with the alternative that was tu
    `signal:` answers then. Delivery waits for the body's next step. Turned down: recording a
    signal at delivery, which holds the sender while the body computes and can run past the
    5-second call timeout.
-4. **Event timestamps** (§5.1). All are milliseconds. The file format changes anyway (§9), so
-   this costs nothing extra.
+4. **Event timestamps** (§5.1). All are milliseconds. Turned down: seconds for most, and
+   milliseconds only for timers.
 5. **Query on a closed execution after a restart** (§4.6). It raises a structured error.
    Turned down: replaying closed histories on demand.
 6. **Reusing a workflow id** (§8). `start:` on an id that already has an execution raises,
@@ -1164,28 +1111,26 @@ of the document states it. They are listed here with the alternative that was tu
 9. **Execution records** (§5.3). They are held in memory and built from the histories at node
    start. Turned down: a persisted record file. It gives a faster start-up, but it is a second
    store that can disagree with the histories after a crash.
-10. **v0.2.0 data** (§9). It is not read, and `connect:` refuses a v0.2.0 data directory. Drain
-    the workflows before upgrading. Turned down: a reader for both formats.
-11. **Closing an unreadable history** (§6.3). A write-once `.cancelled` marker is the one status
+10. **Closing an unreadable history** (§6.3). A write-once `.cancelled` marker is the one status
     kept on disk outside a history. It is accepted despite decision 9 for two reasons. Nothing
     else can close an execution whose history cannot be appended to. And the marker is never
     updated, so it cannot drift from the history the way a record file can. Turned down:
     leaving such executions suspended forever, which leaks their ids and their parents' waits.
-12. **Cancelling a running activity** (§4.3, §4.8). One with `#heartbeatTimeout` stops first,
+11. **Cancelling a running activity** (§4.3, §4.8). One with `#heartbeatTimeout` stops first,
     at its next heartbeat or killed within the timeout, and only then does the step raise
     `CancellationError`. Turned down: raising at once while the activity may still be running,
     which lets cleanup run beside the activity it undoes.
-13. **Version points and inputs** (§4.10). A version point delivers no inputs. Turned down:
+12. **Version points and inputs** (§4.10). A version point delivers no inputs. Turned down:
     delivering them as at any other step. A cancel request would then raise before the marker
     is recorded, and a replay could not tell that history from one that predates the version
     point.
-14. **Attempts lost to a reload** (§4.2). They are run again and use no retry. Turned down:
+13. **Attempts lost to a reload** (§4.2). They are run again and use no retry. Turned down:
     counting them as failed attempts, which lets a few reloads fail a healthy workflow.
-15. **Take-over by copy** (§9). Each process gives the history a new file with a random token.
+14. **Take-over by copy** (§9). Each process gives the history a new file with a random token.
     Turned down: going on with the old file, which costs no copy, but a late write of a killed
     process can reach it. Also turned down: telling files apart by inode, because file systems
     use inode numbers again.
-16. **A lock on the data directory** (§9). An engine holds a Unix domain socket in it. Turned
+15. **A lock on the data directory** (§9). An engine holds a Unix domain socket in it. Turned
     down: a file that names the engine's OS process, which stays after a kill and may then name
     another process, and a lease, which has to be renewed and blocks the next engine until it
     runs out.
