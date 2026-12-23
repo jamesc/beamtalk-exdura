@@ -561,7 +561,8 @@ handles, tells the run's children (§4.7), and stops.
 
 **Closed executions are read when somebody asks.** Once an execution has closed, its files move
 to `closed/` (§9). The registry keeps the 1,000 executions that closed last in memory, with
-their query state (§4.6), and drops older ones. It drops none whose files have not moved yet.
+their query state (§4.6), and drops older ones. It drops none whose files have not moved yet, or
+moved less than 2 seconds ago (§9).
 For an id that it does not know, `getExecution:`, `handle result`, `signal:`, `cancel:`,
 `resume:`, `query:`, the HTTP routes, and a parent or child that needs the record (§4.7) look
 into `closed/`, read that one history or marker, and build the record from it. The caller's
@@ -961,6 +962,12 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   started for an execution that has closed, because its predecessor died after that, takes nothing
   over and writes nothing: it reports the close and stops. A continue-as-new is no close: the history
   stays in `events/`, and only that of the last run moves.
+- **Whether an id is used.** Every start goes through the registry, so it leaves the look into
+  `closed/` to the process that asks for the start: a client's caller, or the parent of a child. That
+  process looks first, and tells the registry when it did. The registry then checks its memory. If
+  the look was less than 2 seconds ago, an execution whose files have moved since is still there. If
+  it is older, or older than the registry itself, the registry looks into `closed/` too. So an id is
+  never used twice, however slow the caller is.
 - **Damage in `closed/`** is found when the history is read, not at node start. The execution is
   closed all the same, and is never suspended. A request for its record or result raises
   `{#damaged, workflowId, offset}`, and `list:` answers a record with the id, the status from
