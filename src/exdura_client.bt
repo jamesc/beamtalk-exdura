@@ -64,7 +64,7 @@ typed Value subclass: ExduraClient
   /// has an execution, running or closed, `{#invalidWorkflowId, id}`,
   /// `{#processLimit, limit}` if the node has no room for another process, or
   /// `{#fileLimit, limit}` if it can open no file for 30 seconds. The task queue
-  /// and the options are ignored (SPEC.md §13).
+  /// and the options are ignored (SPEC.md §12).
   ///
   ///   client start: OrderWorkflow id: "order-1" args: #(order) taskQueue: "default" options: #{}
   start: workflowClass :: Workflow class
