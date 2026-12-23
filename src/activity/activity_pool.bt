@@ -23,6 +23,8 @@ typed Server subclass: ActivityPool
   state: tasks :: Symbol
   // The running tasks, each `{token, task}`, by monitor.
   state: running :: Dictionary(Reference, Tuple) = #{}
+  // Who waits for the end of a task that was given up, by its monitor.
+  state: withdrawn :: Dictionary(Reference, ReplyTo) = #{}
   state: waiting :: Queue(ActivityDispatch) = Queue new
   // Those that have a place, and could not start for lack of room on the node.
   state: delayed :: List(ActivityDispatch) = #()
@@ -73,19 +75,30 @@ typed Server subclass: ActivityPool
   hasTasks -> Boolean => (ActivityTaskSupervisor named: self.tasks) isOk
 
   /// Give up an attempt: take it out of the queue, or out of those that could
-  /// not start, or kill its task. An attempt that has ended is ignored. Send it
-  /// with `!`.
+  /// not start, or kill its task. An attempt that has ended is ignored.
   ///
-  ///   pool withdraw: aDispatch token!
+  /// It answers once the attempt can do nothing more. For one that runs, that is
+  /// when its process is dead, and the pool goes on with other work until then.
+  ///
+  ///   pool withdraw: aDispatch token
   withdraw: token :: Reference -> Nil =>
+    caller := self deferReply
     self.waiting := Queue withAll: (self.waiting asList reject: [:job | job token =:= token])
     self.delayed := self.delayed reject: [:job | job token =:= token]
     self.delayed isEmpty ifTrue: [self stopTimer]
-    self.running values do: [:entry |
+    isRunning := false
+    self.running keysAndValuesDo: [:monitor :entry |
       {started, task} := entry
-      started =:= token ifTrue: [self kill: task]
+      started =:= token ifTrue: [
+        isRunning := true
+        self.withdrawn := self.withdrawn at: monitor put: caller
+        self kill: task
+      ]
     ]
-    self admit
+    isRunning ifFalse: [caller reply: nil]
+    // An error in a call would not end the pool, as `start:` needs it to.
+    self continueWith: #admit
+    nil
 
   /// A task ended, so there is a place for another. Or it is time to try again
   /// to start those that found no room on the node.
@@ -110,6 +123,8 @@ typed Server subclass: ActivityPool
       (Ets named: self tableName) removeKey: token
     ]
     self.running := self.running removeKey: monitor
+    (self.withdrawn at: monitor ifAbsent: [nil]) ifNotNil: [:caller | caller reply: nil]
+    self.withdrawn := self.withdrawn removeKey: monitor
     nil
 
   kill: task :: ActivityTask -> Nil =>

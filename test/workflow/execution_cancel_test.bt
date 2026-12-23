@@ -47,6 +47,59 @@ typed TestCase subclass: ExecutionCancelTest
     self taskIsGone
     self assert: (self engine attemptsOf: "a") equals: 1
 
+  // === An attempt whose start the execution does not know of yet ===
+  cancelBeforeTheStartIsKnown -> Pid =>
+    core := self engine core
+    self engine run: "wf-1" steps: #({#hold, "a"}, {#uncaught, {#activity, "a"}})
+    self engine awaitHold: "a"
+    self engine overtakeStartOf: "a" in: "wf-1" by: #cancel request: [core cancel: "wf-1"]
+
+  testACancelledExecutionClosesOnlyOnceItsActivityIsDead -> Nil =>
+    task := self cancelBeforeTheStartIsKnown
+    [
+      self assert: task isAlive
+      self
+        assert: (self engine typesOf: "wf-1")
+        equals: #(#WorkflowStarted, #ActivityScheduled, #CancelRequested)
+    ] ensure: [self engine resumePool]
+    self cancelled: #(#ActivityScheduled, #CancelRequested)
+    self deny: task isAlive
+
+  // The supervisor of the executions is held, so that the activity outlives the
+  // pool until the test has looked.
+  testAnExecutionDoesNotCloseIfThePoolDiesBeforeItsActivity -> Nil =>
+    task := self cancelBeforeTheStartIsKnown
+    process := (self engine processOf: "wf-1") pid
+    executions :: Pid := (Erlang erlang) whereis: #executionCancelTestExecutions
+    pool := self engine poolPid
+    (Erlang erlang) suspend_process: executions
+    [
+      pool kill
+      ScratchCore waitFor: "the execution to stop" until: [process isAlive not]
+      self
+        assert: (self engine typesOf: "wf-1")
+        equals: #(#WorkflowStarted, #ActivityScheduled, #CancelRequested)
+    ] ensure: [(Erlang erlang) resume_process: executions]
+    ScratchCore
+      waitFor: "the activity to die"
+      until: [task isAlive not]
+    // The old registry still answers for a moment. The next one comes after the
+    // next pool.
+    ScratchCore
+      waitFor: "the next pool"
+      until: [
+        next :: Object := (Erlang erlang) whereis: #executionCancelTestPool
+        next match: [
+          pid :: Pid -> pid =/= pool;
+          _ -> false
+        ]
+      ]
+    ScratchCore
+      waitFor: "the next engine"
+      until: [(Result tryDo: [self engine core getExecution: "wf-1"]) isOk]
+    self cancelled: #(#ActivityScheduled, #CancelRequested)
+    self assert: (self engine attemptsOf: "a") equals: 1
+
   testACancelEndsASleep -> Nil =>
     self engine run: "wf-1" steps: #({#uncaught, {#sleep, 3600000}})
     self engine await: "wf-1" event: #TimerStarted

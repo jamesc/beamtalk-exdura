@@ -138,6 +138,56 @@ typed Value subclass: EngineBench
   attemptsOf: key :: String -> Integer =>
     (Ets named: self.table) at: {#started, key} ifAbsent: [0]
 
+  /// Have a request reach an execution after the pool has started its next
+  /// activity, but before it hears of that start. Then hold the pool, so that it
+  /// does nothing that the execution asks for, and wait until it is asked to give
+  /// the attempt up. Answers the process of the attempt.
+  ///
+  /// The body must be in `{#hold, key}`, with `{#activity, key}` as its next step.
+  /// `request` is evaluated in a process of its own, and arrives as `selector`.
+  /// Call `resumePool` afterwards.
+  ///
+  ///   bench overtakeStartOf: "a" in: "wf-1" by: #cancel request: [core cancel: "wf-1"]
+  overtakeStartOf: key :: String
+      in: id :: String
+      by: selector :: Symbol
+      request: request :: Block(Object) -> Pid =>
+    process := (self processOf: id) pid
+    pool := self poolPid
+    (Erlang erlang) suspend_process: pool
+    self release: key
+    ScratchCore waitFor: #dispatch: inMailboxOf: pool
+    (Erlang erlang) suspend_process: process
+    (Erlang erlang) spawn: [Result tryDo: request]
+    ScratchCore waitFor: selector inMailboxOf: process
+    (Erlang erlang) resume_process: pool
+    self awaitActivity: key
+    ScratchCore waitFor: #activityStarted:task: inMailboxOf: process
+    (Erlang erlang) suspend_process: pool
+    tasks := (ActivityTaskSupervisor named: "{self.name}Tasks" asAtom) unwrap
+    task := tasks children first
+    (Erlang erlang) resume_process: process
+    ScratchCore waitFor: #withdraw: inMailboxOf: pool
+    // It goes on now, or waits for the answer.
+    ScratchCore
+      waitFor: "the execution to end, or to wait for the pool"
+      until: [process isAlive not or: [self isInCall: process]]
+    task pid
+
+  poolPid -> Pid =>
+    pool :: Pid := (Erlang erlang) whereis: "{self.name}Pool" asAtom
+    pool
+
+  resumePool -> Object => (Erlang erlang) resume_process: self poolPid
+
+  /// Whether a process waits for the answer to a call.
+  isInCall: pid :: Pid -> Boolean =>
+    info :: Object := (Erlang erlang) process_info: pid with: #current_function
+    info match: [
+      {_, {#gen, #do_call, _}} -> true;
+      _ -> false
+    ]
+
   /// The process of a running execution.
   ///
   ///   bench processOf: "wf-1"

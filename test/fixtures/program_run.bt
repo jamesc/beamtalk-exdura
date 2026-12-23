@@ -9,6 +9,7 @@
 /// - A signal that was acknowledged is in the history once, and in order. One
 ///   whose outcome is unknown is there at most once, and any other never.
 /// - An execution whose cancel request was acknowledged ends cancelled.
+/// - No run of an activity begins after its execution has closed.
 /// - A replay of each history ends in the same way, adds nothing else and runs no
 ///   activity.
 /// - Another start of the engine changes no history and no record.
@@ -439,11 +440,51 @@ typed Value subclass: ProgramRun
       (self store read: id) =:= events
         ifFalse: [self wrong: "The history of {id} has changed: {self store read: id}"]
     ]
-    self starts =:= starts ifFalse: [self wrong: "An activity ran again after the end"]
+    self checkNoRunAfter: records in: histories
+    late := self starts reject: [:start | starts includes: start]
+    late isEmpty ifFalse: [
+      self wrong: "An activity ran again after the end: {late collect: [:start | {start, self notes at: start}]}; {self shownAll: histories}"
+    ]
     true
 
+  /// Compare the time of each run with that of the closing event. A run whose
+  /// execution has continued as new since is left out, as its history is gone.
+  checkNoRunAfter: records :: List(ExecutionRecord) in: histories :: Dictionary -> Boolean =>
+    ends := #{}
+    records do: [:record |
+      script :: Dictionary := record args first
+      name :: String := script at: #name
+      events :: List(ExduraEvent) := histories at: record workflowId
+      ends := ends at: name put: events last timestamp
+    ]
+    self starts do: [:start :: Tuple |
+      {_, key :: String, _} := start
+      at :: Integer := self notes at: start
+      // The key of a step is the name of its script and a number.
+      parts := key split: "/"
+      name := (parts take: parts size - 1) join: "/"
+      end :: Integer := ends at: name ifAbsent: [at]
+      at > end ifTrue: [
+        self wrong: "{start} began at {at}, after its execution closed at {end}; {self shownAll: histories}"
+      ]
+    ]
+    true
+
+  /// Every history, the requests and all runs, with their times.
+  shownAll: histories :: Dictionary -> String =>
+    shown := #()
+    histories keysAndValuesDo: [:id :: String :events :: List(ExduraEvent) |
+      shown := shown add: {
+        id,
+        events collect: [:event | {event timestamp, event eventId, event eventType, event payload}]
+      }
+    ]
+    runs := self starts collect: [:start | {self notes at: start, start}]
+    faults := #(#engineFault, #processFault, #reloaded) select: [:fault | self has: fault]
+    "histories {shown printString}; runs {runs printString}; requests {self requests printString}; faults {faults printString}"
+
   /// The runs of all activities so far.
-  starts -> List =>
+  starts -> List(Tuple) =>
     (self notes keys select: [:key :: Object |
       key match: [
         {#start, _, _} -> true;
