@@ -1,0 +1,43 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Moves the files of closed executions to `closed/` (SPEC.md §9), so that the
+/// `ExecutionRegistry` never waits for a disk.
+///
+/// The registry hands it a few executions at a time, and the next ones when it
+/// has reported on those. It keeps no list of its own. If it dies, the engine
+/// starts again, and finds what has not moved in `events/`.
+///
+/// ## Examples
+/// ```beamtalk
+/// (HistoryMover named: #exduraCoreMover) unwrap move: #({"wf-1", #completed})!
+/// ```
+typed Server subclass: HistoryMover
+  state: store :: HistoryStore
+  // The registered name of the ExecutionRegistry.
+  state: registry :: Symbol
+
+  /// Move the files of closed executions, each `{workflowId, status}`, all at the
+  /// same time, so that they share the disk's syncs. Then tell the registry.
+  /// Sent with `!`.
+  ///
+  ///   mover move: #({"wf-1", #completed})!
+  move: closed :: List(Tuple) -> Nil =>
+    store := self.store
+    moves := closed collect: [:each |
+      {workflowId :: String, status :: ExecutionStatus} := each
+      [store moveClosed: workflowId status: status]
+    ]
+    outcomes := (Parallel all: moves) collect: [:outcome |
+      outcome match: [
+        Result ok: _ -> nil;
+        Result error: e -> e message
+      ]
+    ]
+    reports := closed zip: outcomes |> collect: [:pair | {pair first, pair last}]
+    // It is gone if the engine has begun to stop.
+    (ExecutionRegistry named: self.registry) match: [
+      Result ok: registry -> [registry moved: reports!] value;
+      Result error: _ -> nil
+    ]
+    nil

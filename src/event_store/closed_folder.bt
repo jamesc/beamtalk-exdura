@@ -66,6 +66,27 @@ typed Value subclass: ClosedFolder
     ]
     foreign
 
+  /// The ids, in lower case, of the executions that closed so. Lists 256
+  /// folders and reads no file.
+  ///
+  ///   closed keysOf: #failed   // => #("order-1", ...)
+  keysOf: status :: ExecutionStatus -> List(String) =>
+    endings := status =:= #cancelled ifTrue: [#(".etf", ".cancelled")] ifFalse: [#(".etf")]
+    keys :: List(String) := #()
+    ClosedFolder parts do: [:part |
+      found :: List(String) := #()
+      (DurableFile namesIn: "{self.path}/{status asString}/{part}") do: [:name |
+        endings do: [:ending |
+          (name endsWith: ending)
+            ifTrue: [found := found addFirst: (name take: name size - ending size)]
+        ]
+      ]
+      // A marker and a history of one execution are in the same folder.
+      (found select: [:key | WorkflowId isAnyId: key]) unique
+        do: [:key | keys := keys addFirst: key]
+    ]
+    keys
+
   /// How an execution closed, or nil if none with this id, in any spelling, has
   /// its files here. Reads no file.
   ///

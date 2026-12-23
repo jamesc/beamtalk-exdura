@@ -204,6 +204,7 @@ typed Server subclass: ExecutionProcess
     (self.store isMarkedCancelled: self.workflowId) ifTrue: [
       ^(self.store recordFor: self.workflowId) ifNotNil: [:marked | self closeByMarker: marked]
     ]
+    admission =:= #closed ifTrue: [^self closedBefore]
     self hasRoomToStart ifFalse: [^nil]
     // A predecessor that was killed may have left copies as large as the
     // history. They only take up space.
@@ -211,9 +212,27 @@ typed Server subclass: ExecutionProcess
     (Result tryDo: [self.store take: self.workflowId]) match: [
       Result ok: taken -> [
         self.file := taken file
-        taken events isEmpty ifTrue: [self startRun] ifFalse: [self replay: taken events]
+        taken events isEmpty ifFalse: [^self replay: taken events]
+        // The registry may have dropped it, and does not know that it closed.
+        (self.store closed statusOf: self.workflowId) isNil
+          ifTrue: [self startRun]
+          ifFalse: [self closedBefore]
       ] value;
       Result error: e -> self cannotTake: e
+    ]
+    nil
+
+  /// An earlier process has closed the execution, and its files have moved or are
+  /// about to, so this one writes nothing. The children may not know of the close.
+  closedBefore -> Nil =>
+    (Result tryDo: [self.store read: self.workflowId]) match: [
+      Result ok: events -> self replay: events;
+      Result error: e -> [
+        Logger
+          warning: "exdura: cannot tell the children of {self.workflowId} that it has closed: {e message}"
+          metadata: #{#workflowId => self.workflowId}
+        self stopWith: #normal
+      ] value
     ]
     nil
 
@@ -1324,28 +1343,57 @@ typed Server subclass: ExecutionProcess
   /// before this process could get it (SPEC.md §4.7).
   heedClosedParent -> Nil =>
     self.record parentWorkflowId isNil ifTrue: [^nil]
-    cancelled :: Boolean | Nil := self registryProcess
+    known :: Boolean | Symbol | Nil := self registryProcess
       perform: #parentCloseOf:
       withArguments: #(self.workflowId)
       timeout: #infinity
-    cancelled isNil ifFalse: [self parentClosed: cancelled]
+    known match: [
+      nil -> nil;
+      cancelled :: Boolean -> self parentClosed: cancelled;
+      _ -> self heedMovedParent
+    ]
     nil
+
+  /// The parent is not in memory. If its files are in `closed/`, it has closed.
+  /// If its history cannot be read, the folder still says how.
+  heedMovedParent -> Nil =>
+    parentId :: String := self.record parentWorkflowId
+    status := (self.store closed statusOf: parentId) ifNil: [^nil]
+    token := (Result tryDo: [(self.store recordFor: parentId) runToken]) valueOr: nil
+    // Another token means that the parent run ended in a continue-as-new.
+    isLater := token notNil and: [token =/= (WorkflowId runTokenOfChild: self.workflowId)]
+    self parentClosed: (isLater not and: [status =:= #cancelled])
 
   /// Start the children that a crash kept from starting, and collect the
   /// ones that closed meanwhile (SPEC.md §6.2).
   reconcileChildren -> Nil =>
-    self.openChildren values
-      do: [:started | self.ended ifFalse: [self childClosed: (self runChild: started)]]
+    self.openChildren values do: [:started |
+      self.ended ifFalse: [
+        (self runChild: started) match: [
+          nil -> nil;
+          record -> self childClosed: record
+        ]
+      ]
+    ]
     nil
 
   /// Have the registry start a child, unless it has an execution already.
-  /// Answers the child's record.
-  runChild: started :: ExduraEvent -> ExecutionRecord =>
-    record :: ExecutionRecord := self registryProcess
+  /// Answers the child's record. If the child has closed and its history cannot be
+  /// read, there is no result to go on with, so this suspends the execution and
+  /// answers nil.
+  runChild: started :: ExduraEvent -> ExecutionRecord | Nil =>
+    known :: ExecutionRecord | Nil := self registryProcess
       perform: #startChild:
       withArguments: #((self recordOfChild: started))
       timeout: #infinity
-    record
+    known isNil ifFalse: [^known]
+    (Result tryDo: [self.store recordFor: (self childOf: started)]) match: [
+      Result ok: record -> record;
+      Result error: e -> [
+        self suspend: "The result of its child cannot be read: {e message}"
+        nil
+      ] value
+    ]
 
   /// What the registry has to know to start a child.
   recordOfChild: started :: ExduraEvent -> ExecutionRecord =>

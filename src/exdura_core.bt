@@ -16,8 +16,8 @@ type CoreOptions = #{
 /// an `ExduraSupervisor`, and is what an application uses. Another supervisor
 /// can have it in its tree too, or `start:` starts it alone.
 ///
-/// When it starts, it reads every history in the data directory, and resumes
-/// the executions that have not closed (SPEC.md §6.2). `start:` does not wait
+/// When it starts, it reads the histories of the executions that have not closed,
+/// and resumes them (SPEC.md §6.2). `start:` does not wait
 /// for that, but every request does until the histories are read.
 ///
 /// If one of its children crashes, all are started again, as when the node
@@ -122,8 +122,14 @@ typed Supervisor subclass: ExduraCore
         #pool => (self nameOf: "Pool"),
         #tasks => (self nameOf: "Tasks"),
         #executions => (self nameOf: "Executions"),
+        #mover => (self nameOf: "Mover"),
+        #keepClosed => (self args at: #keepClosed ifAbsent: [1000]),
         #heartbeatWriteInterval => (self args at: #heartbeatWriteInterval)
       }
+    mover := HistoryMover supervisionSpec
+      withName: (self nameOf: "Mover")
+      withRestart: #permanent
+      withArgs: #{#store => store, #registry => (self nameOf: "Registry")}
     tasks := ActivityTaskSupervisor supervisionSpec withName: (self nameOf: "Tasks")
     pool := ActivityPool supervisionSpec
       withName: (self nameOf: "Pool")
@@ -140,7 +146,7 @@ typed Supervisor subclass: ExduraCore
     // The registry comes after the executions, because it starts them when it
     // starts. The stopper comes last, so that it stops them first. The lock
     // comes before everything that uses the data directory.
-    #(lock, tasks, pool, executions, registry, stopper)
+    #(lock, mover, tasks, pool, executions, registry, stopper)
 
   /// Start an execution, and answer its id once it is stored. See
   /// `ExecutionRegistry start:id:args:`.
@@ -150,11 +156,15 @@ typed Supervisor subclass: ExduraCore
     self change: #start:id:args: withArguments: #(workflowClass, workflowId, args) of: workflowId
 
   /// The record of an execution. Raises an `EventStoreError` if there is
-  /// none.
+  /// none, or with reason `{#damaged, workflowId, offset}` if it has closed and its
+  /// history cannot be read.
   ///
   ///   (core getExecution: "order-123") status   // => #completed
   getExecution: workflowId :: String -> ExecutionRecord =>
-    self read: #getExecution: withArguments: #(workflowId)
+    self
+      of: workflowId
+      ask: [self read: #getExecution: withArguments: #(workflowId)]
+      ifMoved: [self store recordFor: workflowId]
 
   /// Send a signal to a running execution. It answers once the signal is
   /// recorded, whether or not the workflow has acted on it yet.
@@ -198,6 +208,7 @@ typed Supervisor subclass: ExduraCore
       withArguments: #()
       of: workflowId
       ifNotRunning: [self cancelSuspended: workflowId]
+      ifMoved: [self notRunning: workflowId]
     nil
 
   /// Replay a suspended execution, once what stopped it is fixed (SPEC.md
@@ -213,7 +224,14 @@ typed Supervisor subclass: ExduraCore
   ///
   ///   core resume: "order-123"
   resume: workflowId :: String -> Nil =>
-    self change: #resume: withArguments: #(workflowId) of: workflowId
+    self
+      of: workflowId
+      ask: [self change: #resume: withArguments: #(workflowId) of: workflowId]
+      ifMoved: [
+        EventStoreError
+          signal: "Workflow {workflowId} is not suspended"
+          reason: {#notSuspended, workflowId}
+      ]
     nil
 
   /// The records of the executions that match a filter, in the order of their
@@ -225,6 +243,10 @@ typed Supervisor subclass: ExduraCore
   /// one. For the next page, pass the id of the last record. If there are fewer
   /// records than `#limit`, they were the last.
   ///
+  /// Closed executions that are no longer in memory are read from disk, one after
+  /// another. With `#workflowType`, that includes those of other types that come
+  /// before the last record of the answer.
+  ///
   /// Raises an `EventStoreError` with reason `{#invalidLimit, limit}` if the
   /// limit is not an Integer of 1 or more, or `{#invalidWorkflowId, id}` if
   /// `#after` is no id.
@@ -232,18 +254,43 @@ typed Supervisor subclass: ExduraCore
   ///   core list: #{#status => #running, #workflowType => "OrderWorkflow"}
   ///   core list: #{#limit => 100, #after => "order-100"}
   list: filter :: ExecutionFilter -> List(ExecutionRecord) =>
-    self read: #list: withArguments: #(filter)
+    (self page: filter reading: nil) records
+
+  /// Like `list:`, but read at most `most` histories of closed executions, unless
+  /// that is nil. The
+  /// answer says where to go on if there were more.
+  ///
+  ///   (core page: #{#limit => 100} reading: 1000) records
+  page: filter :: ExecutionFilter reading: most :: Integer | Nil -> ExecutionPage =>
+    known :: List(ExecutionRecord) := self read: #list: withArguments: #(filter)
+    ExecutionPage from: known and: self store filter: filter reading: most
+
+  /// How many executions there are of each status. `#running` includes the
+  /// suspended ones, which `#suspended` counts too. It reads no history.
+  ///
+  ///   core statusCounts
+  ///   // => #{#running => 3, #suspended => 1, #completed => 120, #failed => 2, #cancelled => 0}
+  statusCounts -> Dictionary(Symbol, Integer) =>
+    known :: Dictionary(String, Symbol) := self read: #statuses withArguments: #()
+    counts := #{#running => 0, #suspended => 0, #completed => 0, #failed => 0, #cancelled => 0}
+    known values do: [:status | counts := counts at: status put: (counts at: status) + 1]
+    counts := counts at: #running put: (counts at: #running) + (counts at: #suspended)
+    closed := self store closed
+    ClosedFolder statuses do: [:status |
+      moved := (closed keysOf: status) reject: [:key | known includesKey: key]
+      counts := counts at: status put: (counts at: status) + moved size
+    ]
+    counts
 
   /// Query an execution. It never waits for the workflow, and changes and
   /// records nothing (SPEC.md §4.6). A closed execution answers from the
   /// state it closed with.
   ///
-  /// Raises an `EventStoreError` with reason `{#unknownQuery, workflowId,
-  /// name}`, `{#queryFailed, workflowId, name}` if the handler raised,
-  /// `{#queryStateNotAvailable, workflowId}` if the execution closed before its
-  /// body began or before this engine started, was cancelled while it was
-  /// suspended, or closed before its handler's code was reloaded twice, or
-  /// `{#notRunning, workflowId}` if it is suspended.
+  /// Raises an `EventStoreError` with reason `{#unknownQuery, workflowId, name}`, `{#queryFailed,
+  /// workflowId, name}` if the handler raised, `{#queryStateNotAvailable, workflowId}` if the
+  /// execution is not among the 1,000 that closed last, or closed before its body began or before
+  /// this engine started, was cancelled while it was suspended, or closed before its handler's code
+  /// was reloaded twice, or `{#notRunning, workflowId}` if it is suspended.
   ///
   ///   core query: "order-123" name: "getStatus"   // => "pending"
   query: workflowId :: String name: name :: String -> Dynamic =>
@@ -255,6 +302,11 @@ typed Supervisor subclass: ExduraCore
         queries :: QueryState := self read: #closedQueriesOf: withArguments: #(workflowId)
         // Evaluated here, so that the registry runs no code of a workflow.
         queries answer: name for: workflowId
+      ]
+      ifMoved: [
+        EventStoreError
+          signal: "The query state of workflow {workflowId} is not available: it is no longer in memory"
+          reason: {#queryStateNotAvailable, workflowId}
       ]
 
   /// Wait until an execution closes, and answer its result. See
@@ -287,8 +339,9 @@ typed Supervisor subclass: ExduraCore
       self error: "A timeout must be #infinity or an Integer of milliseconds, 0 or more, not {timeout printString}"
     ]
     record :: ExecutionRecord := self
-      read: #recordOnceClosed:timeout:
-      withArguments: #(workflowId, timeout)
+      of: workflowId
+      ask: [self read: #recordOnceClosed:timeout: withArguments: #(workflowId, timeout)]
+      ifMoved: [self store recordFor: workflowId]
     record status matchExhaustive: [
       #completed -> record result;
       #failed -> self error: "Workflow failed: {record error}";
@@ -320,6 +373,21 @@ typed Supervisor subclass: ExduraCore
 
   // --- Private ---
 
+  /// Ask the registry about an execution, and evaluate `block` if it does not know
+  /// that, but its files are in `closed/`. It has closed then, and nothing will
+  /// change that, so the caller needs nobody else to answer.
+  of: workflowId :: String
+      ask: question :: Block(Dynamic)
+      ifMoved: block :: Block(Dynamic) -> Dynamic =>
+    question
+      on: EventStoreError
+      do: [:e |
+        hasMoved := e reason =:= {#unknownExecution, workflowId} and: [
+          (WorkflowId isAnyId: workflowId) and: [(self store closedIdOf: workflowId) =:= workflowId]
+        ]
+        hasMoved ifTrue: [block value] ifFalse: [e pass]
+      ]
+
   /// Wait for the parts of an engine with this name whose supervisor was
   /// killed. They end by themselves, but keep their names until then, and may
   /// still write to a history. Without this, a supervisor above the engine
@@ -329,7 +397,7 @@ typed Supervisor subclass: ExduraCore
   /// all the same, and fails if a name is still taken.
   awaitPredecessor -> Nil =>
     deadline := (Time monotonic: #millisecond) + 10000
-    #("Stopper", "Registry", "Executions", "Pool", "Tasks", "Lock") do: [:part |
+    #("Stopper", "Registry", "Executions", "Pool", "Tasks", "Mover", "Lock") do: [:part |
       (self orphanNamed: (self nameOf: part)) ifNotNil: [:orphan |
         left := deadline - (Time monotonic: #millisecond) max: 0
         PredecessorWatch await: orphan within: left
@@ -388,15 +456,21 @@ typed Supervisor subclass: ExduraCore
       withArguments: args
       of: workflowId
       ifNotRunning: [self notRunning: workflowId]
+      ifMoved: [self notRunning: workflowId]
 
   /// Call an execution's process from the caller's own process, so that the
   /// registry waits for nothing. Answers the block's value if the execution
-  /// was not running, so that the call did nothing.
+  /// was not running, so that the call did nothing. The second block is for one that
+  /// has closed and is no longer in memory.
   request: selector :: Symbol
       withArguments: args :: List
       of: workflowId :: String
-      ifNotRunning: block :: Block(Dynamic) -> Dynamic =>
-    process :: ExecutionProcess | Nil := self read: #processOf: withArguments: #(workflowId)
+      ifNotRunning: block :: Block(Dynamic)
+      ifMoved: moved :: Block(Dynamic) -> Dynamic =>
+    process :: ExecutionProcess | Nil := self
+      of: workflowId
+      ask: [self read: #processOf: withArguments: #(workflowId)]
+      ifMoved: [^moved value]
     process isNil ifTrue: [^block value]
     self
       call: process
