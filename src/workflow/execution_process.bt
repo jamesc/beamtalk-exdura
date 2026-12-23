@@ -1625,7 +1625,7 @@ typed Server subclass: ExecutionProcess
       #ActivityCompleted -> self endStep: (ActivityOutcome completed: (payload at: #result));
       #ActivityFailed -> self endStep: (ActivityOutcome failed: (payload at: #error));
       #ActivityTimedOut ->
-        self endStep: ((payload at: #reason ifAbsent: [#timeout]) =:= #heartbeatTimeout
+        self endStep: ((payload at: #reason) =:= #heartbeatTimeout
           ifTrue: [ActivityOutcome heartbeatTimedOut]
           ifFalse: [ActivityOutcome timedOut]
         );

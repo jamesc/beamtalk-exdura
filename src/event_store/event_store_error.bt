@@ -40,8 +40,9 @@
 /// - `{#queryStateNotAvailable, workflowId}`: the execution closed before the
 ///   engine started, or without running its code, so there is no query state
 ///   (SPEC.md §4.6).
-/// - `{#wrongFormat, dataDir, found}`: the directory was not written by
-///   v0.3.0. `found` is the value in `FORMAT`, or nil if there is none.
+/// - `{#wrongFormat, dataDir, found}`: the data directory is of another
+///   format, which `found` is, or it has no `FORMAT` file and is not empty. Then `found`
+///   is nil.
 /// - `{#directoryInUse, dataDir, holder}`: another engine uses the data
 ///   directory. `holder` is a text that says which, or nil if it did not answer.
 /// - `{#eventTooLarge, bytes}`: an event does not fit in a frame.

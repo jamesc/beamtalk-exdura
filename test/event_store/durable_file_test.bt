@@ -282,10 +282,10 @@ typed TestCase subclass: DurableFileTest
     self assert: (self.store read: "wf-1") size equals: 1
     self deny: (File exists: "{path}.1.new")
 
-  // An earlier build could leave an empty file. Its owner is checked too.
-  testTheFirstAppendToAnEmptyFileChecksTheOwner -> Nil =>
+  // A take-over that cut off a torn first frame leaves such a file.
+  testTheFirstAppendToAFileWithoutFramesChecksTheOwner -> Nil =>
     path := self pathOf: "wf-1.etf"
-    (File writeBinary: path contents: Binary empty) unwrap
+    (File writeBinary: path contents: (FileIdentity headed: Binary empty)) unwrap
     old := (self.store take: "wf-1") file
     held := (self.store take: "wf-1") file
     first := #(ScratchStore started: "wf-1")

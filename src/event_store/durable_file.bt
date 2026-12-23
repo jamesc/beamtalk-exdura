@@ -339,7 +339,8 @@ typed Object subclass: DurableFile
   /// sync, since no owner outlives the node.
   class claim: fd :: Object of: path :: String -> Nil =>
     start := self read: FileIdentity headerSize from: fd of: path
-    (FileIdentity headerSizeIn: start) =:= 0 ifTrue: [^nil]
+    // A file without a header is damaged, and is left as it is.
+    (FileIdentity isHeaded: start) ifFalse: [^nil]
     self
       check: ((Erlang file) pwrite: fd location: FileIdentity headerSize - 1 bytes: <<1:8>>)
       doing: "claim"

@@ -49,8 +49,9 @@ typed Supervisor subclass: ExduraCore
   /// `#maxConcurrentActivities` is 10 if it is not given. `#heartbeatWriteInterval` is the least
   /// time in milliseconds between two writes of one attempt's heartbeat details, 5000 if it is not
   /// given (SPEC.md §4.3). `#name` is the prefix of the registered names; give each engine on a
-  /// node its own. Raises an `EventStoreError` if the data directory is not one of v0.3.0 (SPEC.md
-  /// §9), and one with reason `{#directoryInUse, dataDir, holder}` if another engine uses it.
+  /// node its own. Raises an `EventStoreError` if the data directory is not one of this format
+  /// (SPEC.md §9), and one with reason `{#directoryInUse, dataDir, holder}` if another engine uses
+  /// it.
   ///
   ///   ExduraCore start: #{#dataDir => "data"}
   class start: options :: CoreOptions -> ExduraCore =>

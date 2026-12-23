@@ -152,27 +152,6 @@ typed TestCase subclass: HeartbeatTest
       assert: (self payloadsOf: #ActivityTimedOut in: "wf-1")
       equals: #(#{#commandId => 2, #reason => #timeout})
 
-  // A history written before the field has no reason.
-  testATimeoutWithoutAReasonIsTheTimeLimit -> Nil =>
-    self
-      assert: (self engine
-        resume: "wf-1"
-        steps: #((self drive: #{}))
-        after: #(
-          (ScratchStore
-            event: #ActivityScheduled
-            payload: #{
-              #activityClass => "HeartbeatActivity",
-              #selector => #drive:,
-              #args => #(self engine table, "a"),
-              #options => #{}
-            }
-          ),
-          (ScratchStore event: #ActivityTimedOut payload: #{#commandId => 2})
-        )
-      ) result
-      equals: #({#raised, #Error, "Activity timed out"})
-
   testARecordedHeartbeatTimeoutIsRaisedAgain -> Nil =>
     self engine run: "wf-1" steps: #((self drive: #{#heartbeatTimeout => 100}))
     self engine await: "wf-1"

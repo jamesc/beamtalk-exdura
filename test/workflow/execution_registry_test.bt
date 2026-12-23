@@ -107,7 +107,10 @@ typed TestCase subclass: ExecutionRegistryTest
 
   // A first append that was cut short was never acknowledged.
   testAnIdWhoseStartWasCutShortIsFree -> Nil =>
-    (File writeBinary: "{self store dataDir}/events/wf-1.etf" contents: <<0:40>>) unwrap
+    (File
+      writeBinary: "{self store dataDir}/events/wf-1.etf"
+      contents: (FileIdentity headed: <<0:40>>)
+    ) unwrap
     self restart
     self assert: (self pass: "wf-1") equals: "wf-1"
     self assert: (self await: "wf-1") result equals: "wf-1"
@@ -136,7 +139,7 @@ typed TestCase subclass: ExecutionRegistryTest
     self engine resume: "wf-1"
     self assert: (self await: "wf-1") status equals: #completed
 
-  testADataDirectoryOfV020IsRefused -> Nil =>
+  testADirectoryOfSomethingElseIsRefused -> Nil =>
     dir := ScratchStore freshDirectory: "executionRegistryTest-v2"
     (File mkdirAll: "{dir}/events") unwrap
     (File writeAll: "{dir}/events/wf-1.etf" contents: "old") unwrap

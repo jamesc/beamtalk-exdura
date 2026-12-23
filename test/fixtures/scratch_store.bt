@@ -60,7 +60,7 @@ typed Object subclass: ScratchStore
   ///   ScratchStore framesAt: "_build/bt-test-tmp/my-test/events/wf-1.etf"
   class framesAt: path :: String -> Binary =>
     bytes := (File readBinary: path) unwrap
-    skipped := FileIdentity headerSizeIn: bytes
+    skipped := (FileIdentity isHeaded: bytes) ifTrue: [FileIdentity headerSize] ifFalse: [0]
     bytes part: skipped size: bytes size - skipped
 
   /// Every file under `path`, with its contents. That is `framesAt:` for a
