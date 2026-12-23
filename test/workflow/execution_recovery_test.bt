@@ -312,6 +312,8 @@ typed TestCase subclass: ExecutionRecoveryTest
     self store markCancelled: (ExecutionRecord new: #{#workflowId => "wf-4"})
     (File writeBinary: (self path: "wf-4.etf") contents: (FileIdentity headed: Binary empty)) unwrap
     self engine restart
+    // The directory in the place of a marker cannot move, so "wf-3" stays.
+    #("wf-1", "wf-2", "wf-4") do: [:id | self engine awaitMoved: id]
     self assert: (self engine core getExecution: "wf-1") equals: marked
     #("wf-1", "wf-2", "wf-3", "wf-4") do: [:id |
       self assert: (self engine core getExecution: id) status equals: #cancelled

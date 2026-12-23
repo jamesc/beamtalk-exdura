@@ -149,6 +149,8 @@ TestCase subclass: ExduraHttpServerTest
   // Its files moved before the engine knew of it, so it is read for each request.
   testADamagedClosedWorkflowIsListedAndReturns500 =>
     store := self.client eventStore
+    // It answers once the engine has cleaned up, which would delete a file being written.
+    self.client list: #{}
     id := "http-damaged"
     closing := ScratchStore event: #WorkflowCompleted payload: #{#result => 1}
     store append: id after: 0 events: #(ScratchStore started: id, closing)

@@ -261,6 +261,16 @@ typed Value subclass: EngineBench
       ]
     true
 
+  /// Wait until the files of an execution are in `closed/`, and only there.
+  ///
+  ///   bench awaitMoved: "wf-1"
+  awaitMoved: id :: String -> Boolean =>
+    store := self core store
+    ScratchCore
+      waitFor: "{id} to move"
+      until: [(store closed statusOf: id) notNil and: [(store workflowIds includes: id) not]]
+    true
+
   /// Give `id` a history that begins with the start of a `ScriptedWorkflow`,
   /// and run it from there. Answers its record once it ends.
   ///

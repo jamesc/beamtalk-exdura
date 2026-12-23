@@ -137,7 +137,7 @@ typed TestCase subclass: ClosedExecutionsTest
     #("wf-4", "wf-3", "wf-2", "wf-1") do: [:id |
       self engine run: id steps: #({#now})
       self engine await: id
-      ScratchCore waitFor: "{id} to move" until: [(self store workflowIds includes: id) not]
+      self engine awaitMoved: id
     ]
     #("wf-4", "wf-3") do: [:id | self engine awaitForgotten: id]
     self
@@ -398,7 +398,7 @@ typed TestCase subclass: ClosedExecutionsTest
       looked := Time monotonic: #millisecond
       self engine run: id steps: #({#now})
       self engine await: id
-      ScratchCore waitFor: "{id} to move" until: [(self store closed statusOf: id) notNil]
+      self engine awaitMoved: id
       delay =:= 0 ifTrue: [self engine awaitForgotten: id]
       self assert: (self startAgain: id absentAt: looked) equals: {#executionExists, id}
       // The next engine never knew it, however short ago the caller looked.
@@ -423,7 +423,7 @@ typed TestCase subclass: ClosedExecutionsTest
       id := child workflowId
       looked := Time monotonic: #millisecond
       self core registry startChild: child absentAt: looked
-      ScratchCore waitFor: "{id} to move" until: [(self store closed statusOf: id) notNil]
+      self engine awaitMoved: id
       events := self store read: id
       delay =:= 0
         ifTrue: [
