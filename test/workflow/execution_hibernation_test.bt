@@ -1,0 +1,73 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// An execution that waits gives its garbage back by hibernating, and goes on
+/// from there as from any other wait.
+typed TestCase subclass: ExecutionHibernationTest
+  field: bench :: EngineBench | Nil = nil
+
+  // Classes are loaded here, which the tests of other classes could notice.
+  class serial -> Boolean => true
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "executionHibernation{System uniqueId}"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  /// Start a `ReloadedWorkflow` that waits for signals, and wait until its
+  /// process hibernates.
+  startHibernating: id :: String -> ExecutionProcess =>
+    self engine core
+      start: ReloadedWorkflow
+      id: id
+      args: #(#{#table => self engine table, #mode => #wait, #key => id})
+    ScratchCore waitFor: "{id} to be noted" until: [(self stateOf: id) =:= "noted"]
+    process := self engine processOf: id
+    ScratchCore waitFor: "{id} to hibernate" until: [self isHibernating: process]
+    process
+
+  // The function in which a gen_server hibernates has another name in some
+  // releases of Erlang/OTP.
+  isHibernating: process :: ExecutionProcess -> Boolean =>
+    info :: Object := (Erlang erlang) process_info: process pid with: #current_function
+    info match: [
+      {_, {_, name :: Symbol, _}} -> name asString includesSubstring: "hibernate";
+      _ -> false
+    ]
+
+  stateOf: id :: String -> Dynamic => self engine core query: id name: "state"
+
+  signal: id :: String name: name :: String -> Nil =>
+    self engine core signal: id name: name payload: 1
+
+  resultOf: id :: String -> Object =>
+    record := self engine await: id
+    self assert: record error equals: nil
+    self assert: record status equals: #completed
+    record result
+
+  testAnExecutionThatWaitsHibernates -> Nil =>
+    process := self startHibernating: "wf-1"
+    self assert: (self stateOf: "wf-1") equals: "noted"
+    self signal: "wf-1" name: "add"
+    self signal: "wf-1" name: "end"
+    self assert: (self resultOf: "wf-1") equals: {1, 1}
+    self deny: process isAlive
+
+  // The second load purges the code that the process ran when it went to sleep.
+  testAHibernatingExecutionGoesOnAfterReloads -> Nil =>
+    process := self startHibernating: "wf-1"
+    #(ExecutionProcess, ReloadedWorkflow)
+      do: [:aClass :: Class | Reloader load: (Reloader turns: 2 of: aClass) every: 0]
+    self assert: (self stateOf: "wf-1") equals: "noted"
+    self assert: (self engine processOf: "wf-1") pid equals: process pid
+    self signal: "wf-1" name: "add"
+    self signal: "wf-1" name: "end"
+    self assert: (self resultOf: "wf-1") equals: {1, 1}

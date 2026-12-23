@@ -92,18 +92,56 @@ slow down new ones.
 
 ## Many that wait
 
-Workflows that wait for a signal. Then some get theirs, one at a time.
+Workflows that wait for a signal. Then some get theirs, one at a time. Measured on 2026-12-23 on
+the same kind of machine, with Beamtalk 0.10.0-edge+98d1b7b.
 
 | waiting | starts/s | KiB each | KiB each, collected | RSS KiB each | processes each | open files before / after | CPU idle | signal recorded ms | answered median ms | answered p99 ms |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1000 | 1648 | 45.19 | 11.09 | 30.77 | 2.00 | 21 / 21 | 0.40% | 0.59 | 1.20 | 2.64 |
-| 10000 | 1994 | 43.66 | 11.80 | 37.32 | 2.00 | 21 / 21 | 1.30% | 0.55 | 1.12 | 2.57 |
-| 100000 | 2007 | 44.29 | 11.49 | 36.35 | 2.00 | 21 / 21 | 12.50% | 0.54 | 1.10 | 2.50 |
+| 1000 | 2325 | 13.62 | 8.70 | 35.31 | 2.00 | 21 / 21 | 0.30% | 0.54 | 1.06 | 2.32 |
+| 10000 | 2175 | 13.33 | 9.49 | 43.18 | 2.00 | 21 / 21 | 1.30% | 0.50 | 0.96 | 2.08 |
+| 100000 | 1809 | 12.91 | 9.49 | 16.04 | 2.00 | 21 / 21 | 10.60% | 0.55 | 1.09 | 2.77 |
 
-A waiting workflow has two processes and no open file. It holds about 44 KiB, of which 11 to 12
-KiB are in use. The rest is garbage that Erlang collects only when the process works again.
+A waiting workflow has two processes and no open file.
 "CPU idle" is what all of them use together while nothing happens, as a share of one CPU.
 "Answered" is from sending the signal to the workflow's result.
+
+### What hibernation saves
+
+The process of an execution hibernates when nothing has happened to it for 5 seconds: Erlang then
+collects its garbage. The same machine and the same day, with and without that:
+
+| waiting | KiB each without | with | RSS KiB each without | with |
+|---|---|---|---|---|
+| 1000 | 53.15 | 13.62 | 33.68 | 35.31 |
+| 10000 | 51.42 | 13.33 | 42.22 | 43.18 |
+| 100000 | 33.18 | 12.91 | 34.44 | 16.04 |
+
+Without it the numbers differ a lot from run to run (19 to 61 KiB), because a heap grows in jumps.
+**The operating system gets memory back only when many workflows start over a longer time,** as with
+the 100,000. After a short burst the node keeps the memory, and uses it for what comes next.
+
+By process, for 5,000 workflows that ran five activities before they wait, in KiB:
+
+| | without | with | without, collected |
+|---|---|---|---|
+| the execution's process | 41.67 | 4.37 | 9.05 |
+| the process of the body | 10.70 | 10.70 | 4.34 |
+| all, with what they share | 64.16 | 20.66 | |
+
+The body's process does not hibernate. It waits inside a call, and Beamtalk can hibernate only an
+actor that is idle. That leaves about 6 KiB each.
+
+What it costs, without and with:
+
+- **Throughput:** 129 and 131 workflows/s with one client, and 621 and 671 with 100 (five activities,
+  medians of five runs of 5 seconds, which took turns). Runs of the same version differ by more than that.
+- **The first event after the wait:** recorded after 0.58 and 0.52 ms, and answered after 1.17 and
+  1.05 ms (medians of three runs with 1,000 signals each). No difference beyond the spread.
+- **Hibernating again and again:** about 0.08 ms of CPU each time. That was measured with a time of
+  1 second and a signal every 1.5 seconds, where an event took 0.40 to 0.43 ms of CPU instead of
+  0.33 to 0.34.
+
+That last cost is why the time is 5 seconds and not 1: both free the same memory.
 
 ## Recovery after `kill -9`
 
