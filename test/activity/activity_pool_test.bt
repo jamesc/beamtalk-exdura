@@ -190,6 +190,33 @@ typed TestCase subclass: ActivityPoolTest
     self assert: (self await: "wf-3") result equals: 8
     self assert: (self attemptsOf: "b") equals: 0
 
+  // The attempt ends after the pool is asked to give it up, and before it does.
+  // So the pool kills a task that is dead, and hears only then that it ended.
+  testWithdrawAnswersForAnAttemptWhoseEndThePoolHasNotHeard -> Nil =>
+    self run: "wf-1" activity: GateActivity method: #pass: with: #(self.table, "a") options: #{}
+    self waitForAttempt: 1 of: "a"
+    others := self tasks children collect: [:task | task pid]
+    token := self dispatchFor: "wf-1" key: "b"
+    self waitForAttempt: 1 of: "b"
+    task := (self tasks children collect: [:each | each pid])
+      detect: [:pid | (others includes: pid) not]
+    pool := self pool
+    poolPid := pool pid
+    table := self.table
+    answers := "answers_{System uniqueId}" asAtom
+    (Erlang erlang) suspend_process: poolPid
+    (Erlang erlang) spawn: [
+      answer := Result tryDo: [pool withdraw: token]
+      (Ets named: table) at: answers put: answer
+    ]
+    ScratchCore waitFor: #withdraw: inMailboxOf: poolPid
+    task kill
+    ScratchCore waitFor: "the attempt to be dead" until: [task isAlive not]
+    (Erlang erlang) resume_process: poolPid
+    ScratchCore waitFor: "the answer" until: [(Ets named: table) includesKey: answers]
+    self assert: ((Ets named: table) at: answers) unwrap equals: nil
+    self assert: poolPid isAlive
+
   testWithdrawAnswersForAnAttemptThatIsNotThere -> Nil =>
     self assert: (self pool withdraw: Reference new) equals: nil
 
