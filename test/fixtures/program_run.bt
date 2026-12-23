@@ -93,14 +93,10 @@ typed Value subclass: ProgramRun
     true
 
   startEngine -> Boolean =>
+    kept :: Integer := self notes at: #keepClosed
     self notes
       at: #core
-      put: (ScratchCore
-        restart: self.name
-        limit: 3
-        dataDir: self dataDir
-        keepClosed: (self notes at: #keepClosed)
-      )
+      put: (ScratchCore restart: self.name limit: 3 dataDir: self dataDir keepClosed: kept)
     true
 
   pidOf: part :: String -> Pid | Nil =>

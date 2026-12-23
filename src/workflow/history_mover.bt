@@ -28,13 +28,23 @@ typed Server subclass: HistoryMover
       {workflowId :: String, status :: ExecutionStatus} := each
       [store moveClosed: workflowId status: status]
     ]
-    outcomes := (Parallel all: moves) collect: [:outcome |
+    // One alone needs no process. A node that has no room for the others is no
+    // reason to die, which would take the engine along: they are moved later.
+    outcomes := moves size =:= 1
+      ifTrue: [#(Result tryDo: moves first)]
+      ifFalse: [
+        (Result tryDo: [Parallel all: moves]) match: [
+          Result ok: all -> all;
+          Result error: e -> moves collect: [:_ | Result error: e]
+        ]
+      ]
+    problems := outcomes collect: [:outcome :: Result |
       outcome match: [
         Result ok: _ -> nil;
-        Result error: e -> e message
+        Result error: e -> ProcessLimit causeOf: e
       ]
     ]
-    reports := closed zip: outcomes |> collect: [:pair | {pair first, pair last}]
+    reports := closed zip: problems |> collect: [:pair | {pair first, pair last}]
     // It is gone if the engine has begun to stop.
     (ExecutionRegistry named: self.registry) match: [
       Result ok: registry -> [registry moved: reports!] value;

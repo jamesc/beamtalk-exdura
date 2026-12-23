@@ -62,12 +62,19 @@ typed Value subclass: EngineBench
   /// Answers the new engine.
   ///
   ///   bench restart
-  restart -> ExduraCore =>
+  restart -> ExduraCore => self restartKeeping: 1000
+
+  /// Like `restart`. The new engine forgets a closed execution once its files have
+  /// moved and `count` others have moved after it.
+  ///
+  ///   bench restartKeeping: 0
+  restartKeeping: count :: Integer -> ExduraCore =>
     self core stop
     core := ScratchCore
       restart: self.name
       limit: 10
       dataDir: (ScratchCore storeOf: self.name) dataDir
+      keepClosed: count
     (Ets named: self.table) at: #core put: core
     core
 
@@ -233,6 +240,18 @@ typed Value subclass: EngineBench
     // The registry may no longer know one that has closed.
     ((ScratchCore storeOf: self.name) closed statusOf: id) notNil ifTrue: [^nil]
     self core registry processOf: id
+
+  /// Wait until an execution has closed and the engine has forgotten it.
+  ///
+  ///   bench awaitForgotten: "wf-1"
+  awaitForgotten: id :: String -> Boolean =>
+    ScratchCore
+      waitFor: "{id} to be forgotten"
+      until: [
+        known :: Dictionary := self core registry statuses
+        (known includesKey: (WorkflowId caseKey: id)) not
+      ]
+    true
 
   /// Give `id` a history that begins with the start of a `ScriptedWorkflow`,
   /// and run it from there. Answers its record once it ends.
