@@ -889,6 +889,35 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   ids are at most about 45, so every name stays under the 255-byte file name limit, even with
   the longest ending of a staging file added. The `.cancelled` marker (§6.3) is the only status
   that an execution keeps on disk outside its history.
+- **Closed executions** have a folder of their own. Their files are at
+  `<dataDir>/closed/<status>/<xx>/<key>.etf`, where `<status>` is `completed`, `failed` or
+  `cancelled`, `<key>` is the workflow id in lower case, and `<xx>` is the first two hexadecimal
+  digits of the SHA-256 of `<key>`, which spreads the files over 256 folders. The bytes of a file
+  are those that it had in `events/`. The id as the caller wrote it is in the `WorkflowStarted`
+  event. A `.cancelled` marker and an `.etf.torn` file move with their history and keep their
+  endings. So the place of a file says that the execution is closed and how, nothing has to be read
+  to know it, and four lookups by name tell whether an id is taken, in any spelling.
+- **All folders under `closed/` exist before anything moves.** The engine creates `closed/`, the
+  three status folders and the 256 in each of them before it writes `FORMAT`, and fsyncs each folder
+  that got new entries, `<dataDir>` included. If that is cut short, there is no `FORMAT` yet, and the
+  next start does all of it again. So a move never creates a folder. If one is missing later, the
+  move fails. If `closed/` itself is missing, `connect:` raises `{#io, path, #enoent}`, because the ids
+  of what was in it would otherwise be free. So a backup has to keep empty folders. `events/` and
+  `closed/` must be on one file system. If they are not, `connect:` raises `{#io, path, #exdev}`.
+- **The move** of a closed execution's files has these steps. The engine does not start it yet.
+  1. Each file is linked into its new folder. If the name is there already, from a move that was cut
+     short, it stays as it is, because the events of a closed history never change.
+  2. The new folder is fsynced, also when every name was there already.
+  3. The names in `events/` are deleted: `.etf.torn` first, then `.etf`. If there is a `.cancelled`
+     marker, `events/` is then fsynced, and the marker is deleted last.
+
+  Until step 2 is done, everything is still in `events/`, so no crash and no power loss leaves an
+  execution in neither place. The last deletions are not fsynced. If they are lost, the files are in
+  both places, and the next node start finds the close and can move them again. The fsync before the
+  marker's deletion is needed, because a history that came back without its marker would look open.
+  An `.etf.torn` that came back alone is deleted at node start, if `closed/` has it.
+- **Who looks where.** A reader looks into `events/` first and then into `closed/`. Files move only
+  in that direction, and have both names for a moment, so it cannot miss one.
 - **Failure model.** An append is written and fsynced before the call that caused it answers.
   Each input is appended, with its own fsync, when it arrives (§5.2). Events that one message
   produces together share one write and one fsync. Creating or renaming a file is followed by
@@ -974,7 +1003,7 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   `WorkflowContinuedAsNew`, which node start (§6.2) or the execution's next process finishes,
   or the new run's file.
 
-The engine writes `<dataDir>/FORMAT` holding `exdura-3` when it first uses a data directory, and
+The engine writes `<dataDir>/FORMAT` holding `exdura-4` when it first uses a data directory, and
 before any event file exists. It is written to a temporary file, which is fsynced, renamed and
 followed by a directory fsync. If the file is empty or holds anything else, `connect:` raises
 `{#wrongFormat, dataDir, found}`, with the value it found, and touches nothing. Data of another
@@ -982,7 +1011,8 @@ format is never read.
 
 A directory without a `FORMAT` file must be empty, or `connect:` raises the same error with nil
 as `found`. Only what an engine makes before `FORMAT` may be there, because a crash can leave it:
-the directory `lock/`, `FORMAT.tmp`, and `events/` with nothing in it but an empty `staging/`.
+the directory `lock/`, `FORMAT.tmp`, `events/` with nothing in it but an empty `staging/`, and
+`closed/` with nothing in it but folders that belong there.
 
 **One engine per data directory.** Two engines on one directory would run its workflows twice.
 So an engine listens on a Unix domain socket in the directory, `lock/<n>`, for as long as it

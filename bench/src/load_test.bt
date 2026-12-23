@@ -315,23 +315,39 @@ typed Object subclass: LoadTest
 
   // === Restart of the engine ===
 
-  /// `{count, ...}`: when so many finished workflows are known, kill a part of
+  /// `{count, ...}`: when so many finished workflows are known, measure the memory
+  /// that they take, and how long a page of 100 of them takes. Then kill a part of
   /// the engine, which makes its supervisor start all of it again. Measures how
   /// long no request is answered.
   class restartIn: dir :: String with: counts :: List(Integer) -> Nil =>
     client := self connect: dir
     known := 0
+    NodeFigures collect
+    before := NodeFigures erlangBytes
     counts do: [:count |
       self start: count - known prefix: "upto-{count}" with: client job: [:_ | {#steps, 1}]
       1
         to: count - known
         do: [:number | (WorkflowHandle for: "upto-{count}-{number}" client: client) result]
       known := count
+      NodeFigures collect
+      bytes := NodeFigures erlangBytes - before
+      page := (1 to: 5) asList collect: [:_ |
+        began := self now
+        client list: #{#status => #completed, #limit => 100}
+        self now - began
+      ]
       cpu := NodeFigures cpuMs
       times := #(1, 2, 3) collect: [:_ | self restartOf: client]
       took := NodeFigures cpuMs - cpu
       listed := (client list: #{#status => #completed}) size
-      self row: #(count, LoadFigures ms: (LoadFigures percentile: 50 of: times), took div: 3)
+      self row: #(
+        count,
+        LoadFigures ms: (LoadFigures percentile: 50 of: times),
+        took div: 3,
+        LoadFigures fixed: bytes / 1024 / count,
+        LoadFigures ms: (LoadFigures percentile: 50 of: page)
+      )
       listed =:= count ifFalse: [self error: "{listed} of {count} are known after a restart"]
     ]
     client destroy

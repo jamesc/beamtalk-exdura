@@ -178,6 +178,30 @@ typed Object subclass: DurableFile
     self check: ((Erlang file) delete: path) doing: "delete" to: path
     self syncDirectory: (self directoryOf: path)
 
+  /// Delete `path`, or do nothing if it is not there. It may come back after a
+  /// power loss: the caller follows with `syncDirectory:`, or can bear it.
+  ///
+  ///   DurableFile remove: "data/events/wf-1.etf"
+  class remove: path :: String -> Nil =>
+    ((Erlang file) delete: path) match: [
+      Result error: e ->
+        e reason =:= #enoent ifFalse: [self fail: "delete" path: path posix: e reason];
+      _ -> nil
+    ]
+    nil
+
+  /// Give the file `path` the second name `other`, unless something has that
+  /// name. The caller follows with `syncDirectory:`.
+  ///
+  ///   DurableFile link: "data/events/wf-1.etf" to: "data/closed/completed/9f/wf-1.etf"
+  class link: path :: String to: other :: String -> Nil =>
+    (File makeLink: other to: path) match: [
+      Result error: e ->
+        e kind =:= #already_exists ifFalse: [self fail: "link" path: other posix: e reason];
+      _ -> nil
+    ]
+    nil
+
   /// Wait until no process that has died can still rename or delete a file, or
   /// change its permissions.
   ///
@@ -227,7 +251,7 @@ typed Object subclass: DurableFile
 
   /// The contents of `path`, or nil if it does not exist.
   ///
-  ///   DurableFile contentsOf: "data/FORMAT"   // => "exdura-3"
+  ///   DurableFile contentsOf: "data/FORMAT"   // => "exdura-4"
   class contentsOf: path :: String -> Binary | Nil =>
     found := self onceFree: [(Erlang file) read_file: path with: #(#raw)]
     found match: [
@@ -274,6 +298,33 @@ typed Object subclass: DurableFile
       _ -> nil
     ]
     self syncDirectory: parent
+
+  /// Create the directories `names` in the directory `parent`, and flush that
+  /// once. One that is there already may have been created by a process that
+  /// died before it flushed `parent`, so this flushes it in any case.
+  ///
+  ///   DurableFile makeDirectories: #("00", "01") in: "data/closed/failed"
+  class makeDirectories: names :: List(String) in: parent :: String -> Nil =>
+    names do: [:name |
+      ((Erlang file) make_dir: "{parent}/{name}") match: [
+        Result error: e ->
+          e reason =:= #eexist
+            ifFalse: [self fail: "create directory" path: "{parent}/{name}" posix: e reason];
+        _ -> nil
+      ]
+    ]
+    self syncDirectory: parent
+
+  /// Raise with reason `{#io, one, #exdev}` if two directories are on different
+  /// file systems, between which nothing can be linked or renamed.
+  ///
+  ///   DurableFile requireOneFileSystem: "data/events" and: "data/closed"
+  class requireOneFileSystem: one :: String and: other :: String -> Nil =>
+    // A `#file_info{}` has its major device as element 10. Links are followed.
+    devices := #(one, other)
+      collect: [:path | (Erlang erlang) element: 10 with: (self infoOf: path of: path)]
+    devices unique size =:= 1 ifFalse: [self fail: "link files from" path: one posix: #exdev]
+    nil
 
   /// The names in directory `path`, or an empty list if it does not exist. One
   /// that is not UTF-8 is left out.

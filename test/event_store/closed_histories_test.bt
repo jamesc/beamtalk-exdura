@@ -1,0 +1,291 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Histories of closed executions in `closed/`: moving them there, and finding
+/// them (SPEC.md §9).
+typed TestCase subclass: ClosedHistoriesTest
+  field: dir :: String = ""
+  field: store :: HistoryStore = HistoryStore new
+
+  setUp -> Self =>
+    self.dir := ScratchStore freshDirectory: "closed-histories"
+    self.store := ScratchStore openIn: self.dir
+    self
+
+  /// Write a history that ends in `closing`, and answer its events.
+  close: id :: String with: closing :: Symbol payload: payload :: Dictionary -> List(ExduraEvent) =>
+    self.store
+      append: id
+      after: 0
+      events: #(ScratchStore started: id, ScratchStore event: closing payload: payload)
+
+  complete: id :: String -> List(ExduraEvent) =>
+    self close: id with: #WorkflowCompleted payload: #{#result => 42}
+
+  /// The path below the data directory of a file of `id` in `closed/`.
+  closedPath: id :: String status: status :: Symbol ending: ending :: String -> String =>
+    key := id lowercase
+    part := (Digest sha256: key) asHex take: 2
+    "{self.dir}/closed/{status asString}/{part}/{key}{ending}"
+
+  /// The files in `events/`, by name.
+  inEvents -> List(String) =>
+    (File listDirectory: "{self.dir}/events") unwrap reject: [:name | name =:= "staging"] |> sort
+
+  // === The folders ===
+  testANewDirectoryHasAllFolders -> Nil =>
+    self
+      assert: (File listDirectory: "{self.dir}/closed") unwrap sort
+      equals: #("cancelled", "completed", "failed")
+    #("cancelled", "completed", "failed") do: [:status |
+      names := (File listDirectory: "{self.dir}/closed/{status}") unwrap sort
+      self assert: names size equals: 256
+      self assert: names first equals: "00"
+      self assert: names last equals: "ff"
+    ]
+
+  // As after a crash in the first start of an engine.
+  testFoldersThatWereNotFinishedAreCompleted -> Nil =>
+    self.dir := ScratchStore freshDirectory: "closed-histories-unfinished"
+    (File mkdirAll: "{self.dir}/closed/completed/7f") unwrap
+    HistoryStore openAt: self.dir
+    self testANewDirectoryHasAllFolders
+
+  testOtherFilesInTheFoldersAreRefusedWithoutAFormat -> Nil =>
+    #("notes", "failed/notes", "failed/7f/notes", "failed/7g") do: [:name |
+      self.dir := ScratchStore freshDirectory: "closed-histories-other"
+      path := "{self.dir}/closed/{name}"
+      (File mkdirAll: (File parentDirectory: path)) unwrap
+      (File writeAll: path contents: "x") unwrap
+      self
+        assert: (ScratchStore reasonFrom: [HistoryStore openAt: self.dir])
+        equals: {#wrongFormat, self.dir, nil}
+      self deny: (File exists: "{self.dir}/FORMAT")
+    ]
+
+  // A copy may leave out empty folders.
+  testADirectoryThatLostItsClosedFolderIsRefused -> Nil =>
+    path := "{self.dir}/closed"
+    (File deleteAll: path) unwrap
+    problem := (Result tryDo: [HistoryStore openAt: self.dir]) error
+    self assert: (problem message includesSubstring: "its folder closed/ is missing")
+    self
+      assert: (ScratchStore reasonFrom: [HistoryStore openAt: self.dir])
+      equals: {#io, path, #enoent}
+    self deny: (File exists: path)
+
+  // === The move ===
+  testAClosedHistoryMovesToTheFolderOfItsStatus -> Nil =>
+    closings := #(
+      {#WorkflowCompleted, #{#result => 1}, #completed},
+      {#WorkflowFailed, #{#error => "boom"}, #failed},
+      {#WorkflowCancelled, #{}, #cancelled}
+    )
+    closings do: [:each |
+      {closing :: Symbol, payload :: Dictionary, status :: ExecutionStatus} := each
+      id := "Order-{status asString}"
+      events := self close: id with: closing payload: payload
+      bytes := (File readBinary: "{self.dir}/events/{id}.etf") unwrap
+      record := self.store recordFor: id
+      self assert: (self.store moveClosed: id status: status) equals: status
+      self assert: self inEvents isEmpty
+      moved := self closedPath: id status: status ending: ".etf"
+      self assert: (File readBinary: moved) unwrap equals: bytes
+      #(id, id lowercase, id uppercase) do: [:spelling |
+        self assert: (self.store closed statusOf: spelling) equals: status
+        self assert: (self.store read: spelling) equals: events
+        self assert: (self.store recordFor: spelling) equals: record
+        self assert: (self.store hasHistory: spelling)
+        self assert: (self.store hasExecution: spelling)
+        self
+          assert: (ScratchStore reasonFrom: [self.store requireUnusedId: spelling])
+          equals: {#executionExists, id}
+      ]
+    ]
+    self assert: self.store workflowIds isEmpty
+
+  testAMarkerMovesWithItsHistoryAndDecidesTheFolder -> Nil =>
+    self complete: "Order-1"
+    marked := self.store markCancelled: (self.store partialRecordFor: "Order-1")
+    self assert: (self.store moveClosed: "Order-1" status: #completed) equals: #cancelled
+    self assert: self inEvents isEmpty
+    #(".etf", ".cancelled") do: [:ending |
+      self assert: (File exists: (self closedPath: "Order-1" status: #cancelled ending: ending))
+    ]
+    self assert: (self.store recordFor: "order-1") equals: marked
+    self assert: (self.store isMarkedCancelled: "order-1")
+    self assert: (self.store markCancelled: marked) equals: marked
+    self assert: self inEvents isEmpty
+
+  testAMarkerAloneMoves -> Nil =>
+    marked := self.store markCancelled: (ExecutionRecord new: #{#workflowId => "Order-1"})
+    self.store moveClosed: "Order-1" status: #cancelled
+    self assert: self inEvents isEmpty
+    self assert: (self.store recordFor: "order-1") equals: marked
+    self assert: (self.store hasExecution: "Order-1")
+    self deny: (self.store hasHistory: "Order-1")
+    self assert: (self.store closedIdOf: "ORDER-1") equals: "Order-1"
+
+  testMovingAgainChangesNothing -> Nil =>
+    self complete: "wf-1"
+    self.store moveClosed: "wf-1" status: #completed
+    before := ScratchStore contentsUnder: self.dir
+    self assert: (self.store moveClosed: "wf-1" status: #completed) equals: #completed
+    self assert: (ScratchStore contentsUnder: self.dir) equals: before
+
+  // A folder that is missing is not made anew. That could be lost again.
+  testAMoveThatFailsLeavesTheHistory -> Nil =>
+    events := self complete: "wf-1"
+    folder := File parentDirectory: (self closedPath: "wf-1" status: #completed ending: ".etf")
+    (File delete: folder) unwrap
+    (ScratchStore reasonFrom: [self.store moveClosed: "wf-1" status: #completed]) match: [
+      {#io, _, posix} -> self assert: posix equals: #enoent;
+      other -> self fail: "raised {other}"
+    ]
+    self assert: self inEvents equals: #("wf-1.etf")
+    self assert: (self.store read: "wf-1") equals: events
+    // An open execution has no folder at all.
+    self.store append: "wf-2" after: 0 events: #(ScratchStore started: "wf-2")
+    self deny: (ScratchStore reasonFrom: [self.store moveClosed: "wf-2" status: #running]) isNil
+    self assert: self inEvents equals: #("wf-1.etf", "wf-2.etf")
+
+  /// Write the files with these endings for `id`, and answer their contents.
+  makeFilesOf: id :: String endings: endings :: List(String) -> Dictionary =>
+    (endings includes: ".etf") ifTrue: [self complete: id]
+    (endings includes: ".etf.torn")
+      ifTrue: [(File writeAll: "{self.dir}/events/{id}.etf.torn" contents: "torn") unwrap]
+    (endings includes: ".cancelled")
+      ifTrue: [self.store markCancelled: (ExecutionRecord new: #{#workflowId => id})]
+    endings
+      inject: #{}
+      into: [:all :: Dictionary :ending :: String |
+        all at: ending put: (File readBinary: "{self.dir}/events/{id}{ending}") unwrap
+      ]
+
+  /// The steps after which their folder was not synced, so that a power loss can
+  /// undo each of them.
+  unsyncedOf: steps :: List(Tuple) -> List(Tuple) =>
+    open :: List(Tuple) := #()
+    steps do: [:step |
+      step match: [
+        {#sync, folder} -> open := open reject: [:each :: Tuple |
+          each match: [
+            {#link, _, other :: String} -> (File parentDirectory: other) =:= folder;
+            {#remove, path :: String} -> (File parentDirectory: path) =:= folder;
+            _ -> false
+          ]
+        ];
+        _ -> open := open add: step
+      ]
+    ]
+    open
+
+  /// Undo a step, as a power loss does. The file of a removed name is still in
+  /// `closed/`.
+  undo: step :: Tuple for: id :: String -> Nil =>
+    step match: [
+      {#link, _, other :: String} -> (File delete: other) unwrap;
+      {#remove, path :: String} -> [
+        ending := path drop: "{self.dir}/events/{id}" size
+        found := (self.store closed pathOf: id ending: ending) ifNil: [""]
+        (File makeLink: path to: found) unwrap
+      ] value
+    ]
+    nil
+
+  // Every point at which the process or the power can go away, and there every
+  // set of steps that had not reached the disk.
+  testACrashAtAnyPointLosesNothing -> Nil =>
+    number := 0
+    sets := #(
+      #(".etf"),
+      #(".etf", ".etf.torn"),
+      #(".cancelled"),
+      #(".etf", ".cancelled"),
+      #(".etf", ".etf.torn", ".cancelled")
+    )
+    sets do: [:endings :: List(String) |
+      cut := 0
+      isWhole := false
+      [isWhole] whileFalse: [
+        lost := 0
+        combinations := 1
+        [lost < combinations] whileTrue: [
+          number := number + 1
+          id := "Order-{number}"
+          files := self makeFilesOf: id endings: endings
+          record := (self.store recordFor: id) ifNil: [ExecutionRecord new]
+          steps := MoveSteps spawnWith: #{#limit => cut}
+          moving := CutMoveStore dataDir: self.dir steps: steps
+          reason := ScratchStore reasonFrom: [moving moveClosed: id status: #completed]
+          isWhole := reason isNil
+          isWhole ifFalse: [self assert: reason equals: {#cut}]
+          unsynced := self unsyncedOf: steps taken
+          steps stop
+          combinations := 1 bitShift: unsynced size
+          unsynced eachWithIndex: [:step :index |
+            (lost bitAnd: (1 bitShift: index - 1)) =:= 0 ifFalse: [self undo: step for: id]
+          ]
+          self check: id has: record files: files
+          lost := lost + 1
+        ]
+        cut := cut + 1
+      ]
+    ]
+    // One for each set at least at each of its steps.
+    self assert: number > 60
+
+  /// After a crash, `id` still has its record, and a node start finishes the move.
+  check: id :: String has: record :: ExecutionRecord files: files :: Dictionary -> Nil =>
+    self
+      assert: (self.store recordFor: id)
+      equals: record
+    self
+      assert: (ScratchStore reasonFrom: [self.store requireUnusedId: id])
+      equals: {#executionExists, id}
+    again := HistoryStore openAt: self.dir
+    again deleteLeftovers
+    again workflowIds do: [:found |
+      self assert: found equals: id
+      self assert: (again recover: found) equals: record
+      again moveClosed: found status: record status
+    ]
+    self assert: self inEvents isEmpty
+    self assert: (again recordFor: id) equals: record
+    files keysAndValuesDo: [:ending :: String :bytes :: Binary |
+      path := self closedPath: id status: record status ending: ending
+      self assert: (File readBinary: path) unwrap equals: bytes
+    ]
+
+  // The torn end of a history that is not closed, or was deleted, is no leftover.
+  testATornEndThatDidNotMoveIsKept -> Nil =>
+    (File writeAll: "{self.dir}/events/wf-1.etf.torn" contents: "torn") unwrap
+    self assert: self.store deleteLeftovers isEmpty
+    self assert: self inEvents equals: #("wf-1.etf.torn")
+
+  // === Damage ===
+  testDamageIsFoundWhenTheHistoryIsRead -> Nil =>
+    self complete: "Order-1"
+    self.store moveClosed: "Order-1" status: #completed
+    path := self closedPath: "Order-1" status: #completed ending: ".etf"
+    whole := (File readBinary: path) unwrap
+    (File writeBinary: path contents: <<whole/binary, 0:128>>) unwrap
+    self
+      assert: (ScratchStore reasonFrom: [self.store recordFor: "Order-1"])
+      equals: {#damaged, "Order-1", whole size}
+    self
+      assert: (self.store closed statusOf: "Order-1")
+      equals: #completed
+    self
+      assert: (self.store closedIdOf: "order-1")
+      equals: "Order-1"
+    (File writeBinary: path contents: <<0:128>>) unwrap
+    // The spelling is lost with the first event.
+    #("Order-1", "order-1") do: [:id |
+      self
+        assert: (self.store closedIdOf: id)
+        equals: id
+      self
+        assert: (ScratchStore reasonFrom: [self.store requireUnusedId: id])
+        equals: {#executionExists, id}
+    ]

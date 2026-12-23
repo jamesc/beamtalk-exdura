@@ -17,8 +17,11 @@ typed TestCase subclass: WorkflowIdPropertyTest
     self.dir := ScratchStore freshDirectory: "workflow-id-property"
     self
 
+  /// A store without histories. It keeps the folders of `closed/`, which are too
+  /// many to make for each case.
   freshStore -> HistoryStore =>
-    (File isDirectory: self.dir) ifTrue: [(File deleteAll: self.dir) unwrap]
+    events := "{self.dir}/events"
+    (File isDirectory: events) ifTrue: [(File deleteAll: events) unwrap]
     ScratchStore openIn: self.dir
 
   names -> List(String) =>
@@ -72,6 +75,16 @@ typed TestCase subclass: WorkflowIdPropertyTest
         store deleteLeftoversOf: one
         self assert: (twos allSatisfy: [:name | self names includes: name])
         self assert: self names size equals: 9
+        // Nor does moving it.
+        store moveClosed: one status: #completed
+        self assert: (twos allSatisfy: [:name | self names includes: name])
+        self assert: self names size equals: 6
+        self assert: (store closedIdOf: one) equals: one
+        self assert: (store closedIdOf: two) equals: nil
+        // The next case may have the same id.
+        #(".etf", ".etf.torn", ".cancelled") do: [:ending |
+          (File delete: (store closed pathFor: one status: #cancelled ending: ending)) unwrap
+        ]
       ]
 
   testAnIdIsRefusedForItsTextOrItsCase -> Nil =>

@@ -1,0 +1,27 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Notes the steps that a `CutMoveStore` takes, and says when to stop.
+///
+/// ## Examples
+/// ```beamtalk
+/// steps := MoveSteps spawnWith: #{#limit => 2}
+/// steps note: {#sync, "data/events"}   // => true
+/// ```
+typed Actor subclass: MoveSteps
+  state: limit :: Integer = 1000
+  state: taken :: List(Tuple) = #()
+
+  /// Note a step and answer true, or answer false if there were `limit` already.
+  ///
+  ///   steps note: {#remove, "data/events/wf-1.etf"}   // => true
+  note: step :: Tuple -> Boolean =>
+    self.taken size < self.limit ifFalse: [^false]
+    self.taken := self.taken add: step
+    true
+
+  /// The steps, in their order: `{#link, path, other}`, `{#sync, folder}` or
+  /// `{#remove, path}`.
+  ///
+  ///   steps taken   // => #({#link, ...}, {#sync, ...})
+  taken -> List(Tuple) => self.taken

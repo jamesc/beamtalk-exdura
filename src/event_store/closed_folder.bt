@@ -1,0 +1,108 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The folder `closed/` of a data directory, with the files of the executions
+/// that have closed (SPEC.md §9).
+///
+/// A file is at `closed/<status>/<xx>/<key><ending>`. `<key>` is the workflow id
+/// in lower case, and `<xx>` the first two hexadecimal digits of its SHA-256,
+/// which spreads the files over 256 folders. So its place says that the
+/// execution is closed and how, and a few lookups by name tell whether there is
+/// one, in any spelling of the id.
+///
+/// It is a plain value, like `HistoryStore`, which moves the files here. This
+/// class only makes the folders and finds files.
+///
+/// ## Examples
+/// ```beamtalk
+/// closed := ClosedFolder path: "data/closed"
+/// closed statusOf: "Order-1"   // => #completed
+/// ```
+typed Value subclass: ClosedFolder
+  field: path :: String = "data/closed"
+
+  /// The statuses that an execution can close with. Each has a folder.
+  ///
+  ///   ClosedFolder statuses   // => #(#completed, #failed, #cancelled)
+  class statuses -> List(ExecutionStatus) => #(#completed, #failed, #cancelled)
+
+  /// The names of the 256 folders of a status.
+  ///
+  ///   ClosedFolder parts first   // => "00"
+  class parts -> List(String) =>
+    digits := "0123456789abcdef" asList
+    digits flatMap: [:high | digits collect: [:low | "{high}{low}"]]
+
+  /// Create the folder `path` and all that belong in it. When this answers, they
+  /// stay after a power loss, whoever created them. The parent must be there.
+  ///
+  ///   ClosedFolder makeAt: "data/closed"   // => a ClosedFolder
+  class makeAt: path :: String -> ClosedFolder =>
+    DurableFile makeDirectories: #(File fileName: path) in: (File parentDirectory: path)
+    names := self statuses collect: [:status | status asString]
+    DurableFile makeDirectories: names in: path
+    names do: [:name | DurableFile makeDirectories: self parts in: "{path}/{name}"]
+    self path: path
+
+  /// What is in this folder besides the folders that `makeAt:` creates, as paths
+  /// that begin below it. A `makeAt:` that was cut short leaves nothing else.
+  ///
+  ///   (ClosedFolder path: "data/closed") foreignNames   // => #()
+  foreignNames -> List(String) =>
+    known := ClosedFolder statuses collect: [:status | status asString]
+    parts := Set withAll: ClosedFolder parts
+    names := DurableFile namesIn: self.path
+    foreign := names reject: [:name | known includes: name]
+    (known select: [:name | names includes: name]) do: [:status |
+      (DurableFile namesIn: "{self.path}/{status}") do: [:part |
+        found := (parts includes: part)
+          ifTrue: [
+            (DurableFile namesIn: "{self.path}/{status}/{part}")
+              collect: [:name | "{status}/{part}/{name}"]
+          ]
+          ifFalse: [#("{status}/{part}")]
+        foreign := foreign ++ found
+      ]
+    ]
+    foreign
+
+  /// How an execution closed, or nil if none with this id, in any spelling, has
+  /// its files here. Reads no file.
+  ///
+  ///   closed statusOf: "order-1"   // => #completed
+  statusOf: workflowId :: String -> ExecutionStatus | Nil =>
+    (self pathOf: workflowId ending: ".cancelled") notNil ifTrue: [^#cancelled]
+    ClosedFolder statuses
+      detect: [:status |
+        (DurableFile sizeOf: (self pathFor: workflowId status: status ending: ".etf")) notNil
+      ]
+      ifNone: [nil]
+
+  /// The file of an execution with this ending, or nil if there is none.
+  ///
+  ///   closed pathOf: "order-1" ending: ".etf"   // => "data/closed/completed/9f/order-1.etf"
+  pathOf: workflowId :: String ending: ending :: String -> String | Nil =>
+    // Only a cancelled execution has a marker.
+    statuses :: List(ExecutionStatus) := ending =:= ".cancelled"
+      ifTrue: [#(#cancelled)]
+      ifFalse: [ClosedFolder statuses]
+    statuses collect: [:status | self pathFor: workflowId status: status ending: ending]
+      |> detect: [:file | (DurableFile sizeOf: file) notNil] ifNone: [nil]
+
+  /// Where a file of an execution that closed so belongs, whether it is there or
+  /// not. The id is checked, so no path leads out of this folder.
+  ///
+  ///   closed pathFor: "Order-1" status: #failed ending: ".etf"
+  ///   // => "data/closed/failed/9f/order-1.etf"
+  pathFor: workflowId :: String
+      status: status :: ExecutionStatus
+      ending: ending :: String -> String =>
+    key := WorkflowId caseKey: (WorkflowId requireAnyId: workflowId)
+    "{self folderFor: workflowId status: status}/{key}{ending}"
+
+  /// The folder with the files of an execution that closed so.
+  ///
+  ///   closed folderFor: "Order-1" status: #failed   // => "data/closed/failed/9f"
+  folderFor: workflowId :: String status: status :: ExecutionStatus -> String =>
+    part := (Digest sha256: (WorkflowId caseKey: workflowId)) asHex take: 2
+    "{self.path}/{status asString}/{part}"
