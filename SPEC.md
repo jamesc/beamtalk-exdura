@@ -1,7 +1,7 @@
 # Exdura — Durable Workflow Engine Specification
 
-Status: contract for v0.3.0. It describes the engine that the rewrite in
-[BT-6645](https://linear.app/beamtalk/issue/BT-6645) builds, not v0.2.0. Where the two differ,
+Status: contract for v0.3.0. It describes the engine that was rewritten in
+[BT-6645](https://linear.app/beamtalk/issue/BT-6645), not v0.2.0. Where the two differ,
 §12 says how and names the issue that makes the change. §13 lists what is deliberately not
 built. §14 records the decisions taken while it was written.
 
@@ -1067,7 +1067,7 @@ Each row is behaviour that v0.2.0 has and this document replaces.
 | Permissions of the files | the default of the OS process | `0600` for new files (§9) | BT-6754 |
 | Reloading a class twice while it runs | a body that is killed fails its workflow | a lost body replays in place, and a lost activity attempt runs again without using a retry (§4.2, §7) | BT-6755 |
 
-The v0.2.0 column describes `main`, which is still versioned 0.2.0. It includes #65
+The v0.2.0 column describes the last state of `main` before the rewrite. It includes #65
 (BT-6648), which persists execution records and recovers damaged event files. v0.3.0 replaces
 both, and refuses a data directory that #65 wrote, as it refuses any v0.2.0 directory (§9).
 The rows for the history writer, replay snapshots, execution records, start-up and

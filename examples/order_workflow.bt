@@ -4,11 +4,12 @@
 /// completed steps and resumes from where it left off.
 ///
 /// Try it in the REPL:
-///   :load "examples/"
+///   Workspace load: "examples/order_activities.bt"
+///   Workspace load: "examples/order_workflow.bt"
 ///
 /// ## Examples
 /// ```beamtalk
-/// client := ExduraClient connect: #{}
+/// client := ExduraClient connect: #{#dataDir => "/tmp/exdura-demo"}
 /// handle := client start: OrderWorkflow id: "order-123"
 ///   args: #(#{#itemId => "SKU-42", #amount => 2999})
 ///   taskQueue: "default" options: #{}

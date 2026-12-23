@@ -14,31 +14,40 @@ Workflows are ordinary sequential code. The engine handles persistence, retries,
   `withAll:` and `asList` there.
 - **Erlang/OTP 28 or 29.** CI runs the tests on both.
 
+Until 0.3.0 is released, add exdura to a project from this repository:
+
+```bash
+beamtalk deps add exdura --git https://github.com/jamesc/beamtalk-exdura --branch main
+```
+
 ## Example
 
-Define a workflow and its activities:
+Define a workflow and its activities. Each class is a file of its own. This is
+`src/order_activities.bt`:
 
 ```beamtalk
 /// Activities are stateless — class methods that do real work.
 Activity subclass: OrderActivities
 
   // The arguments arrive as a list, here with the order in it.
-  class reserveInventory: args =>
+  class reserveInventory: args :: List(Dictionary) -> Dictionary =>
     order := args first
     // Call external inventory service...
     #{#status => "reserved", #itemId => (order at: #itemId)}
 
-  class chargePayment: args =>
+  class chargePayment: args :: List(Dictionary) -> Dictionary =>
     order := args first
     // Call payment gateway...
     #{#status => "charged", #amount => (order at: #amount)}
 ```
 
+And this is `src/order_workflow.bt`:
+
 ```beamtalk
 /// Workflows are sequential code. The engine makes them durable.
 Workflow subclass: OrderWorkflow
 
-  class run: order ctx: ctx =>
+  class run: order :: Object ctx: ctx :: WorkflowContext -> Dictionary =>
     // Each activity is recorded — on crash, replay skips completed steps
     inventory := ctx
       runActivity: OrderActivities
@@ -53,19 +62,15 @@ Workflow subclass: OrderWorkflow
     #{#inventory => inventory, #payment => payment}
 ```
 
-Start the engine and run a workflow:
+Start the engine and run a workflow, for example in `beamtalk repl`:
 
 ```beamtalk
 // Boot the supervision tree
 client := ExduraClient connect: #{}
 
 // Start a workflow
-handle := client
-  start: OrderWorkflow
-  id: "order-123"
-  args: #(#{#itemId => "SKU-42", #amount => 2999})
-  taskQueue: "default"
-  options: #{}
+order := #{#itemId => "SKU-42", #amount => 2999}
+handle := client start: OrderWorkflow id: "order-123" args: #(order) taskQueue: "default" options: #{}
 
 // Block until the workflow completes (5 second timeout)
 result := handle result: 5000
@@ -304,19 +309,18 @@ Limits:
 beamtalk repl
 ```
 
+In this repository, the REPL loads `src/` and starts an engine on the directory `data`. So give the
+example an engine of its own, on another directory:
+
 ```beamtalk
-// Load the example workflows (src/ is auto-loaded)
-:load "examples/"
+// Load an example workflow and its activities
+Workspace load: "examples/math_activities.bt"
+Workspace load: "examples/double_workflow.bt"
 
 // Boot the engine and run a workflow. An id is used once, so the next one is "demo-2".
-client := ExduraClient connect: #{}
+client := ExduraClient connect: #{#dataDir => "/tmp/exdura-demo"}
 
-handle := client
-  start: DoubleWorkflow
-  id: "demo-1"
-  args: #(5)
-  taskQueue: "default"
-  options: #{}
+handle := client start: DoubleWorkflow id: "demo-1" args: #(5) taskQueue: "default" options: #{}
 
 result := handle result: 5000
 // => 20  (5 doubled to 10, then 10+10=20)
@@ -334,7 +338,7 @@ history do: [:e | Transcript show: "{e eventId}: {e eventType}"; cr]
 
 ## Building
 
-> **Note:** CI uses nightly beamtalk builds to track the latest compiler features.
+> **Note:** CI uses the edge build of Beamtalk, which is its latest main.
 
 ```bash
 beamtalk build
@@ -355,6 +359,7 @@ beamtalk test
 src/              Library source — engine, actors, data model
 test/             BUnit test suites
 test/fixtures/    Test-only workflows and activities
+examples/         Workflows to try in the REPL
 bench/            Load test, a package of its own
 docs/             Results of the load test
 SPEC.md           Full specification

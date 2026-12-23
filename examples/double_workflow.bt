@@ -2,11 +2,12 @@
 /// Input 5 → doubleIt(5)=10 → addNumbers(10,10)=20
 ///
 /// Try it in the REPL:
-///   :load "examples/"
+///   Workspace load: "examples/math_activities.bt"
+///   Workspace load: "examples/double_workflow.bt"
 ///
 /// ## Examples
 /// ```beamtalk
-/// client := ExduraClient connect: #{}
+/// client := ExduraClient connect: #{#dataDir => "/tmp/exdura-demo"}
 /// handle := client start: DoubleWorkflow id: "demo-1"
 ///   args: #(5) taskQueue: "default" options: #{}
 /// handle result: 5000   // => 20
