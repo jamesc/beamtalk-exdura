@@ -962,9 +962,10 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   started for an execution that has closed, because its predecessor died after that, takes nothing
   over and writes nothing: it reports the close and stops. A continue-as-new is no close: the history
   stays in `events/`, and only that of the last run moves.
-- **Whether an id is used.** Every start goes through the registry, so it leaves the look into
-  `closed/` to the process that asks for the start: a client's caller, or the parent of a child. That
-  process looks first, and tells the registry when it did. The registry then checks its memory. If
+- **Whether an id is used.** The registry serves all executions, so a start must not make it wait
+  for the disk: one slow lookup would hold up everybody. The process that asks for the start looks
+  into `closed/` instead: a client's caller, or the parent of a child. It looks first, and tells the
+  registry when it did, by the monotonic clock. The registry then checks its memory. If
   the look was less than 2 seconds ago, an execution whose files have moved since is still there. If
   it is older, or older than the registry itself, the registry looks into `closed/` too. So an id is
   never used twice, however slow the caller is.

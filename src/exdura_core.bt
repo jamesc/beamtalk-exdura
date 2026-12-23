@@ -155,7 +155,7 @@ typed Supervisor subclass: ExduraCore
   ///   core start: OrderWorkflow id: "order-123" args: #(order)   // => "order-123"
   start: workflowClass :: Workflow class id: workflowId :: String args: args :: List -> String =>
     WorkflowId requireCallerId: workflowId
-    // Here and not in the registry, which all starts have to share.
+    // Here, so that the registry does not wait for the disk while others wait for it.
     time := Time monotonic: #millisecond
     (self store closedIdOf: workflowId) ifNotNil: [:id | self store refuseUsed: workflowId for: id]
     self

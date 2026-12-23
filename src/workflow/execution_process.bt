@@ -1379,7 +1379,7 @@ typed Server subclass: ExecutionProcess
   /// read, there is no result to go on with, so this suspends the execution and
   /// answers nil.
   runChild: started :: ExduraEvent -> ExecutionRecord | Nil =>
-    // Looking here keeps the registry free, which all starts have to share.
+    // Here, so that the registry does not wait for the disk while others wait for it.
     time := Time monotonic: #millisecond
     (self.store closed statusOf: (self childOf: started)) isNil ifTrue: [
       known :: ExecutionRecord | Nil := self registryProcess

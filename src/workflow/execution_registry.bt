@@ -181,8 +181,8 @@ typed Server subclass: ExecutionRegistry
 
   /// Like `start:id:args:`, for a caller that has looked into `closed/` itself
   /// and did not find the id. `time` is that of the monotonic clock in
-  /// milliseconds before it looked. Every start goes through this process, so it
-  /// looks itself only if that is too long ago.
+  /// milliseconds before it looked. So this process, which serves all executions,
+  /// does not wait for the disk. It looks itself only if that is too long ago.
   ///
   ///   registry start: OrderWorkflow id: "order-123" args: #(order) absentAt: time
   start: workflowClass :: Workflow class
