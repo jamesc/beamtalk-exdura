@@ -265,7 +265,8 @@ typed Supervisor subclass: ExduraCore
   /// waiting.
   ///
   /// Raises an `Error` with the reason if the workflow failed or was
-  /// cancelled, a `WaitTimeoutError` if the time passes first, or an
+  /// cancelled, a `WaitTimeoutError` if the time passes first (it says so if the
+  /// execution is suspended then), or an
   /// `EventStoreError` if there is no such execution.
   ///
   /// The caller waits in this class. If this very class is reloaded twice

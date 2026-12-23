@@ -94,6 +94,12 @@ typed TestCase subclass: FileLimitTest
       self assert: (bench await: "wf-2") status equals: #completed
     ] ensure: [bench stop]
 
+  // Not the time of day, which an operator can set back.
+  testTheLastWaitIsCountedFromTheStartOfTheNode -> Nil =>
+    FileLimit noteWait
+    self assert: FileLimit lastWait > 0
+    self assert: FileLimit lastWait <= System uptime asMilliseconds
+
   testTheLimitIsThatOfTheNode -> Nil =>
     shown := (OS run: "ulimit -n") trim
     self assert: "{FileLimit size}" equals: shown

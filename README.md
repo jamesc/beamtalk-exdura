@@ -73,6 +73,11 @@ result := handle result: 5000
 //     #payment => #{#status => "charged", ...}}
 ```
 
+`handle result` without a time limit waits until the workflow ends, also while it is suspended, as
+after a code change that does not fit its history. So give a time limit in a service. The
+`WaitTimeoutError` says if the workflow is suspended and why, and `client list: #{}` shows it in
+`suspended`.
+
 `client destroy` stops the engine and keeps the data directory. The next `connect:` on that
 directory goes on with the workflows that have not ended.
 

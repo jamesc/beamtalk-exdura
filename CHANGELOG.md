@@ -43,6 +43,8 @@ lists every difference in behaviour.
   waits until there is room, and has not failed. The record's `delayed`, also over HTTP, says why it
   waits. It is in memory only, and nil once the activity has started.
 - `signal:` and `cancel:` raise if the workflow is closed or suspended.
+- `handle result` keeps waiting for a suspended workflow. With a time limit, the `WaitTimeoutError`
+  says that it is suspended and why, also as its `reason`, `{#suspended, workflowId, why}`.
 - `start:` raises an `EventStoreError` with reason `{#processLimit, limit}` when the node has as many
   processes as it may have (`erl +P`). Nothing is recorded, and the id is free. HTTP answers 503.
 - When no more files can be opened (`ulimit -n`), workflows wait until some are closed, and are not

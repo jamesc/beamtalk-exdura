@@ -58,13 +58,14 @@ typed Object subclass: FileLimit
     EventStoreError signal: "{what}: {self reached}" reason: {#fileLimit, self size}
 
   /// Log that something waits until a file can be opened. The whole node logs
-  /// that at most once a minute, however many processes wait.
+  /// that at most once a minute, however many processes wait, and whatever
+  /// happens to the system clock.
   ///
   ///   FileLimit noteWait
   class noteWait -> Nil =>
-    now := Time nowMs
+    now := System uptime asMilliseconds
     before := self lastWait
-    now - before < 60000 ifTrue: [^nil]
+    (before > 0 and: [now - before < 60000]) ifTrue: [^nil]
     // Only one of the processes that come at the same time can replace it.
     swapped :: Object := (Erlang atomics)
       compare_exchange: self noted
@@ -78,7 +79,8 @@ typed Object subclass: FileLimit
     ]
     nil
 
-  /// When `noteWait` last logged something, in milliseconds, or 0.
+  /// When `noteWait` last logged something, in milliseconds since the node
+  /// started, or 0 if it has not.
   ///
   ///   FileLimit lastWait   // => 0
   class lastWait -> Integer => (Erlang atomics) get: self noted with: 1
