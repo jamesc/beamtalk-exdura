@@ -92,11 +92,11 @@ typed Value subclass: ClosedFolder
   ///
   ///   closed statusOf: "order-1"   // => #completed
   statusOf: workflowId :: String -> ExecutionStatus | Nil =>
-    (self pathOf: workflowId ending: ".cancelled") notNil ifTrue: [^#cancelled]
+    key := WorkflowId caseKey: (WorkflowId requireAnyId: workflowId)
+    name := "{self partOf: key}/{key}"
+    (DurableFile sizeOf: "{self.path}/cancelled/{name}.cancelled") notNil ifTrue: [^#cancelled]
     ClosedFolder statuses
-      detect: [:status |
-        (DurableFile sizeOf: (self pathFor: workflowId status: status ending: ".etf")) notNil
-      ]
+      detect: [:status | (DurableFile sizeOf: "{self.path}/{status asString}/{name}.etf") notNil]
       ifNone: [nil]
 
   /// The file of an execution with this ending, or nil if there is none.
@@ -125,5 +125,6 @@ typed Value subclass: ClosedFolder
   ///
   ///   closed folderFor: "Order-1" status: #failed   // => "data/closed/failed/9f"
   folderFor: workflowId :: String status: status :: ExecutionStatus -> String =>
-    part := (Digest sha256: (WorkflowId caseKey: workflowId)) asHex take: 2
-    "{self.path}/{status asString}/{part}"
+    "{self.path}/{status asString}/{self partOf: (WorkflowId caseKey: workflowId)}"
+
+  partOf: key :: String -> String => (Digest sha256: key) asHex take: 2

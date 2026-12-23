@@ -237,7 +237,7 @@ typed TestCase subclass: EngineStopTest
       assert: (self
         reasonOf: [core start: ScriptedWorkflow id: "wf-2" args: #()]
         afterDeathOf: "Registry"
-        in: #start:id:args:
+        in: #start:id:args:absentAt:
       )
       equals: {#outcomeUnknown, "wf-2"}
     self

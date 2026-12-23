@@ -1379,11 +1379,15 @@ typed Server subclass: ExecutionProcess
   /// read, there is no result to go on with, so this suspends the execution and
   /// answers nil.
   runChild: started :: ExduraEvent -> ExecutionRecord | Nil =>
-    known :: ExecutionRecord | Nil := self registryProcess
-      perform: #startChild:
-      withArguments: #((self recordOfChild: started))
-      timeout: #infinity
-    known isNil ifFalse: [^known]
+    // Looking here keeps the registry free, which all starts have to share.
+    time := Time monotonic: #millisecond
+    (self.store closed statusOf: (self childOf: started)) isNil ifTrue: [
+      known :: ExecutionRecord | Nil := self registryProcess
+        perform: #startChild:absentAt:
+        withArguments: #(self recordOfChild: started, time)
+        timeout: #infinity
+      known isNil ifFalse: [^known]
+    ]
     (Result tryDo: [self.store recordFor: (self childOf: started)]) match: [
       Result ok: record -> record;
       Result error: e -> [

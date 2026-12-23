@@ -54,6 +54,8 @@ typed Server subclass: ExecutionRegistry
   state: mover :: Symbol
   // How many closed executions it keeps, besides those that have not moved yet.
   state: keepClosed :: Integer = 1000
+  // For how many milliseconds it keeps each of them at least. See `isAbsent:since:`.
+  state: dropDelay :: Integer = 2000
   state: heartbeatWriteInterval :: Integer = 5000
   // Keyed by `WorkflowId caseKey:`, because ids are unique regardless of case.
   state: entries :: Dictionary(String, RegistryEntry) = #{}
@@ -65,10 +67,13 @@ typed Server subclass: ExecutionRegistry
   state: movesDue :: Queue(Tuple) = Queue new
   state: movesFailed :: List(Tuple) = #()
   state: isMoving :: Boolean = false
-  // The keys of the entries whose files have moved, the first one first, and how
-  // many there are.
-  state: moved :: Queue(String) = Queue new
+  // The entries whose files have moved, each `{key, time}`, the first one first,
+  // how many there are, and whether a timer is to drop some.
+  state: moved :: Queue(Tuple) = Queue new
   state: movedCount :: Integer = 0
+  state: isDropDue :: Boolean = false
+  // When everything in `events/` had been entered here.
+  late state: knowsSince :: Integer
   // Whether the engine is stopping its executions. It then starts no more.
   state: stopping :: Boolean = false
 
@@ -118,6 +123,7 @@ typed Server subclass: ExecutionRegistry
         ] value
       ]
     ]
+    self.knowsSince := self now
     self moveNext
     open := self.entries values collect: [:entry | entry record]
       |> select: [:record | record isClosed not and: [record suspended isNil]]
@@ -171,11 +177,26 @@ typed Server subclass: ExecutionRegistry
   ///
   ///   registry start: OrderWorkflow id: "order-123" args: #(order)
   start: workflowClass :: Workflow class id: workflowId :: String args: args :: List -> String =>
+    self start: workflowClass id: workflowId args: args absentAt: nil
+
+  /// Like `start:id:args:`, for a caller that has looked into `closed/` itself
+  /// and did not find the id. `time` is that of the monotonic clock in
+  /// milliseconds before it looked. Every start goes through this process, so it
+  /// looks itself only if that is too long ago.
+  ///
+  ///   registry start: OrderWorkflow id: "order-123" args: #(order) absentAt: time
+  start: workflowClass :: Workflow class
+      id: workflowId :: String
+      args: args :: List
+      absentAt: time :: Integer | Nil -> String =>
     key := WorkflowId caseKey: (WorkflowId requireCallerId: workflowId)
     self.entries
       at: key
       ifPresent: [:entry | self.store refuseUsed: workflowId for: entry record workflowId]
-    (self.store closedIdOf: workflowId) ifNotNil: [:id | self.store refuseUsed: workflowId for: id]
+    (self isAbsent: workflowId since: time) ifFalse: [
+      id := (self.store closedIdOf: workflowId) ifNil: [workflowId]
+      self.store refuseUsed: workflowId for: id
+    ]
     workflowType := workflowClass name asString
     record := ExecutionRecord new: #{
       #workflowId => workflowId,
@@ -201,9 +222,15 @@ typed Server subclass: ExecutionRegistry
   ///
   ///   registry startChild: record
   startChild: record :: ExecutionRecord -> ExecutionRecord | Nil =>
+    self startChild: record absentAt: nil
+
+  /// Like `startChild:`, with `time` as in `start:id:args:absentAt:`.
+  ///
+  ///   registry startChild: record absentAt: time
+  startChild: record :: ExecutionRecord absentAt: time :: Integer | Nil -> ExecutionRecord | Nil =>
     key := WorkflowId caseKey: record workflowId
     (self.entries includesKey: key) ifFalse: [
-      (self.store closed statusOf: record workflowId) notNil ifTrue: [^nil]
+      (self isAbsent: record workflowId since: time) ifFalse: [^nil]
       self.entries := self.entries at: key put: (self entryFor: record)
       self launchOrSuspend: record
     ]
@@ -389,10 +416,12 @@ typed Server subclass: ExecutionRegistry
       ] value
     ]
 
-  /// The deadline of a waiter has come, or the time to try failed moves again.
+  /// The deadline of a waiter has come, or the time to try failed moves again or
+  /// to drop closed executions.
   handleInfo: message :: Object -> Nil =>
     message match: [
       #moveAgain -> self moveAgain;
+      #dropMoved -> self dropMoved;
       {#waiterDue, workflowId, token} -> self waiterDue: token of: workflowId;
       _ -> nil
     ]
@@ -762,16 +791,49 @@ typed Server subclass: ExecutionRegistry
   /// ones that moved last do, with their query state.
   hasMoved: move :: Tuple -> Nil =>
     {workflowId :: String, _} := move
-    self.moved := self.moved enqueue: (WorkflowId caseKey: workflowId)
+    self.moved := self.moved enqueue: {WorkflowId caseKey: workflowId, self now}
     self.movedCount := self.movedCount + 1
-    [self.movedCount > self.keepClosed] whileTrue: [
-      {key :: String, rest :: Queue} := self.moved dequeue
-      self.moved := rest
-      self.movedCount := self.movedCount - 1
-      self.entries := self.entries removeKey: key
-      self.losses := self.losses removeKey: key
+    self.isDropDue ifFalse: [self dropMoved]
+    nil
+
+  /// Drop the closed executions that are too many. A timer calls this for those
+  /// that must stay a little longer.
+  ///
+  ///   registry dropMoved!
+  dropMoved -> Nil =>
+    self.isDropDue := false
+    [self.isDropDue not and: [self.movedCount > self.keepClosed]] whileTrue: [
+      {next :: Tuple, rest :: Queue} := self.moved dequeue
+      {key :: String, time :: Integer} := next
+      left := time + self.dropDelay - self now
+      left > 0
+        ifTrue: [
+          self.isDropDue := true
+          Timer send: #dropMoved to: self after: left
+        ]
+        ifFalse: [
+          self.moved := rest
+          self.movedCount := self.movedCount - 1
+          self.entries := self.entries removeKey: key
+          self.losses := self.losses removeKey: key
+        ]
     ]
     nil
+
+  /// Whether an id that is not known here is not in `closed/` either. `time` is
+  /// when the caller began to look there without finding it, or nil.
+  ///
+  /// If that is less than `dropDelay` ago, nobody has to look again. An execution
+  /// that has moved since would still be known here, unless it was another
+  /// registry that knew it.
+  isAbsent: workflowId :: String since: time :: Integer | Nil -> Boolean =>
+    isRecent := time match: [
+      nil -> false;
+      looked :: Integer -> looked > self.knowsSince and: [self now - looked < self.dropDelay]
+    ]
+    isRecent or: [(self.store closed statusOf: workflowId) isNil]
+
+  now -> Integer => Time monotonic: #millisecond
 
   /// Keep these for another try, and log one line for all of them.
   moveFailed: failed :: List(Tuple) -> Nil =>

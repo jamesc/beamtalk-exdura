@@ -385,6 +385,31 @@ typed TestCase subclass: ClosedExecutionsTest
     self assert: last records isEmpty
     self assert: last next isNil
 
+  // The registry trusts a caller that has just looked, and else looks itself. In
+  // each case the id closed and moved after the caller looked.
+  testAnIdThatMovesWhileACallerLooksIsTaken -> Nil =>
+    // The first engine drops an execution at once, the second keeps it a while.
+    #(0, 60000) do: [:delay |
+      self engine restartKeeping: 0 for: delay
+      id := "wf-{delay}"
+      // So that the caller looks later than the engine started.
+      self engine run: "before-{delay}" steps: #({#sleep, 5})
+      self engine await: "before-{delay}"
+      looked := Time monotonic: #millisecond
+      self engine run: id steps: #({#now})
+      self engine await: id
+      ScratchCore waitFor: "{id} to move" until: [(self store closed statusOf: id) notNil]
+      delay =:= 0 ifTrue: [self engine awaitForgotten: id]
+      self assert: (self startAgain: id absentAt: looked) equals: {#executionExists, id}
+      // The next engine never knew it, however short ago the caller looked.
+      looked := Time monotonic: #millisecond
+      self engine restartKeeping: 0 for: 60000
+      self assert: (self startAgain: id absentAt: looked) equals: {#executionExists, id}
+    ]
+
+  startAgain: id :: String absentAt: time :: Integer -> Object =>
+    self reasonOf: [self core registry start: ScriptedWorkflow id: id args: #(#()) absentAt: time]
+
   testTheCountsNeedNoHistory -> Nil =>
     self givenMany
     self damage: "Wf-12"
