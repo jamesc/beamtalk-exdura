@@ -77,6 +77,7 @@ typed Server subclass: ExecutionRegistry
   ///
   ///   self continueWith: #recover
   recover -> Nil =>
+    FileLimit loadCode
     self.store deleteLeftovers
     self.store workflowIds do: [:id |
       (self recoverRecord: id) match: [
@@ -87,6 +88,7 @@ typed Server subclass: ExecutionRegistry
     ]
     open := self.entries values collect: [:entry | entry record]
       |> select: [:record | record isClosed not and: [record suspended isNil]]
+    FileLimit check: open size
     open do: [:record | self launchOrSuspend: record]
     open isEmpty ifFalse: [
       Logger info: "exdura: resumed {open size} workflows" metadata: #{#count => open size}
@@ -154,13 +156,7 @@ typed Server subclass: ExecutionRegistry
     self.entries := self.entries at: key put: ((self entryFor: record) withStarter: starter)
     (self launch: record) match: [
       Result ok: _ -> nil;
-      Result error: e -> [
-        waiters := (self.entries at: key) waiters
-        self.entries := self.entries removeKey: key
-        problem := self notStarted: workflowId because: e
-        starter replyError: problem
-        waiters do: [:waiter | waiter caller replyError: problem]
-      ] value
+      Result error: e -> self forget: key because: (self notStarted: workflowId because: e)
     ]
     workflowId
 
@@ -425,6 +421,23 @@ typed Server subclass: ExecutionRegistry
     ]
     nil
 
+  /// An execution's process stops without having recorded anything, because of
+  /// `problem`. The caller of `start:id:args:` gets that, and the id is free. If
+  /// nobody waits for the start any more, as after `resume:`, the execution is
+  /// suspended. Sent with `!`.
+  ///
+  ///   registry notStarted: "order-123" because: e process: self!
+  notStarted: workflowId :: String
+      because: problem :: Error
+      process: process :: ExecutionProcess -> Nil =>
+    key := WorkflowId caseKey: workflowId
+    entry := self.entries at: key ifAbsent: [^nil]
+    entry process =:= process ifFalse: [^nil]
+    entry starter isNil
+      ifTrue: [self suspended: workflowId reason: problem message]
+      ifFalse: [self forget: key because: problem]
+    nil
+
   /// An execution was closed by a `.cancelled` marker. Sent with `!`, after the
   /// marker is stored.
   ///
@@ -597,6 +610,16 @@ typed Server subclass: ExecutionRegistry
     entry := self.entries at: key ifAbsent: [^nil]
     entry process =:= process
       ifTrue: [self.entries := self.entries at: key put: (entry withCancelAccepted: accepted)]
+    nil
+
+  /// Drop an execution of which nothing is recorded, and tell all who wait for
+  /// it why.
+  forget: key :: String because: problem :: Error -> Nil =>
+    entry := self.entries at: key
+    self.entries := self.entries removeKey: key
+    self.losses := self.losses removeKey: key
+    entry starter ifNotNil: [:starter | starter replyError: problem]
+    entry waiters do: [:waiter | waiter caller replyError: problem]
     nil
 
   /// Start a process that closes a suspended execution without a replay.

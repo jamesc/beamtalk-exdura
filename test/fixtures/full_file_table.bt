@@ -1,0 +1,86 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Run on a second node with a low limit of open files, to use an engine while
+/// it can open none. As in `CrowdedNode`, no method sends to `self`, and each
+/// does all of it in one call.
+///
+/// ## Examples
+/// ```beamtalk
+/// peer := PeerNode startWithOpenFiles: 128
+/// PeerNode on: peer run: {#'bt@full_file_table', #class_signalIn:, #(nil, dir)}
+/// ```
+typed Object subclass: FullFileTable
+
+  /// Signal a workflow when no file can be opened, and make room once the engine
+  /// has found none. Answers its record before that, whether the sender waited, the
+  /// record at the end, and the types of its events.
+  ///
+  ///   FullFileTable signalIn: "data"
+  class signalIn: dataDir :: String -> Tuple =>
+    core := ScratchCore open: #{#dataDir => dataDir, #name => #fullFileTable}
+    script := #{#table => #none, #steps => #({#signal, "go", #infinity}, {#sleep, 1})}
+    core start: ScriptedWorkflow id: "wf-1" args: #(script)
+    files := FileFiller fill
+    sender := (Erlang erlang) spawn: [core signal: "wf-1" name: "go" payload: 7]
+    FileFiller awaitWait
+    waiting := core getExecution: "wf-1"
+    isWaiting := sender isAlive
+    FileFiller free: files
+    record := ScratchCore await: "wf-1" in: core
+    {waiting, isWaiting, record, (core store read: "wf-1") collect: [:event | event eventType]}
+
+  /// Start a workflow when no file can be opened, and make room once the engine
+  /// has found none. Answers its record at the end.
+  ///
+  ///   FullFileTable startSoonIn: "data"
+  class startSoonIn: dataDir :: String -> ExecutionRecord =>
+    core := ScratchCore open: #{#dataDir => dataDir, #name => #fullFileTable}
+    files := FileFiller fill
+    (Erlang erlang) spawn: [core start: PassthroughWorkflow id: "wf-1" args: #(5)]
+    FileFiller awaitWait
+    FileFiller free: files
+    ScratchCore await: "wf-1" in: core
+
+  /// Start a workflow when no file can be opened for longer than it waits, and
+  /// again when there is room. Answers what the first start raised, its reason,
+  /// the reason that a request for the id raises then, the ids on disk, and the
+  /// record at the end.
+  ///
+  ///   FullFileTable startLateIn: "data"
+  class startLateIn: dataDir :: String -> Tuple =>
+    core := ScratchCore open: #{#dataDir => dataDir, #name => #fullFileTable}
+    BlockableStore hurry: dataDir
+    files := FileFiller fill
+    problem := [
+      core start: PassthroughWorkflow id: "wf-1" args: #(5)
+      nil
+    ] on: EventStoreError do: [:e | e]
+    known := ScratchStore reasonFrom: [core getExecution: "wf-1"]
+    FileFiller free: files
+    onDisk := core store workflowIds
+    core start: PassthroughWorkflow id: "wf-1" args: #(5)
+    {problem message, problem reason, known, onDisk, ScratchCore await: "wf-1" in: core}
+
+  /// Start an engine on a directory with a workflow that waits, when no file can
+  /// be opened. Then make room, and signal the workflow. Answers its record.
+  ///
+  ///   FullFileTable recoverIn: "data"
+  class recoverIn: dataDir :: String -> ExecutionRecord =>
+    options := #{#dataDir => dataDir, #name => #fullFileTable}
+    core := ScratchCore open: options
+    script := #{#table => #none, #steps => #({#signal, "go", #infinity})}
+    core start: ScriptedWorkflow id: "wf-1" args: #(script)
+    core stop
+    table := Ets new: #fullFileTable type: #set
+    files := FileFiller fill
+    (Erlang erlang) spawn: [
+      table at: #core put: (ScratchCore open: options)
+      Timer sleep: 60000
+    ]
+    FileFiller awaitWait
+    FileFiller free: files
+    ScratchCore waitFor: "the engine" until: [table includesKey: #core]
+    next :: ExduraCore := table at: #core
+    next signal: "wf-1" name: "go" payload: 7
+    ScratchCore await: "wf-1" in: next

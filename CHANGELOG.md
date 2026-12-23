@@ -45,6 +45,9 @@ lists every difference in behaviour.
 - `signal:` and `cancel:` raise if the workflow is closed or suspended.
 - `start:` raises an `EventStoreError` with reason `{#processLimit, limit}` when the node has as many
   processes as it may have (`erl +P`). Nothing is recorded, and the id is free. HTTP answers 503.
+- When no more files can be opened (`ulimit -n`), workflows wait until some are closed, and are not
+  suspended. `start:` raises an `EventStoreError` with reason `{#fileLimit, limit}` if that takes 30
+  seconds. Nothing is recorded then, and the id is free. HTTP answers 503.
 - `client engine` is an `ExduraCore` and `client eventStore` a `HistoryStore`.
   Use it to read histories (`readEvents: id fromSeq: 1`).
 - `client destroy` stops the engine and keeps the data directory, which v0.2.0 deleted.

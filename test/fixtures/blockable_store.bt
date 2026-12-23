@@ -76,6 +76,33 @@ typed HistoryStore subclass: BlockableStore
   class unblockSwap: path :: String -> Nil =>
     (File deleteAll: "{path}.noswap") unwrap
 
+  /// Have the start of a workflow in `dataDir` wait only 300 ms for its first file.
+  ///
+  ///   BlockableStore hurry: "data"
+  class hurry: dataDir :: String -> Nil =>
+    (File mkdir: "{dataDir}/hurry") unwrap
+
+  /// Have every start of a workflow in `dataDir` fail, as if the node could open no
+  /// file for long.
+  ///
+  ///   BlockableStore refuseStarts: "data"
+  class refuseStarts: dataDir :: String -> Nil =>
+    (File mkdir: "{dataDir}/noRoom") unwrap
+
+  /// End what `refuseStarts:` began.
+  ///
+  ///   BlockableStore acceptStarts: "data"
+  class acceptStarts: dataDir :: String -> Nil =>
+    (File deleteAll: "{dataDir}/noRoom") unwrap
+
+  requireRoomFor: workflowId :: String -> String =>
+    (File isDirectory: "{self.dataDir}/noRoom")
+      ifTrue: [FileLimit fail: "Workflow {workflowId} was not started"]
+    super requireRoomFor: workflowId
+
+  startPatience -> Integer =>
+    (File isDirectory: "{self.dataDir}/hurry") ifTrue: [300] ifFalse: [super startPatience]
+
   startNextRun: workflowId :: String
       events: events :: List(ExduraEvent)
       to: held :: FileIdentity | Nil -> HeldHistory =>

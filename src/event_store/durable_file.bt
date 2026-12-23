@@ -5,9 +5,11 @@
 ///
 /// Every operation runs in the calling process on raw file descriptors, so
 /// callers never queue behind one another. Each one raises an
-/// `EventStoreError` with reason `{#io, path, posix}` when any step fails,
-/// and nothing is retried: a second fsync can report success for data the
-/// kernel already dropped.
+/// `EventStoreError` with reason `{#io, path, posix}` when any step fails.
+/// Only an open is tried again, and only while the node can open no more files
+/// (`FileLimit`): the caller waits then, as for a slow disk. Nothing else is
+/// retried: a second fsync can report success for data the kernel already
+/// dropped.
 ///
 /// A process that is killed inside a file operation is dead at once, but the
 /// operation goes on, and nothing tells when it ends. So a write to an open
@@ -199,6 +201,21 @@ typed Object subclass: DurableFile
       modes: #(#read, #raw, #directory)
       do: [:fd :: Object | self check: ((Erlang file) sync: fd) doing: "sync directory" to: path]
 
+  /// Whether a file can be opened within `patience` milliseconds, as far as the
+  /// limit of open files goes. `path` is any file; that it is not there, or
+  /// another error, is no lack of room.
+  ///
+  ///   DurableFile hasRoom: "data/FORMAT" within: 30000   // => true
+  class hasRoom: path :: String within: patience :: Integer -> Boolean =>
+    opened := self
+      onceFree: [self open: path modes: #(#read, #raw, #binary)]
+      until: (Time monotonic: #millisecond) + patience
+    opened match: [
+      Result ok: fd -> (Erlang file) close: fd;
+      _ -> nil
+    ]
+    (FileLimit isCauseOf: opened) not
+
   /// The size of `path` in bytes, or nil if it does not exist.
   ///
   ///   DurableFile sizeOf: "data/events/wf-1.etf"   // => 120
@@ -214,7 +231,7 @@ typed Object subclass: DurableFile
   ///
   ///   DurableFile contentsOf: "data/FORMAT"   // => "exdura-3"
   class contentsOf: path :: String -> Binary | Nil =>
-    found := (Erlang file) read_file: path with: #(#raw)
+    found := self onceFree: [(Erlang file) read_file: path with: #(#raw)]
     found match: [
       Result ok: bytes -> bytes;
       Result error: e ->
@@ -266,7 +283,10 @@ typed Object subclass: DurableFile
   ///   DurableFile namesIn: "data/events"   // => #("wf-1.etf")
   class namesIn: path :: String -> List(String) =>
     (self sizeOf: path) isNil ifTrue: [^#()]
-    listed :: List := self check: ((Erlang file) list_dir_all: path) doing: "list" to: path
+    listed :: List := self
+      check: (self onceFree: [(Erlang file) list_dir_all: path])
+      doing: "list"
+      to: path
     names :: List(String) := #()
     // `add:` copies the list, which takes too long with thousands of files.
     listed do: [:each :: Object |
@@ -370,7 +390,7 @@ typed Object subclass: DurableFile
   /// close that fails is a failure too: some file systems report a lost
   /// write only then.
   class withOpen: path :: String modes: modes :: List do: block :: Block(Object, R) -> R =>
-    fd := self check: ((Erlang file) open: path with: modes) doing: "open" to: path
+    fd := self check: (self onceFree: [self open: path modes: modes]) doing: "open" to: path
     answer := [block value: fd]
       on: Error
       do: [:e |
@@ -379,6 +399,40 @@ typed Object subclass: DurableFile
       ]
     self check: ((Erlang file) close: fd) doing: "close" to: path
     answer
+
+  class open: path :: String modes: modes :: List -> Result =>
+    (Erlang file) open: path with: modes
+
+  /// Evaluate `attempt`, which opens a file and answers a `Result`, again and
+  /// again as long as the node can open no more files. Answers the last result.
+  ///
+  /// An open that failed has changed nothing, whatever the caller did before. So
+  /// this is right even in the middle of an operation, where the operation as a
+  /// whole could not be repeated.
+  class onceFree: attempt :: Block(Result) -> Result =>
+    self onceFree: attempt until: #infinity
+
+  /// Like `onceFree:`, but give up at a monotonic time in milliseconds.
+  ///
+  /// Nothing tells a process that a file was closed, so it has to try again. It
+  /// has no file open itself while it waits.
+  class onceFree: attempt :: Block(Result) until: deadline :: Timeout -> Result =>
+    outcome := attempt value
+    delay := 10
+    [(FileLimit isCauseOf: outcome) and: [self isBefore: deadline]] whileTrue: [
+      FileLimit noteWait
+      // Those that wait together do not all try at the same moment.
+      Timer sleep: delay + (Random nextInteger: delay)
+      delay := delay * 2 min: 500
+      outcome := attempt value
+    ]
+    outcome
+
+  class isBefore: deadline :: Timeout -> Boolean =>
+    deadline match: [
+      time :: Integer -> (Time monotonic: #millisecond) < time;
+      _ -> true
+    ]
 
   class directoryOf: path :: String -> String =>
     directory :: String := (Erlang filename) dirname: path

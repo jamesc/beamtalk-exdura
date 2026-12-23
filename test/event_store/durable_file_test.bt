@@ -277,6 +277,28 @@ typed TestCase subclass: DurableFileTest
     self.store append: "wf-1" after: 0 events: first to: held
     self assert: (self.store read: "wf-1") size equals: 1
 
+  // === No room for another file ===
+  // An open that failed has done nothing, so the operation goes on where it was:
+  // also after the rename, when only the directory is still to be flushed.
+  testAnOpenIsTriedAgainInTheMiddleOfAnOperation -> Nil =>
+    path := self pathOf: "wf-1.etf"
+    contents := FileIdentity headed: <<1, 2, 3>>
+    ScarceFile opens reset
+    ScarceFile replace: path contents: contents staging: "{path}.1.new"
+    self assert: ScarceFile opens value equals: 4
+    self assert: (DurableFile contentsOf: path) equals: contents
+    self deny: (File exists: "{path}.1.new")
+    ScarceFile append: path contents: <<4>> to: (FileIdentity of: contents)
+    self assert: ScarceFile opens value equals: 6
+    self assert: (DurableFile contentsOf: path) equals: <<contents/binary, 4>>
+
+  testEveryOtherErrorIsRaisedAtOnce -> Nil =>
+    path := self pathOf: "none/wf-1.etf"
+    self
+      assert: (ScratchStore reasonFrom: [DurableFile append: path contents: <<1>>])
+      equals: {#io, path, #enoent}
+    self assert: (DurableFile hasRoom: path within: 0)
+
   // Files under /proc/self have fixed permissions, as on a file system without
   // any.
   testPermissionsThatCannotBeSetAreNoError -> Nil =>

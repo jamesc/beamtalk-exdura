@@ -45,9 +45,11 @@ typed Object subclass: NodeFiller
   ///
   /// It caches where it finds a method. When a method is looked up for the second
   /// time, it may start a short process that moves the entry to a faster cache.
-  /// If there is no room for that process, the message itself raises, once, and
-  /// the runtime does not try again until a class is loaded. So have it raise
-  /// here. `count` stands for any method that nothing has looked up before.
+  /// Before Beamtalk 0.10.0-edge+2e73d08, if there is no room for that process,
+  /// the message itself raises, once, and the runtime does not try again. So have
+  /// it raise here. `count` stands for any method that nothing has looked up
+  /// before. Since that build nothing raises, and the runtime does try again, so
+  /// such a process can take the room that is left for a moment.
   class stopPromotions: core :: ExduraCore -> Nil =>
     Result tryDo: [1 to: 20 do: [:_ | Result tryDo: [core count]]]
     nil

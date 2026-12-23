@@ -199,7 +199,7 @@ One run for each number, on main at 58a14cd; "after" is the change to the stagin
   that of an activity that could not start.
   Erlang's own limit is about a million processes, and a waiting workflow needs two.
 - **Open files.** One start raised `suspended`. In all, 9 executions were suspended, with `emfile`
-  as the reason.
+  as the reason. Since then, workflows wait for a free file instead.
   The section below says which limit to choose.
 - **Disk.** The other 2,745 starts raised `suspended`, with `enospc` as the reason.
 
@@ -207,30 +207,47 @@ Suspended workflows go on with `resume:` once the cause is gone.
 
 ### How many open files to allow
 
-A workflow opens its history for each event and closes it again. Many can do that at the same moment,
-so too low a limit suspends workflows under load. The highest number of open files varies a lot
-between runs of the same load, so a run that went well proves little.
+A workflow opens its history for each event and closes it again. Many can do that at the same moment.
+If the node has no room for another file then, the workflow waits until there is. That is new: before,
+it was suspended, and a client that waits for a suspended workflow waits for ever.
 
-Clients start a workflow of five activities and the next one when it ends, for 5 to 12 seconds, on
-main at 58a14cd or 5dea703:
+Clients start a workflow of five activities and the next one when it ends, for 5 to 12 seconds.
+"Before" is main at 58a14cd, 5dea703 or 56b5577:
 
-| active at once | `ulimit -n` | runs | suspended with `emfile` | hung, reason not recorded |
-|---|---|---|---|---|
-| 1000 | 120 | 5 | 2 | 2 |
-| 1000 | 250 | 6 | 2, one with 191 of 1,000 workflows | 1 |
-| 1000 | 500 | 3 | 0 | 0 |
-| 3000 | 500 | 5 | 0 | 1, with 482 files open |
-| 3000 | 1000 | 6 | 0 | 0 |
+| active at once | `ulimit -n` | before: runs in which workflows were suspended, or that hung | now |
+|---|---|---|---|
+| 1000 | 120 | 10 of 11 | 0 of 3 (prototype) |
+| 1000 | 250 | 3 of 6 | 0 of 10 |
+| 1000 | 500 | 0 of 3 | not run |
+| 3000 | 500 | 1 of 5 | not run |
+| 3000 | 1000 | 0 of 6 | not run |
 
-A client waits for ever for a suspended workflow, so the runs that hung most likely had some too.
-Without a tight limit, 1,000 active workflows had up to 490 files open.
+The runs that hung had no second fault. In six of them that were looked at, every unfinished workflow
+was suspended with `emfile`. The ten runs at 250 made 410 to 679 workflows per second.
+With enough files, the change makes no difference that can be measured. In four runs each, taking
+turns, 50 clients made 533 per second before and 570 now, and 1,000 clients 549 and 529. Runs of the
+same version differ by up to 31 %.
 
 At a node start every unfinished workflow reads and rewrites its history, also those that only wait.
-With `ulimit -n 60`, two of four starts suspended some: 210 of 1,000, and 182 of 3,000. At 120 and
-above none was suspended, in two starts for each limit.
+With 3,000 of them and `ulimit -n 60`:
+
+| | before | now |
+|---|---|---|
+| suspended soon after the start | 2 and 52, in two starts | 0, in ten starts |
+| suspended once all their timers had fired | 2,945 and 2,946 | 0, in three starts |
+
+**The files that activities open are not covered.** In the last of those three starts, 137 of the 3,000
+workflows failed, because an activity of the load could not open its own file. The engine does not
+keep any free for them.
+So leave room for them in the limit, and give an activity that opens files a retry policy.
 
 **Choose `ulimit -n` above the number of unfinished workflows, plus 100 for the node itself, plus the
 HTTP connections and whatever else your code opens.** That follows from the code: a workflow has at
-most one file open at a time. It is 1,100 for 1,000 workflows, and 3,100 for 3,000. If that is not
-possible, count only those that are active at the same moment, and check after a node start whether
-any workflow is suspended.
+most one file open at a time. It is 1,100 for 1,000 workflows, and 3,100 for 3,000. The engine logs a
+warning when it starts if the limit is below the number of unfinished workflows plus 100. With less,
+workflows may have to wait for each other, and `start:` raises `{#fileLimit, limit}` if it finds no
+room for 30 seconds.
+
+A limit on how many files the engine opens at once was tried too. With one process that hands out 10,
+20 or 40 places, 50 clients got 11 to 22 % fewer workflows per second, and 1,000 clients 6 to 11 %
+fewer, in three runs each. That would slow down every node to help those with a limit that is too low.

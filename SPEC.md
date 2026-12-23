@@ -713,7 +713,8 @@ the close only when it reconciles.
 - **The event store** holds the functions that append and read histories and execution records
   (§9).
 
-Nothing polls: no wait, timer, backoff or result handle is implemented by sleeping in a loop.
+Nothing polls: no wait, timer, backoff or result handle is implemented by sleeping in a loop. The
+one exception is an open that finds no room for another file (§9), as nothing tells when there is.
 
 The engine is one supervision tree with six parts. In the order of their start, they are the
 lock on the data directory (§9), the supervisor of the activity workers, the pool, the
@@ -837,7 +838,7 @@ An error is `{"error": "..."}` with one of these codes. The reasons are those of
 | 400 | a body, path, workflow id, `?status=`, `?limit=` or `?after=` that is not valid |
 | 404 | `unknownExecution`, `unknownQuery` |
 | 409 | `executionExists`, `notRunning`, `notSuspended`, `suspended`, `queryStateNotAvailable` |
-| 503 | `engineNotRunning`, `processLimit`. The request did nothing |
+| 503 | `engineNotRunning`, `processLimit`, `fileLimit`. The request did nothing |
 | 500 | every other reason, `outcomeUnknown` included, because clients retry a 503 by themselves and could record a signal twice |
 
 An unexpected error is a 500 that says only "internal error". Its message is in the log.
@@ -889,7 +890,19 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
 - **Permissions.** New files can be read and written by their owner only (`0600`). A file that
   replaces another keeps the mode of the old one. If the file system refuses to set a mode, the
   engine logs a warning and goes on.
-- A write or fsync that fails without a crash, such as ENOSPC, EIO or a failed fsync, is fatal
+- **No room for another file.** If a file cannot be opened because the node or the system has as
+  many open as it may have (EMFILE, `ulimit -n`; ENFILE), the caller waits and tries that open
+  again, after 10 ms at first and at least once a second. A failed open has done nothing itself,
+  so this holds in the middle of an operation too, as for the fsync of `events/` after a rename.
+  Nothing is recorded or counted for it, and no execution is suspended. While it waits, an
+  execution's process handles nothing else, as with a slow disk: a signal, a cancel request or a
+  timer takes effect only after that. A process never has a file open while it waits for another, so
+  the engine's processes cannot block each other for good. Only `start:` gives up: if its
+  first file cannot be opened for 30 seconds, when nothing is recorded yet, it raises
+  `{#fileLimit, limit}`, and the id is free. After that it waits like the rest. The node logs that something waits, at most once a minute. At its start the engine loads
+  the code it may use, because that needs files too. It also logs a warning if the limit is below
+  the number of executions that it resumes, plus 100.
+- Any other write or fsync that fails without a crash, such as ENOSPC, EIO or a failed fsync, is fatal
   for that execution. Its process stops without appending anything more, the caller gets an
   error, and the execution is suspended (§6.3). A failed fsync is never retried, because a
   retry can report success for data the kernel already dropped. An append that reported an
@@ -982,6 +995,7 @@ Errors that cross the client API are structured errors, never `nil`. The `reason
 | `{#engineNotRunning}` | by any request, when the engine has stopped or is starting again. The request did nothing |
 | `{#outcomeUnknown, workflowId}` | by `start:`, `signal:`, `cancel:` and `resume:`, when the append failed or a process died before it answered. The request may or may not have been recorded. Also by `query:`, when the process died, although a query records nothing |
 | `{#processLimit, limit}` | by `start:`, when the node has as many processes as it may have (`limit`, set by `erl +P`), so the execution's process could not start. Nothing was recorded, and the id is free |
+| `{#fileLimit, limit}` | by `start:`, when the node could open no file for 30 seconds, because it has as many open as it may have (`limit`, set by `ulimit -n`), or the system has (§9). Nothing was recorded, and the id is free |
 | `{#unknownExecution, workflowId}` | by any request for an id that has no execution |
 | `{#notRunning, workflowId}` | by `signal:` and `cancel:` on a closed execution, and by `signal:` and `query:` on a suspended one. The request did nothing |
 | `{#notSuspended, workflowId}` | by `resume:` on an execution that is running or closed |

@@ -172,6 +172,7 @@ typed Server subclass: ExecutionProcess
     (self.store isMarkedCancelled: self.workflowId) ifTrue: [
       ^(self.store recordFor: self.workflowId) ifNotNil: [:marked | self closeByMarker: marked]
     ]
+    self hasRoomToStart ifFalse: [^nil]
     // A predecessor that was killed may have left copies as large as the
     // history. They only take up space.
     admission =:= #again ifTrue: [Result tryDo: [self.store deleteLeftoversOf: self.workflowId]]
@@ -183,6 +184,23 @@ typed Server subclass: ExecutionProcess
       Result error: e -> self cannotTake: e
     ]
     nil
+
+  /// Whether this process may go on. If it is to begin an execution that a caller
+  /// waits for, and the node can open no file for long, it stops and the caller
+  /// gets an error. A child is always started, as its parent has recorded it.
+  hasRoomToStart -> Boolean =>
+    isNew := self.workflowType notNil
+      and: [self.parentWorkflowId isNil and: [(self.store hasFile: self.workflowId) not]]
+    isNew ifFalse: [^true]
+    (Result tryDo: [self.store requireRoomFor: self.workflowId]) match: [
+      Result ok: _ -> true;
+      Result error: e -> [
+        self.ended := true
+        self registryProcess notStarted: self.workflowId because: e process: self!
+        self stopWith: #normal
+        false
+      ] value
+    ]
 
   // === From the body ===
 
