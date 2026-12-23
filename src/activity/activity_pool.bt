@@ -4,8 +4,9 @@
 /// Admits activities, at most `limit` at once, and queues the rest in the
 /// order they came (SPEC.md §7).
 ///
-/// It only starts tasks and hears that they ended. It never waits for one,
-/// and an outcome goes from the task straight to its execution process.
+/// It only starts tasks and hears that they ended. It waits for none, except for
+/// one that it kills to be dead (`withdraw:`). An outcome goes from the task
+/// straight to its execution process.
 ///
 /// If the node has no room for another process, no task can start. Those that
 /// have a place then keep it, and the pool tries to start them again, in their
