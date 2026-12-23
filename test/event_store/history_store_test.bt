@@ -139,7 +139,7 @@ typed TestCase subclass: HistoryStoreTest
   testANewDirectoryGetsAFormatFile -> Nil =>
     self
       assert: (ScratchStore contentsUnder: self.dir)
-      equals: #{"{self.dir}/FORMAT" => (Binary fromIolist: "exdura-3")}
+      equals: #{"{self.dir}/FORMAT" => (Binary fromIolist: "exdura-4")}
     self assert: (File isDirectory: "{self.dir}/events")
 
   testOpeningAgainChangesNothing -> Nil =>
@@ -159,7 +159,7 @@ typed TestCase subclass: HistoryStoreTest
       equals: before
 
   testAnotherFormatIsRefused -> Nil =>
-    #("", "exdura-2", "exdura-3\n", "exdura-30") do: [:value :: String |
+    #("", "exdura-2", "exdura-4\n", "exdura-40") do: [:value :: String |
       (File writeAll: "{self.dir}/FORMAT" contents: value) unwrap
       self refuses: value
     ]
@@ -186,7 +186,7 @@ typed TestCase subclass: HistoryStoreTest
     (File writeAll: "{self.dir}/lock/1" contents: "") unwrap
     (File writeAll: "{self.dir}/FORMAT.tmp" contents: "exd") unwrap
     HistoryStore openAt: self.dir
-    self assert: (File readAll: "{self.dir}/FORMAT") unwrap equals: "exdura-3"
+    self assert: (File readAll: "{self.dir}/FORMAT") unwrap equals: "exdura-4"
 
   // === Continue-as-new ===
   testTheNextRunReplacesTheHistory -> Nil =>
@@ -216,19 +216,19 @@ typed TestCase subclass: HistoryStoreTest
     store := HistoryStore openAt: self.dir
     self assert: (store takeOver: "wf-1") size equals: 1
 
-  // A file can only be renamed within one file system.
-  testTheEventsCanBeOnAnotherFileSystem -> Nil =>
+  // Nothing can be linked from one file system to another, so no history could
+  // move to `closed/`.
+  testEventsOnAnotherFileSystemAreRefused -> Nil =>
     (File isDirectory: "/dev/shm") ifFalse: [^self skip: "needs /dev/shm"]
     other := "/dev/shm/exdura-test-{System uniqueId}"
     dir := ScratchStore freshDirectory: "history-store-link"
     [
       (File mkdirAll: other) unwrap
       (File mkdirAll: dir) unwrap
-      ((Erlang file) make_symlink: other with: "{dir}/events") unwrap
-      store := HistoryStore openAt: dir
-      store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
-      self assert: (store takeOver: "wf-1") size equals: 1
-      self assert: (File listDirectory: other) unwrap sort equals: #("staging", "wf-1.etf")
+      (File makeSymlink: "{dir}/events" to: other) unwrap
+      self
+        assert: (ScratchStore reasonFrom: [HistoryStore openAt: dir])
+        equals: {#io, "{dir}/events/staging", #exdev}
     ]
       ensure: [
         File deleteAll: other

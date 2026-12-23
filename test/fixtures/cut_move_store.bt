@@ -1,0 +1,36 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A store whose `moveClosed:status:` stops before a step, as if the process
+/// died there. It then raises an `EventStoreError` with reason `{#cut}`.
+///
+/// ## Examples
+/// ```beamtalk
+/// store := CutMoveStore dataDir: "data" steps: (MoveSteps spawnWith: #{#limit => 2})
+/// store moveClosed: "wf-1" status: #completed   // raises before its third step
+/// ```
+typed HistoryStore subclass: CutMoveStore
+  field: steps :: MoveSteps | Nil = nil
+
+  /// Open no directory: it must be one that a `HistoryStore` has opened.
+  ///
+  ///   CutMoveStore dataDir: "data" steps: (MoveSteps spawnWith: #{#limit => 2})
+  class dataDir: dataDir :: String steps: steps :: MoveSteps -> CutMoveStore =>
+    self new: #{#dataDir => dataDir, #steps => steps}
+
+  link: path :: String to: other :: String -> String =>
+    self note: {#link, path, other}
+    super link: path to: other
+
+  syncFolder: path :: String -> String =>
+    self note: {#sync, path}
+    super syncFolder: path
+
+  remove: path :: String -> String =>
+    self note: {#remove, path}
+    super remove: path
+
+  note: step :: Tuple -> Boolean =>
+    (self.steps note: step)
+      ifFalse: [EventStoreError signal: "The move is cut short" reason: {#cut}]
+    true
