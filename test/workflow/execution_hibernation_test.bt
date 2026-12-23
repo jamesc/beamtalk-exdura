@@ -59,7 +59,7 @@ typed TestCase subclass: ExecutionHibernationTest
     self signal: "wf-1" name: "add"
     self signal: "wf-1" name: "end"
     self assert: (self resultOf: "wf-1") equals: {1, 1}
-    self deny: process isAlive
+    ScratchCore waitFor: "the process to stop" until: [process isAlive not]
 
   // The second load purges the code that the process ran when it went to sleep.
   testAHibernatingExecutionGoesOnAfterReloads -> Nil =>
