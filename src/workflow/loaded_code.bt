@@ -25,25 +25,33 @@
 /// ```
 typed Object subclass: LoadedCode
 
-  /// A value that changes with every load of a class.
+  /// A value that changes with every load of a class, or nil while one is under
+  /// way.
   ///
   /// The standard library has nothing for this. A `ClassLoaded` announcement
   /// is delivered asynchronously, so it could come after the kill. This is the
   /// generation with which the runtime tags what it derives from the loaded
-  /// classes. It moves before a load is over. The function is internal to the
-  /// runtime; `LoadedCodeTest` fails if it goes away or stops moving.
+  /// classes. It has none from the time a class registers until its new version
+  /// is current, and a new one then. The function is internal to the runtime;
+  /// `LoadedCodeTest` fails if it goes away or stops behaving so.
   ///
-  ///   LoadedCode mark   // => -861
-  class mark -> Integer =>
+  ///   LoadedCode mark   // => -1099512479744
+  class mark -> Integer | Nil =>
     // The runtime's own modules have no types here. A public method of the
     // standard library would (BT-6755).
     @expect type
-    (Erlang beamtalk_class_derived_cache) generation
+    generation :: Integer | Symbol := (Erlang beamtalk_class_derived_cache) generation
+    generation match: [
+      n :: Integer -> n;
+      _ -> nil
+    ]
 
-  /// Whether a class was loaded since `mark` was taken.
+  /// Whether a class was loaded since `mark` was taken. One taken in the middle
+  /// of a load says nothing, so the answer to that is yes.
   ///
   ///   LoadedCode movedSince: mark
-  class movedSince: mark :: Integer | Nil -> Boolean => mark =/= self mark
+  class movedSince: mark :: Integer | Nil -> Boolean =>
+    mark isNil or: [mark =/= self mark]
 
   /// Something in the class `className`, started when `versionOf:` it was
   /// `version`, was lost. If the class is just being loaded, wait until the new
