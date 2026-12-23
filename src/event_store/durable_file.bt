@@ -3,8 +3,9 @@
 
 /// File operations that are on stable storage when they answer (SPEC.md §9).
 ///
-/// Every operation runs in the calling process on raw file descriptors, so
-/// callers never queue behind one another. Each one raises an
+/// Contents are read, written and synced in the calling process on raw file
+/// descriptors, so callers never queue behind one another for that. Only renames,
+/// deletes and permissions go through OTP's file server. Each operation raises an
 /// `EventStoreError` with reason `{#io, path, posix}` when any step fails.
 /// Only an open is tried again, and only while the node can open no more files
 /// (`FileLimit`): the caller waits then, as for a slow disk. Nothing else is
@@ -14,16 +15,15 @@
 /// A process that is killed inside a file operation is dead at once, but the
 /// operation goes on, and nothing tells when it ends. So a write to an open
 /// file, and an open, can still happen after the death of the caller. A
-/// rename or a delete cannot once `settle` has answered.
+/// rename, a delete or a change of permissions cannot once `settle` has answered.
 ///
 /// A new file that `replace:contents:staging:` makes can be read and written by
 /// its owner only. One that replaces another keeps the permissions of the old
 /// one.
 ///
-/// A path is the bytes of its UTF-8, whatever the locale. `(Erlang file)` takes a
-/// binary for that. `File` converts some of its paths to the encoding of the
-/// locale, and so would name another file, if a path is not ASCII and the locale
-/// is not UTF-8. So everything here that takes a path goes to `(Erlang file)`.
+/// A path is the bytes of its UTF-8, whatever the locale, as for `File`. `File` has
+/// no raw descriptor that is read and written at a position, and `File info:` does
+/// not follow links, so that goes to `(Erlang file)`.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -178,11 +178,12 @@ typed Object subclass: DurableFile
     self check: ((Erlang file) delete: path) doing: "delete" to: path
     self syncDirectory: (self directoryOf: path)
 
-  /// Wait until no process that has died can still rename or delete a file.
+  /// Wait until no process that has died can still rename or delete a file, or
+  /// change its permissions.
   ///
-  /// OTP's file server does the renames and deletes of the whole node, one at
-  /// a time in the order they were asked for. The working directory is asked
-  /// of it only to get to the end of that queue.
+  /// OTP's file server does that for the whole node, one request at a time in the
+  /// order they came. The working directory is asked of it only to get to the end
+  /// of that queue.
   ///
   ///   DurableFile settle
   class settle -> Nil =>
@@ -194,12 +195,9 @@ typed Object subclass: DurableFile
   ///
   ///   DurableFile syncDirectory: "data/events"
   class syncDirectory: path :: String -> Nil =>
-    {family, _} := (Erlang os) type
-    family =:= #win32 ifTrue: [^nil]
-    self
-      withOpen: path
-      modes: #(#read, #raw, #directory)
-      do: [:fd :: Object | self check: ((Erlang file) sync: fd) doing: "sync directory" to: path]
+    self isWindows ifTrue: [^nil]
+    self check: (self onceFree: [self flushDirectory: path]) doing: "sync directory" to: path
+    nil
 
   /// Whether a file can be opened within `patience` milliseconds, as far as the
   /// limit of open files goes. `path` is any file; that it is not there, or
@@ -358,23 +356,21 @@ typed Object subclass: DurableFile
       doing: "stat"
       to: path
 
-  /// The permissions for a file that takes the place of `path`.
+  /// The permissions for a file that takes the place of `path`. If that is a link,
+  /// they are those of the file it leads to, which `File info:` does not tell.
   class modeOf: path :: String -> Integer =>
-    (self sizeOf: path) isNil ifTrue: [^384]
+    (self sizeOf: path) isNil ifTrue: [^8r600]
     mode :: Integer := (Erlang erlang) element: 8 with: (self infoOf: path of: path)
-    mode bitAnd: 4095
+    mode bitAnd: 8r7777
 
   // Some file systems have no permissions, and refuse to set any. The file is
-  // then as private as the file system makes it.
+  // then as private as the file system makes it. `File` refuses the sticky bit,
+  // which Erlang can't set, and then sets nothing. So that bit is left out.
   class setMode: mode :: Integer of: path :: String -> Nil =>
-    nothing := (Erlang erlang) make_tuple: 14 with: #undefined
-    info := (Erlang erlang)
-      setelement: 8
-      with: ((Erlang erlang) setelement: 1 with: nothing with: #file_info)
-      with: mode
-    set := (Erlang file) write_file_info: path with: info with: #(#raw)
+    self isWindows ifTrue: [^nil]
+    set := File setMode: path mode: (mode bitAnd: 8r6777)
     refused := set match: [
-      Result error: e -> #(#eperm, #enotsup) includes: e reason;
+      Result error: e -> e kind =:= #unsupported or: [e reason =:= #eperm];
       _ -> false
     ]
     refused
@@ -402,6 +398,10 @@ typed Object subclass: DurableFile
 
   class open: path :: String modes: modes :: List -> Result =>
     (Erlang file) open: path with: modes
+
+  class flushDirectory: path :: String -> Result => File syncDirectory: path
+
+  class isWindows -> Boolean => System osPlatform =:= "win32"
 
   /// Evaluate `attempt`, which opens a file and answers a `Result`, again and
   /// again as long as the node can open no more files. Answers the last result.
