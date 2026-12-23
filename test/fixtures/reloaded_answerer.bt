@@ -1,0 +1,14 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A class with one instance method, so that a test can load a version without
+/// it.
+///
+/// ## Examples
+/// ```beamtalk
+/// ReloadedAnswerer new answer   // => 42
+/// ```
+typed Value subclass: ReloadedAnswerer
+
+  /// The one thing that `Answering` requires.
+  answer -> Integer => 42
