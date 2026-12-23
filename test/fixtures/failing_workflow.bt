@@ -5,8 +5,8 @@
 ///
 /// ## Examples
 /// ```beamtalk
-/// engine startWorkflow: FailingWorkflow id: "wf-1" args: #("boom")
-/// // Execution status becomes #failed with result "boom"
+/// client start: FailingWorkflow id: "wf-1" args: #("boom")
+/// // Execution status becomes #failed, and its error has "boom"
 /// ```
 Workflow subclass: FailingWorkflow
 

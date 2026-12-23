@@ -4,7 +4,7 @@
 ///
 /// ## Examples
 /// ```beamtalk
-/// engine startWorkflow: SingleChildParent id: "p-1" args: #(5)
+/// client start: SingleChildParent id: "p-1" args: #(5)
 /// // starts ChildDoubler, returns 10
 /// ```
 Workflow subclass: SingleChildParent
