@@ -147,8 +147,20 @@ each step slower.
 - **A list takes longer the more finished workflows there are,** unless it asks for `#running`
   ones. In the load test a page of 100 took 0.3 seconds with 50,000 finished workflows, and so did
   `client count`. A page of a rare `#workflowType` may have to read many histories.
-- **A backup must keep empty folders.** The engine makes the 768 folders in `closed/` only once.
 - **One node.** A data directory belongs to one engine at a time.
+
+## Backups
+
+Stop the engine, and copy the whole data directory:
+
+```bash
+tar -czf backup.tar.gz data
+```
+
+A copy must keep empty folders, as `tar` does. The engine makes the folders in `closed/` only once.
+If `closed/` is missing, `connect:` refuses the directory, and if a folder in it is missing, finished
+workflows that belong there can't move. Git leaves empty folders out. `tar` says that it ignores the
+sockets in `lock/`, which are not needed.
 
 ## Activity heartbeats
 
