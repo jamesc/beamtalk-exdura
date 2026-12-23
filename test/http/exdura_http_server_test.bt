@@ -25,7 +25,7 @@ TestCase subclass: ExduraHttpServerTest
     self.client getExecution: workflowId
 
   startWorkflow: workflowClass id: workflowId args: args =>
-    self.client start: workflowClass id: workflowId args: args taskQueue: "default" options: #{}
+    self.client start: workflowClass id: workflowId args: args
 
   /// The status of a POST to a path below `/api/v1/workflows`.
   post: path :: String body: body :: String -> Integer =>

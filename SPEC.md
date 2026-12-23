@@ -799,8 +799,6 @@ handle := client
   start: OrderWorkflow
   id: "order-123"
   args: #(#{#itemId => "SKU-42"})
-  taskQueue: "default"
-  options: #{}
 
 handle result            // parks until the workflow closes
 handle result: 30000     // the same, with a deadline in milliseconds
@@ -820,8 +818,7 @@ client destroy
 - `start:…` answers a `WorkflowHandle`. It raises a structured error for an id that already
   has an execution, running or closed, and for an id outside the allowed set (§4.7). An id is
   never reused, so every history is kept and a closed execution's file is never replaced. To
-  run the same work again, choose a new id. `taskQueue:` and `options:` are accepted and
-  ignored (§12).
+  run the same work again, choose a new id.
 - `handle result` answers the result, or raises if the workflow failed or was cancelled.
   After a continue-as-new it follows the workflow id to the new run and answers that run's
   outcome. A handle names only a workflow id, so it still works after a node restart.
@@ -1065,8 +1062,8 @@ Named so that nothing here is assumed to exist.
 
 - **Workflows as actors with `state:` fields**, `self runActivity:`, `>>` method references:
   the API is the `ctx` API in §4.
-- **Task queues.** `taskQueue:` is accepted and ignored. A `TaskQueue` actor was built and
-  removed as unused.
+- **Task queues.** A `TaskQueue` actor was built and removed as unused. If they come, `start:` gets
+  an additional form with `options:`.
 - **`Saga` helper.** Built and removed as unused. Compensation is written with `on:do:`.
 - **`ExduraTestEnv`** and activity mocking. Tests run real workflows against a temporary
   data directory.
@@ -1077,7 +1074,7 @@ Named so that nothing here is assumed to exist.
 - **`ActivityStarted`, `ActivityCancelled`, `TimerCancelled`, `StateSnapshot` events.**
 - **Validation that payloads are ETF-serialisable.**
 - **A history size limit.**
-- **Workflow retry policy** (`options:` on `start:…` is ignored).
+- **Workflow retry policy.** If it comes, it is another option of that form.
 - **`run_id`, search attributes, filtering `list:` by start time.**
 - **Scheduler, visibility store, metrics.**
 - **Other storage backends** (Khepri, PostgreSQL) and **multi-node operation.**

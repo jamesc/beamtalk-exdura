@@ -12,7 +12,6 @@
 /// client := ExduraClient connect: #{#dataDir => "/tmp/exdura-demo"}
 /// handle := client start: OrderWorkflow id: "order-123"
 ///   args: #(#{#itemId => "SKU-42", #amount => 2999})
-///   taskQueue: "default" options: #{}
 /// handle result: 5000
 /// // => #{#inventory => #{#status => "reserved", ...},
 /// //     #payment => #{#status => "charged", ...}}

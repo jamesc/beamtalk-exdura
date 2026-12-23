@@ -8,8 +8,7 @@
 /// ## Examples
 /// ```beamtalk
 /// client := ExduraClient connect: #{#dataDir => "/tmp/exdura-demo"}
-/// handle := client start: DoubleWorkflow id: "demo-1"
-///   args: #(5) taskQueue: "default" options: #{}
+/// handle := client start: DoubleWorkflow id: "demo-1" args: #(5)
 /// handle result: 5000   // => 20
 ///
 /// // Inspect event history

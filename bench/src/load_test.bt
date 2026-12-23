@@ -36,7 +36,7 @@ typed Object subclass: LoadTest
     ExduraClient connect: #{#dataDir => "{dir}/data", #maxConcurrentActivities => 100}
 
   class start: id :: String job: job :: Object with: client :: ExduraClient -> WorkflowHandle =>
-    client start: LoadWorkflow id: id args: #(job) taskQueue: "default" options: #{}
+    client start: LoadWorkflow id: id args: #(job)
 
   class now -> Integer => Time monotonic: #microsecond
 

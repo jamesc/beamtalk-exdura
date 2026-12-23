@@ -32,7 +32,7 @@ typed TestCase subclass: ExduraSupervisorTest
       id: id :: String
       args: args :: List
       on: client :: ExduraClient -> Dynamic =>
-    (client start: workflowClass id: id args: args taskQueue: "default" options: #{}) result
+    (client start: workflowClass id: id args: args) result
 
   post: id :: String to: port :: Integer -> HTTPResponse =>
     (HTTPClient
@@ -103,12 +103,7 @@ typed TestCase subclass: ExduraSupervisorTest
   // === The engine is started again, and the client finds it ===
   testClientSurvivesAnEngineCrash -> Nil =>
     client := self connect: #{}
-    handle := client
-      start: ApprovalWorkflow
-      id: "wf-1"
-      args: #("r")
-      taskQueue: "default"
-      options: #{}
+    handle := client start: ApprovalWorkflow id: "wf-1" args: #("r")
     self killEngineOf: client
     // It goes on from its history.
     client signal: "wf-1" name: "approve" payload: #{#approver => "alice"}

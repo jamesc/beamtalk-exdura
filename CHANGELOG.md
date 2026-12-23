@@ -7,6 +7,8 @@ The engine is new. It does not read data of 0.2.0, and code for 0.2.0 may need c
 
 It needs Beamtalk 0.10.0 and Erlang/OTP 28 or 29.
 
+- **Starting a workflow** takes its class, id and arguments: `client start: OrderWorkflow id: "order-1"
+  args: #(order)`. `taskQueue:` and `options:`, which were ignored, are gone.
 - **Workflows** go on after a crash or a restart of the node, without being asked. An event is on
   disk (fsync) before the step it records counts.
 - **Activities** have retries, timeouts and heartbeats, and those of different workflows run at the

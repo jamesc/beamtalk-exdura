@@ -15,7 +15,7 @@
 ///
 /// ## Examples
 /// ```beamtalk
-/// client start: LoadWorkflow id: "wf-1" args: #({#steps, 5}) taskQueue: "" options: #{}
+/// client start: LoadWorkflow id: "wf-1" args: #({#steps, 5})
 /// ```
 typed Workflow subclass: LoadWorkflow
 

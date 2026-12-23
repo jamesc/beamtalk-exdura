@@ -20,8 +20,8 @@ typed Value subclass: ExduraEvent
   field: timestamp :: Integer = 0
   field: payload :: Dictionary(Symbol, JsonValue) = #{}
 
-  /// JSON wire schema used by the HTTP client API and the persisted event
-  /// log (SPEC.md §7.2). `eventType` is written as its string name.
+  /// An event as JSON, as the HTTP API answers it (SPEC.md §8). `eventType` is
+  /// written as its string name.
   ///
   ///   Json generate: (ExduraEvent
   ///     eventId: 1 eventType: #WorkflowStarted timestamp: 5 payload: #{})

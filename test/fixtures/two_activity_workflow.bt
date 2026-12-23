@@ -5,7 +5,7 @@
 ///
 /// ## Examples
 /// ```beamtalk
-/// engine startWorkflow: TwoActivityWorkflow id: "wf-1" args: #(5)
+/// client start: TwoActivityWorkflow id: "wf-1" args: #(5)
 /// // Runs doubleIt(5) => 10, then addNumbers(10, 10) => 20
 /// ```
 Workflow subclass: TwoActivityWorkflow

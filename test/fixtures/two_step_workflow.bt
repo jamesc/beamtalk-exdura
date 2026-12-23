@@ -6,7 +6,7 @@
 ///
 /// ## Examples
 /// ```beamtalk
-/// engine startWorkflow: TwoStepWorkflow id: "wf-1" args: #(#{#input => "hello"})
+/// client start: TwoStepWorkflow id: "wf-1" args: #(#{#input => "hello"})
 /// ```
 Workflow subclass: TwoStepWorkflow
 
