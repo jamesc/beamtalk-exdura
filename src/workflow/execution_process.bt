@@ -1384,7 +1384,7 @@ typed Server subclass: ExecutionProcess
     (self.store closed statusOf: (self childOf: started)) isNil ifTrue: [
       known :: ExecutionRecord | Nil := self registryProcess
         perform: #startChild:absentAt:
-        withArguments: #(self recordOfChild: started, time)
+        withArguments: #((self recordOfChild: started), time)
         timeout: #infinity
       known isNil ifFalse: [^known]
     ]

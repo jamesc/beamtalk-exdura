@@ -407,6 +407,40 @@ typed TestCase subclass: ClosedExecutionsTest
       self assert: (self startAgain: id absentAt: looked) equals: {#executionExists, id}
     ]
 
+  // The same for a child. One that is started a second time would do its work twice.
+  testAChildThatMovesWhileItsParentLooksIsNotStartedAgain -> Nil =>
+    #(0, 60000) do: [:delay |
+      self engine restartKeeping: 0 for: delay
+      self engine run: "before-{delay}" steps: #({#sleep, 5})
+      self engine await: "before-{delay}"
+      child := ExecutionRecord new: #{
+        #workflowId => "0123456789abcdef0123456789abcdef#{delay + 2}",
+        #workflowType => "ScriptedWorkflow",
+        #args => #((self engine script: #({#now}))),
+        #parentWorkflowId => "no-parent",
+        #parentClosePolicy => #abandon
+      }
+      id := child workflowId
+      looked := Time monotonic: #millisecond
+      self core registry startChild: child absentAt: looked
+      ScratchCore waitFor: "{id} to move" until: [(self store closed statusOf: id) notNil]
+      events := self store read: id
+      delay =:= 0
+        ifTrue: [
+          self engine awaitForgotten: id
+          self assert: (self core registry startChild: child absentAt: looked) isNil
+        ]
+        ifFalse: [
+          known := self core registry startChild: child absentAt: looked
+          self assert: known status equals: #completed
+        ]
+      looked := Time monotonic: #millisecond
+      self engine restartKeeping: 0 for: 60000
+      self assert: (self core registry startChild: child absentAt: looked) isNil
+      self assert: (self store read: id) equals: events
+      self assert: self store workflowIds isEmpty
+    ]
+
   startAgain: id :: String absentAt: time :: Integer -> Object =>
     self reasonOf: [self core registry start: ScriptedWorkflow id: id args: #(#()) absentAt: time]
 
