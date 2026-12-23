@@ -44,7 +44,21 @@ typed Object subclass: CrowdedNode
     core := ScratchCore open: #{#dataDir => dataDir, #name => #crowdedNode}
     script := #{#table => #none, #steps => #({#signal, "go", #infinity})}
     fillers := NodeFiller fillBut: 1 with: core
-    core start: ScriptedWorkflow id: "wf-1" args: #(script)
+    // A short process of the runtime can have the only place just then (see
+    // `stopPromotions:`). Nothing is recorded in that case, and the id is free.
+    ScratchCore
+      waitFor: "wf-1 to get the only place"
+      until: [
+        [
+          core start: ScriptedWorkflow id: "wf-1" args: #(script)
+          true
+        ]
+          on: EventStoreError
+          do: [:e |
+            e reason =:= {#processLimit, 1024} ifFalse: [e signal]
+            false
+          ]
+      ]
     first := ScratchCore await: "wf-1" in: core
     NodeFiller free: fillers
     fillers := NodeFiller fillBut: 0 with: core
