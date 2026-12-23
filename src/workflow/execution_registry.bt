@@ -422,6 +422,9 @@ typed Server subclass: ExecutionRegistry
   admit: workflowId :: String process: process :: ExecutionProcess -> Admission =>
     self.stopping ifTrue: [^#refused]
     key := WorkflowId caseKey: workflowId
+    // It was dropped here once its files had moved.
+    ((self.entries includesKey: key) not and: [(self.store closed statusOf: workflowId) notNil])
+      ifTrue: [^#closed]
     entry := self.entries
       at: key
       ifAbsent: [self entryFor: (ExecutionRecord new: #{#workflowId => workflowId})]
@@ -475,6 +478,8 @@ typed Server subclass: ExecutionRegistry
   ///   registry update: record!
   update: record :: ExecutionRecord -> Nil =>
     key := WorkflowId caseKey: record workflowId
+    // One that was dropped is entered again if a late process reports its close.
+    isKnown := self.entries includesKey: key
     entry := self.entries at: key ifAbsent: [self entryFor: record]
     starter := entry starter
     starter isNil ifFalse: [starter reply: record workflowId]
@@ -490,8 +495,9 @@ typed Server subclass: ExecutionRegistry
       self answerWaiters: key
       self answerCanceller: key
       self tellParent: record
-      // A process that only repeats what is known has nothing to move.
-      entry record isClosed ifFalse: [
+      // A process that only repeats what is known has nothing to move. The move of
+      // one that was dropped does nothing but have it dropped again.
+      (isKnown and: [entry record isClosed]) ifFalse: [
         self moveLater: record
         self moveNext
       ]

@@ -213,10 +213,7 @@ typed Server subclass: ExecutionProcess
       Result ok: taken -> [
         self.file := taken file
         taken events isEmpty ifFalse: [^self replay: taken events]
-        // The registry may have dropped it, and does not know that it closed.
-        (self.store closed statusOf: self.workflowId) isNil
-          ifTrue: [self startRun]
-          ifFalse: [self closedBefore]
+        self startRun
       ] value;
       Result error: e -> self cannotTake: e
     ]

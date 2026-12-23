@@ -205,6 +205,7 @@ typed TestCase subclass: ClosedExecutionsTest
     before := ScratchStore filesOf: self store
     process := ScratchCore resume: "wf-1" in: self core named: "closedExecutionsTest"
     ScratchCore waitFor: "the process to stop" until: [process isAlive not]
+    self engine awaitForgotten: "wf-1"
     self assert: (ScratchStore filesOf: self store) equals: before
     self assert: (self core getExecution: "wf-1") status equals: #completed
 

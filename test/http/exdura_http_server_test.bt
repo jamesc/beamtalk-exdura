@@ -146,6 +146,27 @@ TestCase subclass: ExduraHttpServerTest
     ids := workflows collect: [:w | w at: "workflowId"]
     self assert: (ids includes: "http-list-1")
 
+  // Its files moved before the engine knew of it, so it is read for each request.
+  testADamagedClosedWorkflowIsListedAndReturns500 =>
+    store := self.client eventStore
+    id := "http-damaged"
+    closing := ScratchStore event: #WorkflowCompleted payload: #{#result => 1}
+    store append: id after: 0 events: #(ScratchStore started: id, closing)
+    path := store closed pathFor: id status: #completed ending: ".etf"
+    (File appendBinary: (store historyPath: id) contents: <<0:128>>) unwrap
+    store moveClosed: id status: #completed
+    self assert: (File exists: path)
+    #("/{id}", "/{id}/history") do: [:route :: String |
+      resp := self get: route
+      self assert: resp status equals: 500
+      body :: Dictionary := resp bodyAsJson unwrap
+      error :: String := body at: "error"
+      self assert: (error includesSubstring: "damaged")
+    ]
+    listed :: Dictionary(Dynamic, Dynamic) := (self get: "?status=completed") bodyAsJson unwrap
+    ids := (listed at: "workflows") collect: [:each | each at: "workflowId"]
+    self assert: (ids includes: id)
+
   // Without the 400, a client would take the full list for the filtered one.
   testListWithAnUnknownStatusReturns400 =>
     resp := (HTTPClient get: self.baseUrl ++ "/api/v1/workflows?status=bogus") unwrap
