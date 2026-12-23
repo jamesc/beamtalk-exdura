@@ -479,7 +479,9 @@ typed TestCase subclass: ExecutionSuspendedTest
         first := history first
         other := first payload at: #workflowType put: "NoSuchWorkflow"
         self
-          put: (EventFrame encode: (history rest addFirst: (first withPayload: other)))
+          put: (FileIdentity
+            headed: (EventFrame encode: (history rest addFirst: (first withPayload: other)))
+          )
           for: "wf-1"
       ]
     self engine restart

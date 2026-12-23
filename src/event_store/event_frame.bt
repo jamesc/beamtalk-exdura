@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// The frame format of a v0.3.0 history file (SPEC.md §9).
+/// The frame format of a history file (SPEC.md §9).
 ///
 /// A frame is a 12-byte header and then the ETF bytes of one term. The
 /// header is three big-endian 32-bit fields: the length of the ETF bytes,
@@ -9,8 +9,8 @@
 /// length has a checksum of its own so that a corrupted length is never
 /// mistaken for a frame that was cut short.
 ///
-/// Before the first frame, a file has the header of `FileIdentity`, which says who
-/// owns it. One of an earlier build has none.
+/// Before the first frame, a history file has the header of `FileIdentity`, which
+/// says who owns it.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -57,13 +57,18 @@ typed Object subclass: EventFrame
   /// Read consecutive frames up to the end of `bytes`, a torn frame, or a
   /// damaged one. The events must have the ids 1, 2, 3 and so on. One that is
   /// repeated, missing or out of order is damage too, and so is one that follows a
-  /// closing event (SPEC.md §5.1). The header of the file, if it has one, counts
-  /// as good bytes.
+  /// closing event (SPEC.md §5.1).
   ///
   ///   EventFrame decode: bytes   // => a HistoryScan
-  class decode: bytes :: Binary -> HistoryScan =>
+  class decode: bytes :: Binary -> HistoryScan => self decode: bytes from: 0
+
+  /// Like `decode:`, but the first frame begins at `start`. What is before it
+  /// counts as good bytes.
+  ///
+  ///   EventFrame decode: contents from: FileIdentity headerSize
+  class decode: bytes :: Binary from: start :: Integer -> HistoryScan =>
     events := #()
-    offset := FileIdentity headerSizeIn: bytes
+    offset := start
     lastId := 0
     closing := nil
     total := bytes size

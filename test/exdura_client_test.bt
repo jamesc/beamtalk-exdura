@@ -54,8 +54,8 @@ typed TestCase subclass: ExduraClientTest
     // The first engine is not disturbed.
     self assert: (self start: PassthroughWorkflow id: "wf-1" args: #(1)) result equals: 1
 
-  testConnectRefusesDataOfTheOldVersion -> Nil =>
-    dir := ScratchStore freshDirectory: "exdura-client-old"
+  testConnectRefusesADirectoryOfSomethingElse -> Nil =>
+    dir := ScratchStore freshDirectory: "exdura-client-other"
     DurableFile makeDirectory: "{dir}/executions"
     (File writeAll: "{dir}/executions/wf-1.etf" contents: "old") unwrap
     self

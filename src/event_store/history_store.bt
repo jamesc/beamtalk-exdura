@@ -51,7 +51,7 @@
 typed Value subclass: HistoryStore
   field: dataDir :: String = "data"
 
-  /// The value a v0.3.0 data directory has in its `FORMAT` file.
+  /// The value that a data directory has in its `FORMAT` file.
   ///
   ///   HistoryStore format   // => "exdura-3"
   class format -> String => "exdura-3"
@@ -60,7 +60,7 @@ typed Value subclass: HistoryStore
   ///
   /// Raises an `EventStoreError` with reason `{#wrongFormat, dataDir, found}`,
   /// and changes nothing, for a directory whose `FORMAT` holds another value,
-  /// or that has v0.2.0 event files or execution records and no `FORMAT`.
+  /// or that has no `FORMAT` and is not empty.
   ///
   ///   HistoryStore openAt: "data"   // => a HistoryStore
   class openAt: dataDir :: String -> HistoryStore =>
@@ -77,8 +77,21 @@ typed Value subclass: HistoryStore
   ///   HistoryStore check: "data"
   class check: dataDir :: String -> Nil =>
     (self formatIn: "{dataDir}/FORMAT") match: [
-      nil -> (self hasOldData: dataDir) ifTrue: [self refuse: dataDir found: nil];
-      value -> (value =:= self format) ifFalse: [self refuse: dataDir found: value]
+      nil -> (self foreignNamesIn: dataDir) match: [
+        #() -> nil;
+        names -> [
+          // Another engine may have made the directory its own since the look at `FORMAT`.
+          (DurableFile sizeOf: "{dataDir}/FORMAT") notNil ifTrue: [^self check: dataDir]
+          self
+            refuse: dataDir
+            found: nil
+            because: "it has no FORMAT file, but it is not empty: it holds {names first}"
+        ] value
+      ];
+      value ->
+        (value =:= self format) ifFalse: [
+          self refuse: dataDir found: value because: "its FORMAT file holds {value printString}"
+        ]
     ]
     nil
 
@@ -92,18 +105,18 @@ typed Value subclass: HistoryStore
       Result error: _ -> bytes printString
     ]
 
-  /// v0.2.0 keeps histories in `events/` and, in its last builds, records in
-  /// `executions/`. Nothing of v0.3.0 is in either before `FORMAT` is written.
-  class hasOldData: dataDir :: String -> Boolean =>
-    #("events", "executions") anySatisfy: [:sub |
-      (DurableFile namesIn: "{dataDir}/{sub}") anySatisfy: [:name | name includesSubstring: ".etf"]
-    ]
+  /// What is in a directory besides that which an engine makes before `FORMAT`,
+  /// and which a crash can leave there without it: the lock, the temporary file of
+  /// `FORMAT`, and the empty directories for the events.
+  class foreignNamesIn: dataDir :: String -> List(String) =>
+    events := (DurableFile namesIn: "{dataDir}/events") reject: [:name | name =:= "staging"]
+    staged := DurableFile namesIn: "{dataDir}/events/staging"
+    others := (DurableFile namesIn: dataDir)
+      reject: [:name | #("lock", "FORMAT", "FORMAT.tmp", "events") includes: name]
+    others ++ (events collect: [:name | "events/{name}"])
+      ++ (staged collect: [:name | "events/staging/{name}"])
 
-  class refuse: dataDir :: String found: found :: String | Nil -> Never =>
-    what := found match: [
-      nil -> "it has event files but no FORMAT file, so v0.2.0 wrote it";
-      value -> "its FORMAT file holds {value printString}"
-    ]
+  class refuse: dataDir :: String found: found :: String | Nil because: what :: String -> Never =>
     EventStoreError
       signal: "Cannot use data directory {dataDir}: {what}. This version reads only {self format}; use a new directory"
       reason: {#wrongFormat, dataDir, found}
@@ -227,7 +240,7 @@ typed Value subclass: HistoryStore
     (self read: workflowId) select: [:event | event eventId >= seq]
 
   /// Whether an id has a history: a file with at least one complete frame
-  /// (SPEC.md §4.7). A damaged frame counts, because an execution is there.
+  /// (SPEC.md §4.7). A damaged file counts, because an execution is there.
   /// This reads one header and changes no file, so any process may call it.
   ///
   ///   store hasHistory: "wf-1"   // => true
@@ -237,10 +250,12 @@ typed Value subclass: HistoryStore
       count: FileIdentity headerSize + EventFrame headerSize
     start match: [
       {bytes :: Binary, size :: Integer} -> [
-        skipped := FileIdentity headerSizeIn: bytes
-        EventFrame
-          isWhole: (bytes part: skipped size: bytes size - skipped)
-          available: size - skipped
+        skipped := FileIdentity headerSize
+        (FileIdentity isHeaded: bytes) not or: [
+          EventFrame
+            isWhole: (bytes part: skipped size: bytes size - skipped)
+            available: size - skipped
+        ]
       ] value;
       _ -> false
     ]
@@ -249,7 +264,8 @@ typed Value subclass: HistoryStore
   isBlank: workflowId :: String -> Boolean =>
     start := DurableFile startOf: (self historyPath: workflowId) count: FileIdentity headerSize
     start match: [
-      {bytes :: Binary, size} -> size =:= (FileIdentity headerSizeIn: bytes);
+      {bytes :: Binary, size} ->
+        size =:= FileIdentity headerSize and: [FileIdentity isHeaded: bytes];
       _ -> true
     ]
 
@@ -333,7 +349,7 @@ typed Value subclass: HistoryStore
         scan ending =:= #torn ifTrue: [
           self keepTorn: (bytes part: kept size: bytes size - kept) of: workflowId at: kept
         ]
-        skipped := FileIdentity headerSizeIn: bytes
+        skipped := FileIdentity headerSize
         contents := FileIdentity headed: (bytes part: skipped size: kept - skipped)
         {contents, HeldHistory events: scan events file: (FileIdentity of: contents)}
       ]
@@ -383,7 +399,7 @@ typed Value subclass: HistoryStore
 
   /// Delete the files a crash left behind before their rename. Answers their
   /// names. One that cannot be deleted is logged and stays, and does not keep
-  /// the others. It looks in `events/` too, where earlier builds had them.
+  /// the others.
   ///
   /// Only call it while no execution has a running process, because the file
   /// may be one that a process is about to rename.
@@ -391,17 +407,11 @@ typed Value subclass: HistoryStore
   ///   store deleteLeftovers   // => #("wf-1.etf.7.new")
   deleteLeftovers -> List(String) =>
     DurableFile settle
-    (self deleteLeftoversIn: self stagingDir) ++ (self deleteLeftoversIn: self eventsDir)
-
-  deleteLeftoversIn: directory :: String -> List(String) =>
-    leftovers := (DurableFile namesIn: directory) select: [:name |
-      // Builds before v0.3.0 staged markers in `.cancelled.tmp`.
-      (name endsWith: ".cancelled.tmp") or: [
-        (name endsWith: ".new")
-          and: [(name includesSubstring: ".etf.") or: [name includesSubstring: ".cancelled."]]
-      ]
+    leftovers := (DurableFile namesIn: self stagingDir) select: [:name |
+      (name endsWith: ".new")
+        and: [(name includesSubstring: ".etf.") or: [name includesSubstring: ".cancelled."]]
     ]
-    self deleteAll: leftovers in: directory
+    self deleteAll: leftovers in: self stagingDir
 
   /// Delete these files, and answer the names of those that are gone.
   deleteAll: names :: List(String) in: directory :: String -> List(String) =>
@@ -499,7 +509,7 @@ typed Value subclass: HistoryStore
     unknown := ExecutionRecord new: #{#workflowId => workflowId}
     bytes := DurableFile contentsOf: (self historyPath: workflowId)
     bytes isNil ifTrue: [^unknown]
-    events := (EventFrame decode: bytes) events
+    events := (self scanOf: bytes) events
     events isEmpty ifTrue: [^unknown]
     (ExecutionRecord fromFirstEvent: workflowId event: events first) ifNil: [unknown]
 
@@ -564,8 +574,16 @@ typed Value subclass: HistoryStore
       found -> self decode: found for: workflowId
     ]
 
+  /// The events in the contents of a history file.
+  scanOf: bytes :: Binary -> HistoryScan =>
+    (FileIdentity isHeaded: bytes)
+      ifTrue: [EventFrame decode: bytes from: FileIdentity headerSize]
+      ifFalse: [
+        HistoryScan events: #() goodBytes: 0 ending: #damaged problem: "the file has no header"
+      ]
+
   decode: bytes :: Binary for: workflowId :: String -> HistoryScan =>
-    scan := EventFrame decode: bytes
+    scan := self scanOf: bytes
     scan ending =:= #damaged ifTrue: [
       EventStoreError
         signal: "The history of {workflowId} is damaged at byte {scan goodBytes}: {scan problem}"
