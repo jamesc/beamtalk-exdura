@@ -18,6 +18,15 @@ typed TestCase subclass: LoadedCodeTest
     ]
     self assert: (LoadedCode movedSince: nil)
 
+  // Otherwise a test of a reload could pass without one.
+  testAReloadThatFailsRaises -> Nil =>
+    version := LoadedCode versionOf: "GatedBlocks"
+    module :: Symbol := LoadedCode moduleOf: "GatedBlocks"
+    failed := Result tryDo: [Reloader load: #({module, "no code", #GatedBlocks}) every: 0]
+    self assert: failed isError
+    self assert: (failed error message includesSubstring: "GatedBlocks was not reloaded")
+    self assert: (LoadedCode versionOf: "GatedBlocks") equals: version
+
   // A purge comes with the second load, when the mark has moved with the first.
   testTheMarkHasMovedWhenAPurgeKills -> Nil =>
     table := "loadedCode{System uniqueId}" asAtom

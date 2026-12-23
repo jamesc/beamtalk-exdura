@@ -20,6 +20,6 @@ typed Object subclass: LoadFigures
 
   /// A number with two decimals.
   class fixed: number :: Number -> String =>
-    float :: Float := number * 1.0
+    float := number * 1.0
     digits :: Binary := (Erlang erlang) float_to_binary: float with: #({#decimals, 2})
     digits asString unwrap
