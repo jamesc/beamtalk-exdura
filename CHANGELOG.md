@@ -3,11 +3,13 @@
 ## 0.3.0
 
 The engine is new. Workflow and activity classes keep their API (`ctx runActivity:…`,
-`ctx sleep:`, signals, queries, child workflows, continue-as-new, `getVersion:…`). SPEC.md §12
-lists every difference in behaviour.
+`ctx sleep:`, signals, queries, child workflows, continue-as-new, `ctx version:…`), with the
+differences below. SPEC.md §12 lists every difference in behaviour.
 
 ### Before you upgrade
 
+- **Beamtalk 0.10.0 is needed,** with Erlang/OTP 28 or 29. The engine does not work on Beamtalk
+  0.9.0.
 - **v0.2.0 data is not read.** `connect:` refuses the directory and leaves it as it is. Let
   your workflows finish on v0.2.0, then use a new directory.
 - **An id is used once.** `start:` raises for an id that has an execution, running or closed.
@@ -28,7 +30,24 @@ lists every difference in behaviour.
 - New: activity heartbeats, `ctx now`, `ctx random`, `client resume:`, and
   `POST /api/v1/workflows/:id/resume`.
 - A cancelled workflow runs its cleanup, and is recorded as cancelled when that has ended.
-- `ctx getVersion:…` answers 0 for a history from before the version point was added.
+
+### Changes for workflow code
+
+- `ctx version:defaultVersion:maxVersion:` answers 0 for a history from before the version point was
+  added, where it answered `defaultVersion`. So `defaultVersion` has to be 1 or more, and at most
+  `maxVersion`; anything else raises. Code that reads a recorded version above its `maxVersion` is
+  too old for that history, and the workflow is suspended.
+- `ctx waitForSignal:timeout:` and `ctx waitForCondition:timeout:` raise a `WaitTimeoutError` when the
+  time is over, where they raised a plain `Error`. The messages are new too.
+- An activity option or a retry policy key that does not exist, such as a misspelt one, raises. It was
+  ignored.
+- A child with `#parentClosePolicy => #requestCancel` runs its cleanup when its parent closes in any
+  way. When the parent was cancelled, such a child was treated as with `#terminate`, and otherwise it
+  ran on.
+- Activities of different workflows now run at the same time, so they must not rely on running one
+  after the other.
+- Methods of `ctx` that were there for the engine are gone, such as `getVars`, `workflowState` and
+  `pollSignals`. `getVar:`, `setVar:to:` and `setState:to:` are still there.
 
 ### Changes in the API
 
