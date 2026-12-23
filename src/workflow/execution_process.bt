@@ -144,6 +144,16 @@ typed Server subclass: ExecutionProcess
   ///   ExecutionProcess supervisionPolicy   // => #transient
   class supervisionPolicy -> RestartStrategy => #transient
 
+  /// An execution that nothing has happened to for 5 seconds hibernates: its garbage is
+  /// collected, and it keeps its state. Whatever comes next wakes it.
+  ///
+  /// Many executions wait for a long time, and most of what one holds then is garbage. A shorter
+  /// time frees no more, but costs an execution that gets a message every few seconds about
+  /// 0.08 ms of CPU each time. docs/load-test.md has the measurements.
+  ///
+  ///   ExecutionProcess hibernateAfter   // => 5000
+  class hibernateAfter -> Timeout => 5000
+
   initialize -> Nil =>
     self processLabel: {#exdura, self.workflowId}
     self continueWith: #begin

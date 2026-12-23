@@ -192,7 +192,8 @@ typed Object subclass: LoadTest
     self start: count prefix: "wf" with: client job: [:_ | #wait]
     took := (self now - began) / 1000000
     self profile: sampler
-    Timer sleep: 3000
+    // Until the last ones hibernate too, see `ExecutionProcess hibernateAfter`.
+    Timer sleep: 8000
     grown := (NodeFigures erlangBytes - memory) / 1024 / count
     residentGrown := (NodeFigures residentKib - resident) / count
     self printMemory

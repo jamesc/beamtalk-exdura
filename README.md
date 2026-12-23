@@ -120,12 +120,12 @@ If the process crashes after step 3, the engine replays events 1-3 (skipping the
 
 ## What one node can do
 
-Measured on 2026-12-22 on a virtual machine with 4 CPUs and a very fast disk. A slower disk makes
+Measured on 2026-12-22 and 23 on a virtual machine with 4 CPUs and a very fast disk. A slower disk makes
 each step slower.
 
 - **Throughput:** about 500 to 600 workflows with five activities each per second, or about 1,300
   with one. The CPU is the limit.
-- **Waiting:** 100,000 workflows that wait for a signal took about 4 GiB of memory, and one was
+- **Waiting:** 100,000 workflows that wait for a signal took about 1.5 GiB of memory, and one was
   answered about 1 ms after its signal.
 - **Recovery:** after `kill -9` with 10,000 unfinished workflows, the engine answered again after
   3.5 seconds, and all of them went on within 10 seconds. No recorded step was lost or ran again.
