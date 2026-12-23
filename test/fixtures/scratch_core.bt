@@ -70,7 +70,8 @@ typed Object subclass: ScratchCore
       #workflowId => workflowId,
       #store => (self storeOf: name),
       #registry => "{name}Registry" asAtom,
-      #pool => "{name}Pool" asAtom
+      #pool => "{name}Pool" asAtom,
+      #tasks => "{name}Tasks" asAtom
     }
     ) unwrap
     ScratchCore

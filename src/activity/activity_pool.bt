@@ -67,12 +67,6 @@ typed Server subclass: ActivityPool
     ]
     nil
 
-  /// Whether the supervisor of the tasks runs. If it does not, it has died, the
-  /// tasks died with it, and the engine is about to start again.
-  ///
-  ///   pool hasTasks   // => true
-  hasTasks -> Boolean => (ActivityTaskSupervisor named: self.tasks) isOk
-
   /// Give up an attempt: take it out of the queue, or out of those that could
   /// not start, or kill its task. An attempt that has ended is ignored.
   ///
@@ -184,7 +178,9 @@ typed Server subclass: ActivityPool
     child match: [
       Result ok: task -> self.running := self.running at: task monitor put: {job token, task};
       Result error: e -> [
-        self hasTasks ifFalse: [e signal]
+        // The call has no timeout. So if it failed because the supervisor went
+        // down, that one is dead by now, and its name is gone.
+        (ActivityTaskSupervisor named: self.tasks) isOk ifFalse: [e signal]
         (ProcessLimit isCauseOf: e) ifTrue: [^false]
         self reject: job because: e
       ] value

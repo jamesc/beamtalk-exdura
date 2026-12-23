@@ -40,9 +40,11 @@ type ExecutionFilter = #{
 /// ```
 typed Server subclass: ExecutionRegistry
   state: store :: HistoryStore
-  // The names of the registry itself, the pool and the supervisor.
+  // The names of the registry itself, the pool, and the supervisors of the
+  // activity tasks and of the executions.
   state: registry :: Symbol
   state: pool :: Symbol
+  state: tasks :: Symbol
   state: executions :: Symbol
   state: heartbeatWriteInterval :: Integer = 5000
   // Keyed by `WorkflowId caseKey:`, because ids are unique regardless of case.
@@ -749,6 +751,7 @@ typed Server subclass: ExecutionRegistry
       #store => self.store,
       #registry => self.registry,
       #pool => self.pool,
+      #tasks => self.tasks,
       #heartbeatWriteInterval => self.heartbeatWriteInterval
     }
     // If the supervisor dies meanwhile, this raises.
