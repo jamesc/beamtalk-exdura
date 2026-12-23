@@ -327,7 +327,7 @@ typed Supervisor subclass: ExduraCore
     deadline := (Time monotonic: #millisecond) + 10000
     #("Stopper", "Registry", "Executions", "Pool", "Tasks", "Lock") do: [:part |
       (self orphanNamed: (self nameOf: part)) ifNotNil: [:orphan |
-        left :: Integer := deadline - (Time monotonic: #millisecond) max: 0
+        left := deadline - (Time monotonic: #millisecond) max: 0
         PredecessorWatch await: orphan within: left
       ]
     ]
