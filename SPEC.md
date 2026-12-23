@@ -890,7 +890,7 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   other file has, and a claim byte, which is 0. Each event then is one frame, made of a 12-byte
   header and then the ETF bytes. The frame's header holds a 4-byte length of the ETF bytes, a
   4-byte CRC32 of that length, and a 4-byte CRC32 of the ETF bytes. All three fields are
-  big-endian. A file without the 21 bytes is read too, and gets them when it is taken over.
+  big-endian. A file without the 21 bytes is damaged (see below).
 - `<name>` is the workflow id. Caller-chosen ids are at most 200 ASCII characters, and child
   ids are at most about 45, so every name stays under the 255-byte file name limit, even with
   the longest ending of a staging file added. The `.cancelled` marker (§6.3) is the only status
@@ -923,10 +923,9 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   file of another. Only `events/` is fsynced after the rename: a staging file that a power loss
   brings back is one that a crash left. `events/staging/` is inside `events/` so that both are on
   one file system, without which there is no atomic rename. A rename or delete that a dead process
-  asked for is waited for first. Node start deletes all staging files that are left, also
-  those that earlier builds wrote to `events/` itself. The process that follows one that died
-  deletes those of its own execution. It lists only `events/staging/`, so that takes no longer
-  with many histories.
+  asked for is waited for first. Node start deletes all staging files that are left. The
+  process that follows one that died deletes those of its own execution. Both list only
+  `events/staging/`, so that takes no longer with many histories.
 - **Permissions.** New files can be read and written by their owner only (`0600`). A file that
   replaces another keeps the mode of the old one. If the file system refuses to set a mode, the
   engine logs a warning and goes on.
@@ -978,14 +977,15 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   `WorkflowContinuedAsNew`, which node start (§6.2) or the execution's next process finishes,
   or the new run's file.
 
-v0.3.0 writes `<dataDir>/FORMAT` holding `exdura-3` when it first uses a data directory, and
+The engine writes `<dataDir>/FORMAT` holding `exdura-3` when it first uses a data directory, and
 before any event file exists. It is written to a temporary file, which is fsynced, renamed and
-followed by a directory fsync. A data directory that has event files or an `executions/` folder
-with records, but no `FORMAT` file, was written by v0.2.0. `connect:` then raises
-`{#wrongFormat, dataDir, found}`, and touches nothing. A `FORMAT` file that is empty or holds
-anything other than `exdura-3` raises the same error, with the value it found. v0.2.0 data is
-not read. To upgrade, let the workflows on v0.2.0 finish, then start v0.3.0 on a new data
-directory.
+followed by a directory fsync. If the file is empty or holds anything else, `connect:` raises
+`{#wrongFormat, dataDir, found}`, with the value it found, and touches nothing. Data of another
+format is never read.
+
+A directory without a `FORMAT` file must be empty, or `connect:` raises the same error with nil
+as `found`. Only what an engine makes before `FORMAT` may be there, because a crash can leave it:
+the directory `lock/`, `FORMAT.tmp`, and `events/` with nothing in it but an empty `staging/`.
 
 **One engine per data directory.** Two engines on one directory would run its workflows twice.
 So an engine listens on a Unix domain socket in the directory, `lock/<n>`, for as long as it
@@ -1046,7 +1046,7 @@ Errors that cross the client API are structured errors, never `nil`. The `reason
 | `{#unknownQuery, workflowId, name}` | by `query:`, when there is no handler of that name |
 | `{#queryFailed, workflowId, name}` | by `query:`, when the handler raises |
 | `{#queryStateNotAvailable, workflowId}` | by `query:`, when a closed execution has no query state any more (§4.6) |
-| `{#wrongFormat, dataDir, found}` | by `connect:`, for a data directory that is not one of v0.3.0 (§9) |
+| `{#wrongFormat, dataDir, found}` | by `connect:`, for a data directory of another format, or one that is not empty and has no `FORMAT` (§9) |
 | `{#directoryInUse, dataDir, holder}` | by `connect:`, when another engine uses the data directory (§9) |
 | `{#io, path, posix}` | by `connect:`, when a file operation fails. By `cancel:` on a suspended execution, when its history could not be taken over: nothing was recorded, and it is still suspended (§6.3). Any other failed file operation suspends its execution (§9) |
 

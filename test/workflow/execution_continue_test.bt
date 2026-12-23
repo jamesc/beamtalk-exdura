@@ -327,12 +327,14 @@ typed TestCase subclass: ExecutionContinueTest
 
   path -> String => "{self store dataDir}/events/wf-1.etf"
 
+  stagingPath -> String => "{self store dataDir}/events/staging/wf-1.etf.7.new"
+
   /// Resume "wf-1" after a crash, and check that it goes on as one new run.
   continuesFromHere -> Nil =>
     self engine restart
     self results: #(nil) events: #(#TimerStarted, #TimerFired)
     self deny: (self tokenOf: "wf-1") =:= self token
-    self deny: (File exists: "{self path}.new")
+    self deny: (File exists: self stagingPath)
 
   testACrashBeforeTheOldRunIsClosed -> Nil =>
     self engine write: "wf-1" history: self oldRun
@@ -352,13 +354,14 @@ typed TestCase subclass: ExecutionContinueTest
   testACrashWhileTheNextRunIsWritten -> Nil =>
     self engine write: "wf-1" history: (self oldRun add: (self continued: #({#sleep, 1})))
     frame := EventFrame encode: #((self started: #({#sleep, 1}) token: self token) withEventId: 1)
-    (File writeBinary: "{self path}.new" contents: (frame part: 0 size: 40)) unwrap
+    (File writeBinary: self stagingPath contents: (FileIdentity headed: (frame part: 0 size: 40))
+    ) unwrap
     self continuesFromHere
 
   testACrashBeforeTheRename -> Nil =>
     self engine write: "wf-1" history: (self oldRun add: (self continued: #({#sleep, 1})))
     frame := EventFrame encode: #((self started: #({#sleep, 1}) token: self token) withEventId: 1)
-    (File writeBinary: "{self path}.new" contents: frame) unwrap
+    (File writeBinary: self stagingPath contents: (FileIdentity headed: frame)) unwrap
     self continuesFromHere
 
   // The history is the next run's now, and keeps its token.
