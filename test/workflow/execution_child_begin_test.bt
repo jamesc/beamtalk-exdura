@@ -223,7 +223,17 @@ typed TestCase subclass: ExecutionChildBeginTest
       steps: #({#activity, "a"})
       policy: #abandon
     self engine write: middle history: #(started, child)
+    self hold: lost
     self engine restart
+    self awaitHeld: 1
+    self
+      assert: (self statusOf: middle)
+      equals: #running
+    // Its body is never run, so it has no query state (SPEC.md §4.6).
+    self
+      assert: (self reasonOf: [self engine core query: middle name: "status"])
+      equals: {#queryStateNotAvailable, middle}
+    self held open
     self assert: (self engine await: middle) error equals: "Parent workflow closed"
     self assert: (self engine await: lost) status equals: #completed
 

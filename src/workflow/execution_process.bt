@@ -981,7 +981,10 @@ typed Server subclass: ExecutionProcess
     self.closing := {type, payload}
     // The answer to the first request is still to come.
     isWaiting ifTrue: [^nil]
-    self releaseQueries
+    // The state is final, so no query needs to wait any more.
+    held := self.heldQueries ifNil: [#()]
+    self.heldQueries := nil
+    held do: [:query | self answerQuery: query]
     self beginChildren match: [
       #waiting -> nil;
       {#notBegun, childId :: String, reason :: String} ->
@@ -1787,6 +1790,16 @@ typed Server subclass: ExecutionProcess
       ^nil
     ]
     {name, caller :: ReplyTo} := query
+    (self.closing notNil and: [self.queryProgress isRegistered not]) ifTrue: [
+      // Its body never came to register queries, and won't (SPEC.md §4.6).
+      caller replyError: (self errorOf: [
+        EventStoreError
+          signal: "The query state of workflow {self.workflowId} is not available: it closes before its body began"
+          reason: {#queryStateNotAvailable, self.workflowId}
+      ]
+      )
+      ^nil
+    ]
     (Result tryDo: [self.queries answer: name for: self.workflowId]) match: [
       Result ok: answer -> caller reply: answer;
       Result error: e -> [

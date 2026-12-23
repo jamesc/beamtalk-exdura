@@ -659,8 +659,8 @@ typed Server subclass: ExecutionRegistry
     (entry awaited includes: record workflowId) ifTrue: [entry] ifFalse: [nil]
 
   childBegun: record :: ExecutionRecord -> Nil =>
-    (self hasBegun: record) ifFalse: [^nil]
     entry := (self parentAwaiting: record) ifNil: [^nil]
+    (self hasBegun: record) ifFalse: [^nil]
     left := entry awaited remove: record workflowId
     self awaitChildren: left of: entry record workflowId
     left isEmpty ifTrue: [entry process ifNotNil: [:parent | parent childrenBegun!]]
