@@ -134,7 +134,8 @@ recovery() {
 }
 
 restart() {
-  header "One part of the engine crashes" "finished workflows" "engine away ms" "CPU ms"
+  header "One part of the engine crashes" "finished workflows" "engine away ms" "CPU ms" \
+    "KiB each in memory" "a page of 100 ms"
   clean
   # shellcheck disable=SC2086
   load restart "$work" $finished
