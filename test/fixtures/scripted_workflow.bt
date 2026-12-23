@@ -31,6 +31,9 @@
 /// - `{#again, steps}`: continue as new with these steps. It must be the last
 ///   step, and the body answers it instead of the list.
 /// - `{#hold, key}`: compute, outside any step, until the test releases it.
+/// - `{#link, key}`: link the body to a process that dies once the test releases
+///   `key`, and takes the body with it. It uses the release up, so the next body
+///   waits for another one.
 /// - `{#fail, message}`: raise, uncaught.
 /// - `{#uncaught, step}`: take a step, and let its error leave the body.
 ///
@@ -116,7 +119,16 @@ Workflow subclass: ScriptedWorkflow
         (ctx startChildWorkflow: class method: method with: args) childWorkflowId;
       {#again, nextSteps} -> ctx continueAsNew: #(#{#table => table, #steps => nextSteps});
       {#result, var, timeout} -> (ctx getVar: var) result: timeout;
-      {#hold, key} -> self hold: key in: table
+      {#hold, key} -> self hold: key in: table;
+      {#link, key} -> [
+        @expect class_method_process_resource
+        (Erlang erlang) spawn_link: [
+          self hold: key in: table
+          (Ets named: table) removeKey: {#released, key}
+          (Erlang erlang) exit: #linkedProcessDied
+        ]
+        #linked
+      ] value
     ]
 
   class holds: value :: Object -> Boolean =>

@@ -720,7 +720,10 @@ the close only when it reconciles.
   deferred reply. A client's `handle result` waits the same way.
 - **Activity workers** are supervised processes that report an outcome by message. A pool
   admits at most `#maxConcurrentActivities` at once. A worker is linked to the execution
-  process that dispatched it, so when that process dies its workers die with it. Each dispatch
+  process that dispatched it, so when that process dies its workers die with it. A worker may
+  trap exits and live on. So before the execution goes on in another process, or is suspended
+  for its crashes, that process has the pool kill what is left, and waits until it is dead. No
+  attempt ever runs beside a later one or a later step, except as told below. Each dispatch
   also carries a token that is unique to that dispatch, and the worker's outcome carries it
   back. The execution process accepts an outcome only if its token matches the step's current
   dispatch, and discards any other outcome. A stale attempt therefore never completes a step,
@@ -749,6 +752,10 @@ When an activity's process dies, the execution therefore asks the supervisor of 
 workers for a sign of life before it records anything. One that shuts down gives none, however
 long its last activity takes to stop. The execution does not wait for the answer. It goes on
 answering queries and recording inputs, and the dead attempt can no longer time out.
+
+If the supervisor of the activity workers is killed itself, it cannot stop a worker that traps
+exits. The pool kills those before the engine starts again. If the pool is killed at almost the
+same moment, nobody does, and such an activity may run at the same time as its next attempt.
 
 If the supervisor of the whole tree is killed, its parts live on for a moment. A new engine
 with the same name waits up to 10 seconds for them to end. If a living engine has the name, the

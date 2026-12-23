@@ -44,7 +44,7 @@ typed Object subclass: RandomProgram
 
   /// A step that starts no child.
   class simpleStep -> Arbitrary(Object) =>
-    kinds := Arbitrary elements: #(#plain, #plain, #flaky, #doomed, #beating)
+    kinds := Arbitrary elements: #(#plain, #plain, #flaky, #doomed, #beating, #stubborn)
     vars := Arbitrary elements: #(#x, #y)
     constants := Arbitrary elements: #({#now}, {#random}, {#version, "v"}, {#version, "w"})
     Arbitrary frequency: {
