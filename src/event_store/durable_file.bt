@@ -21,9 +21,9 @@
 /// its owner only. One that replaces another keeps the permissions of the old
 /// one.
 ///
-/// A path is the bytes of its UTF-8, whatever the locale, as for `File`. What goes
-/// to `(Erlang file)` here is what `File` has no method for: a raw descriptor that
-/// is read and written at a position, and a look at a path that follows links.
+/// A path is the bytes of its UTF-8, whatever the locale, as for `File`. `File` has
+/// no raw descriptor that is read and written at a position, and `File info:` does
+/// not follow links, so that goes to `(Erlang file)`.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -181,9 +181,9 @@ typed Object subclass: DurableFile
   /// Wait until no process that has died can still rename or delete a file, or
   /// change its permissions.
   ///
-  /// OTP's file server does that for the whole node, one at
-  /// a time in the order they were asked for. The working directory is asked
-  /// of it only to get to the end of that queue.
+  /// OTP's file server does that for the whole node, one request at a time in the
+  /// order they came. The working directory is asked of it only to get to the end
+  /// of that queue.
   ///
   ///   DurableFile settle
   class settle -> Nil =>
