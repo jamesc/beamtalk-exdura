@@ -81,6 +81,48 @@ Object subclass: Reloader
   class restore: aClass :: Class -> Nil =>
     self load: #(self built: aClass) every: 0
 
+  /// Begin to load a version of a class, and answer once that load hangs. It
+  /// does until `endHeldLoad:`. Like any load, it has purged the oldest version
+  /// before.
+  ///
+  /// The code server ends a load only after the module's `on_load` function has
+  /// answered. This version consists of nothing but one that waits.
+  ///
+  ///   Reloader holdLoadOf: GatedBlocks
+  class holdLoadOf: aClass :: Class -> Nil =>
+    module := self moduleOf: aClass
+    // hold() -> register(exdura_held_load, self()), receive Answer -> Answer end.
+    register := {
+      #call,
+      1,
+      {#atom, 1, #register},
+      #({#atom, 1, #exdura_held_load}, {#call, 1, {#atom, 1, #self}, #()})
+    }
+    answer := {#var, 1, #Answer}
+    wait := {#receive, 1, #({#clause, 1, #(answer), #(), #(answer)})}
+    forms := #(
+      {#attribute, 1, #module, module},
+      {#attribute, 1, #on_load, {#hold, 0}},
+      {#function, 1, #hold, 0, #({#clause, 1, #(), #(), #(register, wait)})}
+    )
+    // As a list, like in `binaryIn:of:`.
+    parts := (Erlang erlang) tuple_to_list: ((Erlang compile) forms: forms)
+    parts first =:= #ok ifFalse: [self error: "The held version does not compile: {parts}"]
+    binary := parts last
+    (Erlang erlang) spawn: #code with: #load_binary with: #(module, #(), binary)
+    ScratchCore waitFor: "the load to begin" until: [(self heldLoad =:= #undefined) not]
+
+  /// Let the load of `holdLoadOf:` end. With `#ok` the version becomes current,
+  /// and `restore:` must follow, as it has no methods. With anything else the
+  /// load fails, and the version before it stays.
+  ///
+  ///   Reloader endHeldLoad: #ok
+  class endHeldLoad: answer :: Symbol -> Nil =>
+    (Erlang erlang) send: #exdura_held_load with: answer
+    ScratchCore waitFor: "the load to end" until: [self heldLoad =:= #undefined]
+
+  class heldLoad => (Erlang erlang) whereis: #exdura_held_load
+
   class built: aClass =>
     module := self moduleOf: aClass
     {_module, binary, _file} := (Erlang code) get_object_code: module
