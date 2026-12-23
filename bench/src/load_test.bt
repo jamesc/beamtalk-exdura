@@ -115,7 +115,7 @@ typed Object subclass: LoadTest
     1
       to: windows
       do: [:window |
-        known := (client list: #{}) size
+        known := client count at: #completed
         times := self
           loadFrom: client
           clients: 10

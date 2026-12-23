@@ -24,5 +24,8 @@ It needs Beamtalk 0.10.0 and Erlang/OTP 28 or 29.
   the workflow, and so does a damaged history: repair the cause, then call `client resume: id`.
   `ctx version:defaultVersion:maxVersion:` keeps old and new code apart.
 - **`ctx now` and `ctx random`** answer the same in a replay.
+- **Finished workflows** cost no memory and no time at a start. Their histories move to
+  `closed/<status>/` in the data directory. A query answers for the 1,000 that closed last.
+- **`client count`** answers how many workflows there are of each status.
 - **One engine per data directory.** `connect:` raises if another one uses it.
 - **An HTTP API** starts, lists, signals, queries, cancels and resumes workflows as JSON.
