@@ -1,0 +1,151 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whatever makes an execution give up a running attempt, the attempt is dead
+/// before the execution records what follows (SPEC.md §4.2, §4.7, §4.8). The pool
+/// is held meanwhile, so that the order is certain.
+///
+/// `ExecutionCancelTest` and `ExecutionChildTest` have the cases of a cancel and of
+/// a `#terminate`.
+typed TestCase subclass: ExecutionGiveUpTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "executionGiveUpTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    // One that a failed test left would be in the way of the next run.
+    (AppendGate named: #executionGiveUpTestGate) match: [
+      Result ok: gate -> gate stop;
+      _ -> nil
+    ]
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  /// Check that an execution has recorded nothing after `types` while the pool
+  /// is held, and `task` runs. Then let the pool go on.
+  while: task :: Pid runs: id :: String has: types :: List(Symbol) -> Nil =>
+    [
+      self assert: task isAlive
+      self assert: (self engine typesOf: id) equals: types
+    ] ensure: [self engine resumePool]
+    nil
+
+  testAnAttemptThatTimesOutIsDeadBeforeTheNext -> Nil =>
+    options := #{
+      #startToCloseTimeout => 300,
+      #retryPolicy => #{#initialInterval => 1, #maximumAttempts => 2}
+    }
+    self engine run: "wf-1" steps: #({#drive, "a", options})
+    table := Ets named: self engine table
+    ScratchCore waitFor: "attempt 1" until: [table includesKey: {#attempt, "a", 1}]
+    task := self engine onlyTask
+    self engine holdPool
+    self engine awaitGivingUpIn: (self engine processOf: "wf-1") pid
+    self while: task runs: "wf-1" has: #(#WorkflowStarted, #ActivityScheduled)
+    ScratchCore waitFor: "attempt 2" until: [table includesKey: {#attempt, "a", 2}]
+    self deny: task isAlive
+    table at: {#command, "a", 2, 1} put: {#finish, 1}
+    self assert: (self engine await: "wf-1") result equals: #(1)
+
+  /// A body that ends while a process of its own still waits for an activity.
+  endWithOpenActivity: steps :: List -> Pid =>
+    self engine run: "wf-1" steps: (#({#aside, "a"}, {#hold, "end"}) ++ steps)
+    self engine awaitActivity: "a"
+    task := self engine onlyTask
+    process := (self engine processOf: "wf-1") pid
+    self engine holdPool
+    self engine release: "end"
+    self engine awaitGivingUpIn: process
+    self while: task runs: "wf-1" has: #(#WorkflowStarted, #ActivityScheduled)
+    task
+
+  testAWorkflowCompletesOnlyOnceItsOpenActivityIsDead -> Nil =>
+    task := self endWithOpenActivity: #()
+    self assert: (self engine await: "wf-1") status equals: #completed
+    self deny: task isAlive
+
+  testTheNextRunStartsOnlyOnceTheOpenActivityIsDead -> Nil =>
+    task := self endWithOpenActivity: #({#again, #({#now})})
+    self assert: (self engine await: "wf-1") status equals: #completed
+    self deny: task isAlive
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ValueRecorded, #WorkflowCompleted)
+
+  testAChildThatIsAskedToCancelClosesOnlyOnceItsActivityIsDead -> Nil =>
+    childSteps := #({#hold, "a"}, {#uncaught, {#activity, "a"}})
+    options := #{#parentClosePolicy => #requestCancel}
+    self engine run: "wf-1" steps: #({#child, #c, childSteps, options}, {#hold, "parent"})
+    self engine awaitHold: "a"
+    childId := (self engine awaitChildren: 1 of: "wf-1") first
+    bench := self engine
+    task := bench
+      overtakeStartOf: "a"
+      in: childId
+      by: #parentClosed:
+      request: [bench release: "parent"]
+    self while: task runs: childId has: #(#WorkflowStarted, #ActivityScheduled, #CancelRequested)
+    self assert: (self engine await: childId) status equals: #cancelled
+    self deny: task isAlive
+
+  // No exit but a kill ends such an activity.
+  testAnActivityThatIgnoresExitsHoldsUpNoCancel -> Nil =>
+    self engine run: "wf-1" steps: #({#uncaught, {#stay, "a"}})
+    self engine awaitActivity: "a"
+    task := self engine onlyTask
+    self engine core cancel: "wf-1"
+    self assert: (self engine await: "wf-1") status equals: #cancelled
+    self deny: task isAlive
+
+  // The request is recorded before the wait, so its sender does not wait too.
+  testTheSenderOfACancelDoesNotWaitForTheActivity -> Nil =>
+    self engine run: "wf-1" steps: #({#uncaught, {#activity, "a"}})
+    self engine awaitActivity: "a"
+    task := self engine onlyTask
+    process := (self engine processOf: "wf-1") pid
+    self engine holdPool
+    self assert: (self engine core cancel: "wf-1") isNil
+    self engine awaitGivingUpIn: process
+    self while: task runs: "wf-1" has: #(#WorkflowStarted, #ActivityScheduled, #CancelRequested)
+    self assert: (self engine await: "wf-1") status equals: #cancelled
+
+  // The activity is dead, and the closing event is about to be written. The
+  // supervisor of the executions is held, so that the whole engine starts again.
+  testACrashBeforeTheClosingEventDoesNotRunTheActivityAgain -> Nil =>
+    path := (ScratchCore storeOf: "executionGiveUpTest") historyPath: "wf-1"
+    gate := (AppendGate spawnAs: #executionGiveUpTestGate) unwrap
+    self engine run: "wf-1" steps: #({#uncaught, {#activity, "a"}})
+    self engine awaitActivity: "a"
+    task := self engine onlyTask
+    process := (self engine processOf: "wf-1") pid
+    pool := self engine poolPid
+    self engine holdPool
+    self engine core cancel: "wf-1"
+    self engine awaitGivingUpIn: process
+    BlockableStore hold: path at: #executionGiveUpTestGate
+    self engine resumePool
+    ScratchCore waitFor: "the closing event" until: [gate isHolding]
+    self deny: task isAlive
+    executions :: Pid := (Erlang erlang) whereis: #executionGiveUpTestExecutions
+    (Erlang erlang) suspend_process: executions
+    [
+      process kill
+      (File delete: "{path}.gate") unwrap
+      pool kill
+    ] ensure: [(Erlang erlang) resume_process: executions]
+    self engine awaitNextEngineAfter: pool
+    self
+      assert: (self engine await: "wf-1") status
+      equals: #cancelled
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #CancelRequested, #WorkflowCancelled)
+    self
+      assert: (self engine attemptsOf: "a")
+      equals: 1

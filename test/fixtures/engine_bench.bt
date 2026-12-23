@@ -164,21 +164,52 @@ typed Value subclass: EngineBench
     self awaitActivity: key
     ScratchCore waitFor: #activityStarted:task: inMailboxOf: process
     (Erlang erlang) suspend_process: pool
+    (Erlang erlang) resume_process: process
+    self awaitGivingUpIn: process
+    self onlyTask
+
+  /// The process of the only activity that runs.
+  onlyTask -> Pid =>
     tasks := (ActivityTaskSupervisor named: "{self.name}Tasks" asAtom) unwrap
     task := tasks children first
-    (Erlang erlang) resume_process: process
-    ScratchCore waitFor: #withdraw: inMailboxOf: pool
+    task pid
+
+  /// Wait until an execution's process has asked the pool, which is held, to give
+  /// an attempt up.
+  awaitGivingUpIn: process :: Pid -> Boolean =>
+    ScratchCore waitFor: #withdraw: inMailboxOf: self poolPid
     // It goes on now, or waits for the answer.
     ScratchCore
       waitFor: "the execution to end, or to wait for the pool"
       until: [process isAlive not or: [self isInCall: process]]
-    task pid
+    true
 
   poolPid -> Pid =>
     pool :: Pid := (Erlang erlang) whereis: "{self.name}Pool" asAtom
     pool
 
+  holdPool -> Object => (Erlang erlang) suspend_process: self poolPid
+
   resumePool -> Object => (Erlang erlang) resume_process: self poolPid
+
+  /// Wait until the engine runs again, whose pool was `pool` and is killed.
+  ///
+  /// The old registry still answers for a moment. The next one comes after the
+  /// next pool.
+  awaitNextEngineAfter: pool :: Pid -> Boolean =>
+    ScratchCore
+      waitFor: "the next pool"
+      until: [
+        next :: Object := (Erlang erlang) whereis: "{self.name}Pool" asAtom
+        next match: [
+          pid :: Pid -> pid =/= pool;
+          _ -> false
+        ]
+      ]
+    ScratchCore
+      waitFor: "the next engine"
+      until: [(Result tryDo: [self core list: #{}]) isOk]
+    true
 
   /// Whether a process waits for the answer to a call.
   isInCall: pid :: Pid -> Boolean =>

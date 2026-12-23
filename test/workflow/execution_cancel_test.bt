@@ -80,23 +80,8 @@ typed TestCase subclass: ExecutionCancelTest
         assert: (self engine typesOf: "wf-1")
         equals: #(#WorkflowStarted, #ActivityScheduled, #CancelRequested)
     ] ensure: [(Erlang erlang) resume_process: executions]
-    ScratchCore
-      waitFor: "the activity to die"
-      until: [task isAlive not]
-    // The old registry still answers for a moment. The next one comes after the
-    // next pool.
-    ScratchCore
-      waitFor: "the next pool"
-      until: [
-        next :: Object := (Erlang erlang) whereis: #executionCancelTestPool
-        next match: [
-          pid :: Pid -> pid =/= pool;
-          _ -> false
-        ]
-      ]
-    ScratchCore
-      waitFor: "the next engine"
-      until: [(Result tryDo: [self engine core getExecution: "wf-1"]) isOk]
+    ScratchCore waitFor: "the activity to die" until: [task isAlive not]
+    self engine awaitNextEngineAfter: pool
     self cancelled: #(#ActivityScheduled, #CancelRequested)
     self assert: (self engine attemptsOf: "a") equals: 1
 
