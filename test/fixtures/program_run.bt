@@ -10,6 +10,7 @@
 ///   whose outcome is unknown is there at most once, and any other never.
 /// - An execution whose cancel request was acknowledged ends cancelled.
 /// - No run of an activity begins after its execution has closed.
+/// - Every child that a history says was started has a history of its own.
 /// - A replay of each history ends in the same way, adds nothing else and runs no
 ///   activity.
 /// - Another start of the engine changes no history and no record.
@@ -425,6 +426,7 @@ typed Value subclass: ProgramRun
     records do: [:record |
       histories := histories at: record workflowId put: (self store read: record workflowId)
     ]
+    self checkChildrenIn: histories
     starts := self starts
     whole := records select: [:record |
       events :: List(ExduraEvent) := histories at: record workflowId
@@ -444,6 +446,16 @@ typed Value subclass: ProgramRun
     late := self starts reject: [:start | starts includes: start]
     late isEmpty ifFalse: [
       self wrong: "An activity ran again after the end: {late collect: [:start | {start, self notes at: start}]}; {self shownAll: histories}"
+    ]
+    true
+
+  checkChildrenIn: histories :: Dictionary -> Boolean =>
+    histories keysAndValuesDo: [:id :: String :events :: List(ExduraEvent) |
+      events do: [:event |
+        childId := event payload at: #childWorkflowId ifAbsent: [nil]
+        (childId isNil or: [histories includesKey: childId])
+          ifFalse: [self wrong: "The child {childId} of {id} was lost; {self shownAll: histories}"]
+      ]
     ]
     true
 
