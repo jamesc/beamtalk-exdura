@@ -7,7 +7,6 @@
 /// ## Examples
 /// ```beamtalk
 /// handle := client start: MyWorkflow id: "wf-1" args: #("hello")
-///   taskQueue: "default" options: #{}
 /// handle result          // waits until the workflow closes
 /// handle result: 5000    // waits at most 5 seconds
 /// ```

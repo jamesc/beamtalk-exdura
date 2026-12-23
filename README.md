@@ -70,7 +70,7 @@ client := ExduraClient connect: #{}
 
 // Start a workflow
 order := #{#itemId => "SKU-42", #amount => 2999}
-handle := client start: OrderWorkflow id: "order-123" args: #(order) taskQueue: "default" options: #{}
+handle := client start: OrderWorkflow id: "order-123" args: #(order)
 
 // Block until the workflow completes (5 second timeout)
 result := handle result: 5000
@@ -327,7 +327,7 @@ Workspace load: "examples/double_workflow.bt"
 // Boot the engine and run a workflow. An id is used once, so the next one is "demo-2".
 client := ExduraClient connect: #{#dataDir => "/tmp/exdura-demo"}
 
-handle := client start: DoubleWorkflow id: "demo-1" args: #(5) taskQueue: "default" options: #{}
+handle := client start: DoubleWorkflow id: "demo-1" args: #(5)
 
 result := handle result: 5000
 // => 20  (5 doubled to 10, then 10+10=20)

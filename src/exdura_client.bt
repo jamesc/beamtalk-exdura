@@ -16,8 +16,6 @@
 ///   start: OrderWorkflow
 ///   id: "order-1"
 ///   args: #(#{#itemId => "SKU-42"})
-///   taskQueue: "default"
-///   options: #{}
 /// handle result
 /// client list: #{#status => #running}
 /// client destroy
@@ -63,15 +61,12 @@ typed Value subclass: ExduraClient
   /// Raises an `EventStoreError` with reason `{#executionExists, id}` if the id
   /// has an execution, running or closed, `{#invalidWorkflowId, id}`,
   /// `{#processLimit, limit}` if the node has no room for another process, or
-  /// `{#fileLimit, limit}` if it can open no file for 30 seconds. The task queue
-  /// and the options are ignored (SPEC.md §12).
+  /// `{#fileLimit, limit}` if it can open no file for 30 seconds.
   ///
-  ///   client start: OrderWorkflow id: "order-1" args: #(order) taskQueue: "default" options: #{}
+  ///   client start: OrderWorkflow id: "order-1" args: #(order)
   start: workflowClass :: Workflow class
       id: workflowId :: String
-      args: args :: List
-      taskQueue: _queueName :: String
-      options: _options :: Dictionary -> WorkflowHandle =>
+      args: args :: List -> WorkflowHandle =>
     self engine start: workflowClass id: workflowId args: args
     WorkflowHandle for: workflowId client: self
 
