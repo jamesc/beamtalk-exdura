@@ -154,9 +154,7 @@ typed TestCase subclass: EventFrameTest
     etf := known part: 12 size: size
     // A binary is tag 109 with a 32-bit length; a small atom is tag 119
     // with an 8-bit one.
-    parts :: List(Binary) := (Erlang binary)
-      split: etf
-      with: <<109:8, 20:32, "nevernamedsymbol0001">>
+    parts := (Erlang binary) split: etf with: <<109:8, 20:32, "nevernamedsymbol0001">>
     self assert: parts size equals: 2
     #[head, tail] := parts asArray
     unnamed := (Erlang string) lowercase: "NEVERNAMEDSYMBOL0002"
