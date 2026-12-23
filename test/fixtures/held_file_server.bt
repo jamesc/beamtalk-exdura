@@ -1,0 +1,51 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// OTP's file server, while a test holds it with `sys:suspend/1`. It does the
+/// renames and deletes of the node, and sets permissions. What processes ask of
+/// it waits meanwhile.
+///
+/// ## Examples
+/// ```beamtalk
+/// (Erlang sys) suspend: #file_server_2
+/// writer := (Erlang erlang) spawn: [DurableFile replace: path contents: bytes staging: new]
+/// HeldFileServer letThroughUntilRenameOf: writer
+/// writer kill   // the rename still happens, once the server goes on
+/// (Erlang sys) resume: #file_server_2
+/// ```
+typed Object subclass: HeldFileServer
+
+  /// How many requests wait.
+  ///
+  ///   HeldFileServer waiting   // => 1
+  class waiting -> Integer => self requests size
+
+  class requests -> List =>
+    server := (Erlang erlang) whereis: #file_server_2
+    {_, messages :: List} := (Erlang erlang) process_info: server with: #messages
+    messages
+
+  /// Have the server do what `writer` asks for before a rename, and answer once
+  /// the rename waits. The writer is held while the server runs, so the rename
+  /// can't slip through.
+  ///
+  ///   HeldFileServer letThroughUntilRenameOf: writer
+  class letThroughUntilRenameOf: writer :: Pid -> Nil =>
+    ScratchCore waitFor: "a request" until: [self waiting >= 1]
+    [self isRenameWaiting] whileFalse: [
+      (Erlang erlang) suspend_process: writer
+      (Erlang sys) resume: #file_server_2
+      DurableFile settle
+      (Erlang sys) suspend: #file_server_2
+      (Erlang erlang) resume_process: writer
+      ScratchCore waitFor: "the next request" until: [self waiting >= 1]
+    ]
+    nil
+
+  class isRenameWaiting -> Boolean =>
+    self requests anySatisfy: [:message :: Object |
+      message match: [
+        {_, _, request :: Tuple} -> ((Erlang erlang) element: 1 with: request) =:= #rename;
+        _ -> false
+      ]
+    ]

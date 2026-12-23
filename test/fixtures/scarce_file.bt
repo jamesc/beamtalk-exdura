@@ -18,6 +18,12 @@ typed DurableFile subclass: ScarceFile
     PersistentTerm at: #scarceFileOpens ifAbsentPut: [AtomicCounter new: #scarceFileOpens]
 
   class open: path :: String modes: modes :: List -> Result =>
-    self opens increment isOdd
-      ifTrue: [Result tryDo: [EventStoreError signal: "no room" reason: #emfile]]
-      ifFalse: [super open: path modes: modes]
+    self hasRoomNow ifTrue: [super open: path modes: modes] ifFalse: [self noRoom]
+
+  class flushDirectory: path :: String -> Result =>
+    self hasRoomNow ifTrue: [super flushDirectory: path] ifFalse: [self noRoom]
+
+  class hasRoomNow -> Boolean => self opens increment isEven
+
+  class noRoom -> Result =>
+    Result tryDo: [EventStoreError signal: "no room" reason: #emfile]

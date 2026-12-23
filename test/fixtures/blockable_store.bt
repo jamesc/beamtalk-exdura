@@ -137,6 +137,6 @@ typed HistoryStore subclass: BlockableStore
     blocked := "{path}.new"
     held := File isDirectory: "{path}.hold"
     staging := (File isDirectory: blocked) ifTrue: [blocked] ifFalse: [super stagingFor: path]
-    // The rename is the next thing that needs the file server.
+    // The permissions and the rename are the next things that need the file server.
     held ifTrue: [(Erlang sys) suspend: #file_server_2]
     staging
