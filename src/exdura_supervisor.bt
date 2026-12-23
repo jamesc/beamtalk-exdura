@@ -33,7 +33,7 @@ typed Supervisor subclass: ExduraSupervisor
   ///
   /// Raises an `EventStoreError` with reason `{#directoryInUse, dataDir, holder}`
   /// if another engine uses the directory, `{#wrongFormat, dataDir, found}` if it
-  /// is not one of v0.3.0, or `{#io, path, posix}` (SPEC.md §10).
+  /// is not one of this format, or `{#io, path, posix}` (SPEC.md §10).
   ///
   ///   ExduraSupervisor start: #{#dataDir => "data", #http => #{#port => 4100}}
   class start: options :: ConnectOptions -> ExduraSupervisor =>

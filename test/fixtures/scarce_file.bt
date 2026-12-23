@@ -1,0 +1,29 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A `DurableFile` for which every open fails once with `emfile`, and then
+/// succeeds. `opens` counts them.
+///
+/// ## Examples
+/// ```beamtalk
+/// ScarceFile replace: path contents: bytes staging: "{path}.1.new"
+/// ScarceFile opens value   // => 4, for the staging file and the directory
+/// ```
+typed DurableFile subclass: ScarceFile
+
+  /// The number of opens since it was reset, of which every other one failed.
+  ///
+  ///   ScarceFile opens reset
+  class opens -> AtomicCounter =>
+    PersistentTerm at: #scarceFileOpens ifAbsentPut: [AtomicCounter new: #scarceFileOpens]
+
+  class open: path :: String modes: modes :: List -> Result =>
+    self hasRoomNow ifTrue: [super open: path modes: modes] ifFalse: [self noRoom]
+
+  class flushDirectory: path :: String -> Result =>
+    self hasRoomNow ifTrue: [super flushDirectory: path] ifFalse: [self noRoom]
+
+  class hasRoomNow -> Boolean => self opens increment isEven
+
+  class noRoom -> Result =>
+    Result tryDo: [EventStoreError signal: "no room" reason: #emfile]

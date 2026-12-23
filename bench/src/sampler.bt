@@ -1,0 +1,75 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// A profile by samples: every few milliseconds, what each process that is not
+/// waiting is doing. A process inside a file operation counts as busy, although
+/// it uses no CPU, so this shows where the time goes and not only the CPU.
+///
+/// ## Examples
+/// ```beamtalk
+/// sampler := Sampler spawnWith: #{#gap => 10}
+/// sampler begin!
+/// sampler report: 8   // => a list of lines
+/// sampler stop
+/// ```
+typed Server subclass: Sampler
+  state: gap :: Integer = 10
+  state: rounds :: Integer = 0
+  state: counts :: Dictionary(String, Integer) = #{}
+  state: isOn :: Boolean = true
+
+  begin -> Nil =>
+    self.isOn ifTrue: [
+      self sample
+      (Erlang erlang) send_after: self.gap with: self pid with: #sample
+    ]
+    nil
+
+  handleInfo: message :: Object -> Nil =>
+    message =:= #sample ifTrue: [self begin]
+    nil
+
+  sample -> Nil =>
+    self.rounds := self.rounds + 1
+    pids :: List := (Erlang erlang) processes
+    pids do: [:pid :: Pid |
+      info :: Object := (Erlang erlang) process_info: pid with: #(#status, #current_stacktrace)
+      info match: [
+        both :: List -> [
+          {_, status} := both first
+          {_, frames :: List} := both last
+          status =:= #waiting ifFalse: [self count: frames]
+        ] value;
+        _ -> nil
+      ]
+    ]
+    nil
+
+  count: frames :: List -> Nil =>
+    names := frames collect: [:frame :: Object |
+      frame match: [
+        {module, function, _, _} -> "{module}:{function}";
+        // A tuple that starts with `beamtalk_supervisor` is an object here, and
+        // so is a frame of that module.
+        _ -> "beamtalk_supervisor"
+      ]
+    ]
+    names isEmpty ifFalse: [
+      ours := names detect: [:name | name startsWith: "bt@exdura"] ifNone: ["-"]
+      (ours startsWith: "bt@exdura_bench@sampler") ifFalse: [self add: "{names first} in {ours}"]
+    ]
+    nil
+
+  add: key :: String -> Nil =>
+    self.counts := self.counts at: key put: (self.counts at: key ifAbsent: [0]) + 1
+    nil
+
+  /// The `most` frequent places, each with the average number of processes that
+  /// were busy there at once.
+  report: most :: Integer -> List(String) =>
+    self.isOn := false
+    pairs := self.counts keys sort: [:a :b | (self.counts at: a) >= (self.counts at: b)]
+    (pairs take: most) collect: [:key |
+      busy := (self.counts at: key) / (self.rounds max: 1)
+      "{LoadFigures fixed: busy}  {key}"
+    ]

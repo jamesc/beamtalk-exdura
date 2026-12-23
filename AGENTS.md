@@ -9,6 +9,8 @@ exdura/
 ├── test/                  # BUnit tests (TestCase subclasses)
 │   ├── property/          # Property tests (forAll:check:); `just soak` runs many random cases
 │   └── fixtures/          # Test-only workflow/activity definitions
+├── bench/                 # Load test, a package of its own; `just bench` runs it
+├── docs/load-test.md      # What the load test measured, with date and machine
 ├── _build/                # Build output (generated, gitignored)
 ├── Justfile               # just build / test / fmt / lint / ci
 ├── AGENTS.md              # This file

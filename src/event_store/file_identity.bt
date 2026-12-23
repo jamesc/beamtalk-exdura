@@ -12,9 +12,8 @@
 /// old file (`claimed`). From then on the owner of that file finds that it is no
 /// longer its own. It is one byte, so a reader sees the old value or the new one.
 ///
-/// The owner remembers this value of the file it wrote last. A file of an
-/// earlier build has no such header, and so no owner. It gets one when it is
-/// taken over.
+/// The owner remembers this value of the file it wrote last. A file without such
+/// a header is damaged, since a file appears whole or not at all.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -39,14 +38,13 @@ typed Value subclass: FileIdentity
     token := (Erlang crypto) strong_rand_bytes: 16
     <<"EXDU", token/binary, 0:8, frames/binary>>
 
-  /// The size of the header that `bytes`, the start of a file, begin with: 21,
-  /// or 0 if there is none.
+  /// Whether `bytes`, the start of a file, begin with a header.
   ///
-  ///   FileIdentity headerSizeIn: frames   // => 0
-  class headerSizeIn: bytes :: Binary -> Integer =>
+  ///   FileIdentity isHeaded: (FileIdentity headed: frames)   // => true
+  class isHeaded: bytes :: Binary -> Boolean =>
     bytes match: [
-      <<"EXDU", _:128, _:8, _/binary>> -> self headerSize;
-      _ -> 0
+      <<"EXDU", _:128, _:8, _/binary>> -> true;
+      _ -> false
     ]
 
   /// The identity of a file that holds `contents`.
@@ -59,7 +57,7 @@ typed Value subclass: FileIdentity
   ///
   ///   FileIdentity start: bytes size: 400
   class start: bytes :: Binary size: size :: Integer -> FileIdentity =>
-    self header: (bytes part: 0 size: (self headerSizeIn: bytes)) size: size
+    self header: (bytes part: 0 size: (bytes size min: self headerSize)) size: size
 
   /// The same file with `count` bytes added at its end.
   ///

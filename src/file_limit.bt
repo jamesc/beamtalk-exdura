@@ -1,0 +1,130 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The number of files that this node may have open, and errors that come from
+/// it.
+///
+/// The operating system sets it (`ulimit -n`). At the limit no file can be
+/// opened, and also no connection. That passes when something is closed, and it
+/// says nothing about the file that was to be opened. The system as a whole has
+/// a limit too, with an error of its own (`enfile`), which is treated alike.
+///
+/// ## Examples
+/// ```beamtalk
+/// FileLimit size   // => 1024
+/// ```
+typed Object subclass: FileLimit
+
+  /// The most files that this node can have open, or nil if Erlang does not say.
+  /// The standard library has nothing for this.
+  ///
+  ///   FileLimit size   // => 1024
+  class size -> Integer | Nil =>
+    info :: Object := (Erlang erlang) system_info: #check_io
+    info match: [
+      // One list for each poll set, each with the same limit.
+      lists :: List -> [
+        flat := (Erlang lists) flatten: lists
+        found :: Object := (Erlang proplists) get_value: #max_fds with: flat
+        found match: [
+          count :: Integer -> count;
+          _ -> nil
+        ]
+      ] value;
+      _ -> nil
+    ]
+
+  /// Whether a file operation failed because no more files can be opened.
+  ///
+  ///   FileLimit isCauseOf: ((Erlang file) open: path with: #(#read))   // => false
+  class isCauseOf: outcome :: Result -> Boolean =>
+    outcome match: [
+      Result error: e -> #(#emfile, #enfile) includes: e reason;
+      _ -> false
+    ]
+
+  /// What an error or a log line says when the limit is the cause.
+  ///
+  ///   FileLimit reached
+  ///   // => "no more files can be opened: the limit of this node is 1024 (ulimit -n)"
+  class reached -> String =>
+    "no more files can be opened: the limit of this node is {self size} (ulimit -n)"
+
+  /// Raise the error for a request that did nothing, because no file could be
+  /// opened.
+  ///
+  ///   FileLimit fail: "Workflow wf-1 was not started"
+  class fail: what :: String -> Never =>
+    EventStoreError signal: "{what}: {self reached}" reason: {#fileLimit, self size}
+
+  /// Log that something waits until a file can be opened. The whole node logs
+  /// that at most once a minute, however many processes wait, and whatever
+  /// happens to the system clock.
+  ///
+  ///   FileLimit noteWait
+  class noteWait -> Nil =>
+    now := System uptime asMilliseconds
+    before := self lastWait
+    (before > 0 and: [now - before < 60000]) ifTrue: [^nil]
+    // Only one of the processes that come at the same time can replace it.
+    swapped :: Object := (Erlang atomics)
+      compare_exchange: self noted
+      with: 1
+      with: before
+      with: now
+    swapped =:= #ok ifTrue: [
+      Logger
+        warning: "exdura: {self reached}. Workflows wait until files are closed"
+        metadata: #{#limit => self size}
+    ]
+    nil
+
+  /// When `noteWait` last logged something, in milliseconds since the node
+  /// started, or 0 if it has not.
+  ///
+  ///   FileLimit lastWait   // => 0
+  class lastWait -> Integer => (Erlang atomics) get: self noted with: 1
+
+  /// Log a warning if the limit may be too low for so many workflows. Each of
+  /// them has at most one file open at a time, and the node itself needs some.
+  ///
+  ///   FileLimit check: 1000
+  class check: unfinished :: Integer -> Nil =>
+    needed := self neededFor: unfinished
+    limit := self size ifNil: [^nil]
+    limit < needed ifTrue: [
+      Logger
+        warning: "exdura: this node may have only {limit} files open. With {unfinished} unfinished workflows, set the limit to at least {needed} (ulimit -n), or they may have to wait for each other"
+        metadata: #{#limit => limit, #needed => needed}
+    ]
+    nil
+
+  /// The limit that is surely enough for so many unfinished workflows, without
+  /// what the code of the application opens.
+  ///
+  ///   FileLimit neededFor: 1000   // => 1100
+  class neededFor: unfinished :: Integer -> Integer => unfinished + 100
+
+  /// Load all code that the engine may use. It is there at once if it was loaded
+  /// before.
+  ///
+  /// The runtime loads a module when it is first called, and needs a file for
+  /// that. If it cannot open one, the call raises as if there were no such
+  /// function. So without this a workflow would not wait at the limit but crash.
+  /// The classes of the application are loaded when it starts.
+  ///
+  ///   FileLimit loadCode
+  class loadCode -> Nil =>
+    #(#kernel, #stdlib, #beamtalk_runtime, #beamtalk_stdlib) do: [:application |
+      ((Erlang application) get_key: application with: #modules) match: [
+        // A module that cannot be loaded now is loaded when it is called.
+        Result ok: modules :: List -> (Erlang code) ensure_modules_loaded: modules;
+        _ -> nil
+      ]
+    ]
+    nil
+
+  // An atomic number that all processes of the node share. The standard
+  // library's `AtomicCounter` cannot compare and replace.
+  class noted -> Reference =>
+    PersistentTerm at: #exduraFileLimitNoted ifAbsentPut: [(Erlang atomics) new: 1 with: #()]

@@ -7,10 +7,15 @@
 /// does what it does to the running code. It compiles the class's source, with
 /// one more method so that each version differs, with the same compiler. It
 /// loads the result with `code:load_binary/3`, which purges the oldest version
-/// and kills what still runs it. Then it registers the class again and
-/// migrates its live actors. It leaves out the bookkeeping of a workspace: the
-/// source on disk, the change log, and the check of dependent classes. It waits
-/// 50 ms, not 5 s, for an actor that is too busy to be migrated.
+/// and kills what still runs it, and registers the class in the module's
+/// `on_load`; the runtime keeps answers of the old version out of its caches.
+/// Then it migrates the live actors. It leaves out the rest of what a workspace does: the
+/// source on disk, the change log, the check of dependent classes, and the second
+/// `ClassLoaded` announcement. It waits 50 ms, not 5 s, for an actor that is too
+/// busy to be migrated.
+///
+/// A load that does not make its version the current one raises, so a test
+/// cannot pass because nothing was reloaded.
 ///
 /// The versions are made before the first is loaded, so that they can be
 /// loaded at a chosen pace.
@@ -81,20 +86,123 @@ Object subclass: Reloader
   class restore: aClass :: Class -> Nil =>
     self load: #(self built: aClass) every: 0
 
+  /// Begin to load a version of a class, and answer once that load hangs. It
+  /// does until `endHeldLoad:`. Like any load, it has purged the oldest version
+  /// before.
+  ///
+  /// The code server ends a load only after the module's `on_load` function has
+  /// answered. This version consists of nothing but one that waits.
+  ///
+  ///   Reloader holdLoadOf: GatedBlocks
+  class holdLoadOf: aClass :: Class -> Nil =>
+    module := self moduleOf: aClass
+    // hold() -> register(exdura_held_load, self()), receive Answer -> Answer end.
+    register := {
+      #call,
+      1,
+      {#atom, 1, #register},
+      #({#atom, 1, #exdura_held_load}, {#call, 1, {#atom, 1, #self}, #()})
+    }
+    answer := {#var, 1, #Answer}
+    wait := {#receive, 1, #({#clause, 1, #(answer), #(), #(answer)})}
+    forms := #(
+      {#attribute, 1, #module, module},
+      {#attribute, 1, #on_load, {#hold, 0}},
+      {#function, 1, #hold, 0, #({#clause, 1, #(), #(), #(register, wait)})}
+    )
+    // As a list, like in `binaryIn:of:`.
+    parts := (Erlang erlang) tuple_to_list: ((Erlang compile) forms: forms)
+    parts first =:= #ok ifFalse: [self error: "The held version does not compile: {parts}"]
+    binary := parts last
+    (Erlang erlang) spawn: #code with: #load_binary with: #(module, #(), binary)
+    ScratchCore waitFor: "the load to begin" until: [(self heldLoad =:= #undefined) not]
+
+  /// Let the load of `holdLoadOf:` end. With `#ok` the version becomes current,
+  /// and `restore:` must follow, as it has no methods. With anything else the
+  /// load fails, and the version before it stays.
+  ///
+  ///   Reloader endHeldLoad: #ok
+  class endHeldLoad: answer :: Symbol -> Nil =>
+    (Erlang erlang) send: #exdura_held_load with: answer
+    ScratchCore waitFor: "the load to end" until: [self heldLoad =:= #undefined]
+
+  class heldLoad => (Erlang erlang) whereis: #exdura_held_load
+
+  /// Begin to load a version of a class, and answer once it has registered its
+  /// class. Its load stays there, so the version before it is still current,
+  /// until `endHeldRegistration:`, which must follow.
+  ///
+  /// The runtime calls the module that is set as its `class_load_callback` from
+  /// the `on_load` that registers a class. This sets one that waits there.
+  ///
+  ///   Reloader holdRegistrationOf: version
+  class holdRegistrationOf: version :: Tuple -> Nil =>
+    {module, binary, name} := version
+    // on_class_loaded(Name) -> register(exdura_held_registration, self()),
+    //   receive go -> ok end; on_class_loaded(_) -> ok.
+    register := {
+      #call,
+      1,
+      {#atom, 1, #register},
+      #({#atom, 1, #exdura_held_registration}, {#call, 1, {#atom, 1, #self}, #()})
+    }
+    wait := {#receive, 1, #({#clause, 1, #({#atom, 1, #go}), #(), #({#atom, 1, #ok})})}
+    forms := #(
+      {#attribute, 1, #module, #exdura_registration_hook},
+      {#attribute, 1, #export, #({#on_class_loaded, 1})},
+      {
+        #function,
+        1,
+        #on_class_loaded,
+        1,
+        #(
+          {#clause, 1, #({#atom, 1, name}), #(), #(register, wait)},
+          {#clause, 1, #({#var, 1, #Other}), #(), #({#atom, 1, #ok})}
+        )
+      }
+    )
+    // As a list, like in `binaryIn:of:`.
+    parts := (Erlang erlang) tuple_to_list: ((Erlang compile) forms: forms)
+    parts first =:= #ok ifFalse: [self error: "The hook does not compile: {parts}"]
+    (Erlang code) load_binary: #exdura_registration_hook with: #() with: parts last
+    (Erlang application)
+      set_env: #beamtalk_runtime
+      with: #class_load_callback
+      with: #exdura_registration_hook
+    (Erlang erlang) spawn: #code with: #load_binary with: #(module, #(), binary)
+    ScratchCore
+      waitFor: "{name} to register"
+      until: [((Erlang erlang) whereis: #exdura_held_registration) =/= #undefined]
+
+  /// Let the load of `holdRegistrationOf:` end, and wait until its version is
+  /// the current one.
+  ///
+  ///   Reloader endHeldRegistration: version
+  class endHeldRegistration: version :: Tuple -> Nil =>
+    {module, _binary, name} := version
+    (Erlang application) unset_env: #beamtalk_runtime with: #class_load_callback
+    (Erlang erlang) send: #exdura_held_registration with: #go
+    (LoadedCode awaitLoadOf: module within: 5000)
+      ifFalse: [self error: "The load of {name} did not end"]
+    self checkCurrent: version
+    self awaitCaches
+
   class built: aClass =>
     module := self moduleOf: aClass
     {_module, binary, _file} := (Erlang code) get_object_code: module
     {module, binary, aClass name}
 
-  class version: aClass from: change =>
+  class version: aClass from: change -> Tuple =>
     (Erlang application) ensure_all_started: #beamtalk_compiler
     path := aClass sourceFile ifNil: [self error: "{aClass name} has no source file"]
     module := self moduleOf: aClass
+    // Characters, not bytes, and the name as a Binary: the compiler takes
+    // anything else without an error, and names the module after the class.
     result := (Erlang beamtalk_repl_compiler)
-      compile_file: (self charlist: (change value: (File readAll: path) unwrap))
-      with: (self charlist: path)
+      compile_file: (change value: (File readAll: path) unwrap) asCharlist
+      with: path asCharlist
       with: false
-      with: module asString
+      with: (Binary fromIolist: module asString)
     {module, (self binaryIn: result of: aClass), aClass name}
 
   class binaryIn: compiled of: aClass =>
@@ -105,9 +213,25 @@ Object subclass: Reloader
 
   class load: version =>
     {module, binary, name} := version
-    (Erlang code) load_binary: module with: #() with: binary
-    (Erlang beamtalk_repl_loader_activate) register_class_module: module
+    loaded := (Erlang code) load_binary: module with: #() with: binary
+    self checkCurrent: version otherwise: loaded
+    self awaitCaches
     self migrate: name of: module
+
+  class checkCurrent: version =>
+    self checkCurrent: version otherwise: "its load failed"
+
+  class checkCurrent: version otherwise: loaded =>
+    {module, binary, name} := version
+    current := (Erlang erlang) get_module_info: module with: #md5
+    current =:= ((Erlang code) module_md5: binary)
+      ifFalse: [self error: "{name} was not reloaded: {loaded}"]
+
+  // The runtime caches nothing while a class is loaded, and begins again a
+  // moment after the new version is current. Until then `LoadedCode` has no
+  // mark, so a test would take any loss for one to a reload.
+  class awaitCaches =>
+    ScratchCore waitFor: "the runtime to cache again" until: [LoadedCode mark notNil]
 
   // As `beamtalk_repl_loader_activate:trigger_hot_reload/2`.
   class migrate: name of: module =>
@@ -127,5 +251,3 @@ Object subclass: Reloader
   class moduleOf: aClass =>
     modules := (Erlang beamtalk_class_registry) module_to_class_map
     modules keys detect: [:module | (modules at: module) =:= aClass name]
-
-  class charlist: text => (Erlang erlang) binary_to_list: text

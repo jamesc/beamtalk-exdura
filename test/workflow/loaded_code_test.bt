@@ -18,6 +18,15 @@ typed TestCase subclass: LoadedCodeTest
     ]
     self assert: (LoadedCode movedSince: nil)
 
+  // Otherwise a test of a reload could pass without one.
+  testAReloadThatFailsRaises -> Nil =>
+    version := LoadedCode versionOf: "GatedBlocks"
+    module :: Symbol := LoadedCode moduleOf: "GatedBlocks"
+    failed := Result tryDo: [Reloader load: #({module, "no code", #GatedBlocks}) every: 0]
+    self assert: failed isError
+    self assert: (failed error message includesSubstring: "GatedBlocks was not reloaded")
+    self assert: (LoadedCode versionOf: "GatedBlocks") equals: version
+
   // A purge comes with the second load, when the mark has moved with the first.
   testTheMarkHasMovedWhenAPurgeKills -> Nil =>
     table := "loadedCode{System uniqueId}" asAtom
@@ -33,6 +42,41 @@ typed TestCase subclass: LoadedCodeTest
     ScratchCore waitFor: "the purge" until: [process isAlive not]
     (Ets named: table) delete
     nil
+
+  isAnswering -> Boolean =>
+    // The checker has no return type for a message to a fixture's class object.
+    @expect type
+    conforms :: Boolean := ReloadedAnswerer conformsTo: #Answering
+    conforms
+
+  // The runtime caches what a class conforms to, and asks the module's current
+  // code, which is the old version's until the load is over.
+  testNoAnswerOfTheOldVersionSurvivesAReload -> Nil =>
+    version := Reloader
+      version: ReloadedAnswerer
+      from: [:source :: String |
+        source replaceAll: "answer -> Integer => 42" with: "other -> Integer => 1"
+      ]
+    self assert: self isAnswering
+    Reloader holdRegistrationOf: version
+    [
+      [
+        // Asked in the middle of the load, so that there is an answer to cache.
+        self assert: self isAnswering
+      ] ensure: [Reloader endHeldRegistration: version]
+      self deny: self isAnswering
+    ] ensure: [Reloader restore: ReloadedAnswerer]
+    self assert: self isAnswering
+
+  // A purge comes before the class it loads is registered, so an engine may
+  // look at its mark, and have taken it, in the middle of a load.
+  testTheMarkCountsAsMovedInTheMiddleOfALoad -> Nil =>
+    version :: Tuple := (Reloader versions: 1 of: GatedBlocks) first
+    Reloader holdRegistrationOf: version
+    [
+      mark := LoadedCode mark
+      self assert: (LoadedCode movedSince: mark)
+    ] ensure: [Reloader endHeldRegistration: version]
 
   testABlockWithoutCodeIsRecognized -> Nil =>
     block := GatedBlocks doubler
@@ -96,24 +140,17 @@ typed TestCase subclass: LoadedCodeTest
     self deny: (LoadedCode askCodeServer: {#exdura_no_such_request, #lists} within: 50)
     self assert: (LoadedCode askCodeServer: {#get_object_code_for_loading, #lists} within: 10000)
 
-  // The class does not get to register, as if its load hung.
   testSettleGivesUpOnALoadThatHangs -> Nil =>
-    versions := Reloader versions: 2 of: GatedBlocks
     first := LoadedCode versionOf: "GatedBlocks"
-    Reloader load: (versions take: 1) every: 0
+    Reloader reload: GatedBlocks times: 1 every: 0
     second := LoadedCode versionOf: "GatedBlocks"
-    module :: Symbol := LoadedCode moduleOf: "GatedBlocks"
-    @expect type
-    class :: Pid := (Erlang beamtalk_class_registry) whereis_class: #GatedBlocks
-    (Erlang sys) suspend: class
-    logged := [
-      [Reloader load: versions rest every: 0] fork
-      ScratchCore waitFor: "the purge" until: [((Erlang erlang) check_old_code: module) not]
-      self logOf: [LoadedCode settle: "GatedBlocks" since: first within: 100]
-    ] ensure: [(Erlang sys) resume: class]
+    Reloader holdLoadOf: GatedBlocks
+    logged := [self logOf: [LoadedCode settle: "GatedBlocks" since: first within: 100]]
+      ensure: [Reloader endHeldLoad: #failed]
     self assert: (logged includesSubstring: "class GatedBlocks was not loaded within 100 ms")
-    // The load goes on once the class answers.
-    ScratchCore waitFor: "the load" until: [(LoadedCode versionOf: "GatedBlocks") =/= second]
+    // Once the load is over, there is nothing to wait for.
+    self assert: (self settle: "GatedBlocks" since: first) < 500
+    self assert: (LoadedCode versionOf: "GatedBlocks") equals: second
 
   /// The warnings that are logged while a block runs.
   logOf: block :: Block(Object) -> String =>
@@ -127,34 +164,28 @@ typed TestCase subclass: LoadedCodeTest
     (File delete: path) unwrap
     text
 
-  // The load purges the oldest version, and then has the class registered. The
-  // class is held up here, so the purge is over and the new version not current.
+  // The load is held up when the purge is over and the new version not current.
   testSettleWaitsForALoadUnderWay -> Nil =>
     table := Ets new: "loadedCode{System uniqueId}" asAtom type: #set
-    versions := Reloader versions: 2 of: GatedBlocks
     first := LoadedCode versionOf: "GatedBlocks"
-    Reloader load: (versions take: 1) every: 0
+    Reloader reload: GatedBlocks times: 1 every: 0
     second := LoadedCode versionOf: "GatedBlocks"
-    module :: Symbol := LoadedCode moduleOf: "GatedBlocks"
-    // The runtime's own modules have no types here.
-    @expect type
-    class :: Pid := (Erlang beamtalk_class_registry) whereis_class: #GatedBlocks
-    (Erlang sys) suspend: class
+    Reloader holdLoadOf: GatedBlocks
     [
-      [Reloader load: versions rest every: 0] fork
-      ScratchCore waitFor: "the purge" until: [((Erlang erlang) check_old_code: module) not]
-      settler := (Erlang erlang) spawn: [
-        LoadedCode settle: "GatedBlocks" since: first
-        table at: #settled put: (LoadedCode versionOf: "GatedBlocks")
-      ]
-      ScratchCore
-        waitFor: "it to wait"
-        until: [
-          (table includesKey: #settled)
-            or: [((Erlang erlang) process_info: settler with: #status) =:= {#status, #waiting}]
+      [
+        settler := (Erlang erlang) spawn: [
+          LoadedCode settle: "GatedBlocks" since: first
+          table at: #settled put: (LoadedCode versionOf: "GatedBlocks")
         ]
-      self deny: (table includesKey: #settled)
-    ] ensure: [(Erlang sys) resume: class]
-    ScratchCore waitFor: "the load" until: [table includesKey: #settled]
-    self deny: (table at: #settled) =:= second
+        ScratchCore
+          waitFor: "it to wait"
+          until: [
+            (table includesKey: #settled)
+              or: [((Erlang erlang) process_info: settler with: #status) =:= {#status, #waiting}]
+          ]
+        self deny: (table includesKey: #settled)
+      ] ensure: [Reloader endHeldLoad: #ok]
+      ScratchCore waitFor: "it to settle" until: [table includesKey: #settled]
+      self deny: (table at: #settled) =:= second
+    ] ensure: [Reloader restore: GatedBlocks]
     table delete

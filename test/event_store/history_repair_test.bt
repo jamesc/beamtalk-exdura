@@ -105,7 +105,7 @@ typed TestCase subclass: HistoryRepairTest
     self assert: self threeEvents size equals: 3
 
   testAnEmptyHistoryWithAMarkerIsKept -> Nil =>
-    self put: Binary empty
+    self put: (FileIdentity headed: Binary empty)
     self.store markCancelled: (ExecutionRecord new: #{#workflowId => "wf-1"})
     self deny: (self.store deleteEmpty: "wf-1")
 
@@ -128,29 +128,6 @@ typed TestCase subclass: HistoryRepairTest
     logged := (File readAll: log) unwrap
     self assert: (logged includesSubstring: "wf-1.etf.torn")
     self assert: (logged includesSubstring: "the history of wf-1")
-
-  // === Files of earlier builds, without a header ===
-  testAHistoryWithoutAHeaderIsRead -> Nil =>
-    events := self.store
-      append: "wf-1"
-      after: 0
-      events: #(
-        ScratchStore started: "wf-1",
-        ScratchStore event: #TimerFired payload: #{#commandId => 1}
-      )
-    frames := self frames
-    self put: frames
-    self assert: (self.store hasHistory: "wf-1")
-    self assert: (self.store read: "wf-1") equals: events
-    held := self.store take: "wf-1"
-    self assert: held events equals: events
-    self assert: self frames equals: frames
-    self.store
-      append: "wf-1"
-      after: 2
-      events: #(ScratchStore event: #TimerFired payload: #{})
-      to: held file
-    self assert: (self.store read: "wf-1") size equals: 3
 
   // === Damage ===
   refusesDamageAt: offset :: Integer -> Nil =>
@@ -180,6 +157,24 @@ typed TestCase subclass: HistoryRepairTest
       ]
     ]
 
+  // A file appears with its header or not at all.
+  testAFileWithoutAHeaderIsDamaged -> Nil =>
+    self threeEvents
+    whole := self bytesAt: self path
+    frames := self frames
+    cuts := (0 to: FileIdentity headerSize - 1) asList
+      collect: [:length | whole part: 0 size: length]
+    cuts ++ #(frames, <<"X", whole/binary>>) do: [:bytes |
+      self put: bytes
+      reason := {#damaged, "wf-1", 0}
+      self assert: (ScratchStore reasonFrom: [self.store read: "wf-1"]) equals: reason
+      self assert: (ScratchStore reasonFrom: [self.store takeOver: "wf-1"]) equals: reason
+      self assert: (self.store hasHistory: "wf-1")
+      self deny: (self.store deleteEmpty: "wf-1")
+      self assert: (self bytesAt: self path) equals: bytes
+      self deny: (File exists: self path ++ ".torn")
+    ]
+
   testACompleteFrameThatDoesNotDecodeIsNotCutOff -> Nil =>
     self threeEvents
     whole := self bytesAt: self path
@@ -204,11 +199,18 @@ typed TestCase subclass: HistoryRepairTest
 
   // === Leftovers ===
 
-  /// Put files in `events/`, and answer them all once `block` has run.
-  leftOf: names :: List(String) after: block :: Block(Object) -> List(String) =>
-    names do: [:name | (File writeAll: "{self.dir}/events/{name}" contents: "x") unwrap]
+  /// Put files in a directory, and answer all that are there once `block` has run.
+  leftOf: names :: List(String)
+      in: directory :: String
+      after: block :: Block(Object) -> List(String) =>
+    names do: [:name | (File writeAll: "{self.dir}/{directory}/{name}" contents: "x") unwrap]
     block value
-    (File listDirectory: "{self.dir}/events") unwrap sort
+    (File listDirectory: "{self.dir}/{directory}") unwrap
+      |> reject: [:name | name =:= "staging"]
+      |> sort
+
+  leftOf: names :: List(String) after: block :: Block(Object) -> List(String) =>
+    self leftOf: names in: "events/staging" after: block
 
   testAnExecutionDeletesOnlyItsOwnLeftovers -> Nil =>
     others := #(
@@ -227,5 +229,13 @@ typed TestCase subclass: HistoryRepairTest
 
   testTheStartDeletesTheLeftoversOfAll -> Nil =>
     kept := #("wf-1.cancelled", "wf-1.etf", "wf-1.etf.torn")
-    names := #("wf-1.cancelled.9.new", "wf-1.cancelled.tmp", "wf-1.etf.7.new", "wf-2.etf.new")
-    self assert: (self leftOf: kept ++ names after: [self.store deleteLeftovers]) equals: kept
+    names := #("wf-1.cancelled.9.new", "wf-1.etf.7.new", "wf-2.etf.8.new")
+    self
+      assert: (self leftOf: kept ++ names in: "events/staging" after: [self.store deleteLeftovers])
+      equals: kept
+
+  // `events/` can have very many files, and none of them is a leftover.
+  testLeftoversAreNotLookedForAmongTheHistories -> Nil =>
+    names := #("wf-1.etf.7.new")
+    #([self.store deleteLeftoversOf: "wf-1"], [self.store deleteLeftovers])
+      do: [:cleanUp | self assert: (self leftOf: names in: "events" after: cleanUp) equals: names]

@@ -1,0 +1,71 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The workflows of the load test, by the first argument:
+///
+/// - `{#steps, count}`: run that many activities, one after another.
+/// - `#wait`: wait up to an hour for the signal "go", and answer its payload.
+///   Such a wait has a timer too.
+/// - `{#recover, log, name, until}`: an activity, a timer that is due at the time
+///   `until`, and another activity. Each activity adds a line to `log`.
+/// - `{#long, table, count}`: run `count` activities, note when each step began,
+///   and wait for "go". The query "at" answers the number of steps done.
+/// - `{#nap, ms}`, `{#parent, count}`, `{#runs, left}`: a timer, some children, and
+///   some runs with continue-as-new.
+///
+/// ## Examples
+/// ```beamtalk
+/// client start: LoadWorkflow id: "wf-1" args: #({#steps, 5})
+/// ```
+typed Workflow subclass: LoadWorkflow
+
+  class registerQueries: ctx :: WorkflowContext -> Nil =>
+    ctx setState: #at to: 0; onQuery: "at" do: [:snap | snap at]
+
+  class run: job :: Object ctx: ctx :: WorkflowContext -> Object =>
+    job match: [
+      {#steps, count :: Integer} -> [
+        1 to: count do: [:number | self echo: number ctx: ctx]
+        count
+      ] value;
+      #wait -> ctx waitForSignal: "go" timeout: 3600000;
+      {#recover, log, name, until :: Integer} -> [
+        self log: "{name} a" to: log ctx: ctx
+        started :: Integer := ctx now
+        left := until - started
+        ctx sleep: (left > 0 ifTrue: [left] ifFalse: [0])
+        self log: "{name} b" to: log ctx: ctx
+        name
+      ] value;
+      {#long, table :: Symbol, count :: Integer} -> [
+        1
+          to: count
+          do: [:number |
+            (Ets named: table) at: number put: (Time monotonic: #microsecond)
+            self echo: number ctx: ctx
+            ctx setState: #at to: number
+          ]
+        ctx waitForSignal: "go" timeout: #infinity
+      ] value;
+      {#nap, ms :: Integer} -> [
+        ctx sleep: ms
+        ms
+      ] value;
+      {#parent, count :: Integer} -> [
+        children := (1 to: count) asList
+          collect: [:_ | ctx startChildWorkflow: LoadWorkflow method: #run: with: #({#steps, 1})]
+        children do: [:child | child result]
+        count
+      ] value;
+      {#runs, 0} -> 0;
+      {#runs, left :: Integer} -> [
+        self echo: left ctx: ctx
+        ctx continueAsNew: #({#runs, left - 1})
+      ] value
+    ]
+
+  class echo: value :: Object ctx: ctx :: WorkflowContext -> Object =>
+    ctx runActivity: LoadActivity method: #echo: with: #(value)
+
+  class log: line :: String to: path :: Object ctx: ctx :: WorkflowContext -> Object =>
+    ctx runActivity: LoadActivity method: #log: with: #(path, line)

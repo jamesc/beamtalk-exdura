@@ -4,7 +4,7 @@
 ///
 /// ## Examples
 /// ```beamtalk
-/// engine startWorkflow: BatchProcessor id: "b-1" args: #(#(3, 5, 7))
+/// client start: BatchProcessor id: "b-1" args: #(#(3, 5, 7))
 /// // returns #(6, 10, 14)
 /// ```
 Workflow subclass: BatchProcessor

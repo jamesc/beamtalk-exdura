@@ -239,8 +239,8 @@ typed TestCase subclass: ExecutionRecoveryTest
       self engine write: id history: #(started, childStarted)
       frame := EventFrame encode: #(started)
       bytes > 0 ifTrue: [
-        (File writeBinary: (self path: "{childId}.etf") contents: (frame part: 0 size: bytes)
-        ) unwrap
+        cut := FileIdentity headed: (frame part: 0 size: bytes)
+        (File writeBinary: (self path: "{childId}.etf") contents: cut) unwrap
       ]
       self engine restart
       self assert: (self resultOf: id) equals: #(childId, #(nil))
@@ -310,7 +310,7 @@ typed TestCase subclass: ExecutionRecoveryTest
     (File mkdir: (self path: "wf-3.cancelled")) unwrap
     // Its history was cut short, and is still there for the marker's sake.
     self store markCancelled: (ExecutionRecord new: #{#workflowId => "wf-4"})
-    (File writeBinary: (self path: "wf-4.etf") contents: Binary empty) unwrap
+    (File writeBinary: (self path: "wf-4.etf") contents: (FileIdentity headed: Binary empty)) unwrap
     self engine restart
     self assert: (self engine core getExecution: "wf-1") equals: marked
     #("wf-1", "wf-2", "wf-3", "wf-4") do: [:id |
@@ -410,7 +410,10 @@ typed TestCase subclass: ExecutionRecoveryTest
   testAStartThatWasCutShortLeavesNoExecution -> Nil =>
     frame := EventFrame encode: #(self started: "wf-1" steps: #())
     #(0, 5, 12, frame size - 1) do: [:size |
-      (File writeBinary: (self path: "wf-1.etf") contents: (frame part: 0 size: size)) unwrap
+      (File
+        writeBinary: (self path: "wf-1.etf")
+        contents: (FileIdentity headed: (frame part: 0 size: size))
+      ) unwrap
       self engine restart
       self
         assert: (ScratchStore reasonFrom: [self engine core getExecution: "wf-1"])
@@ -439,14 +442,16 @@ typed TestCase subclass: ExecutionRecoveryTest
   // The second leftover is a directory with a file in it, which cannot be
   // deleted like a file.
   testLeftoversAreDeleted -> Nil =>
-    (File writeBinary: (self path: "a.etf.new") contents: <<1>>) unwrap
-    self block: "b.etf.new"
-    (File writeBinary: (self path: "c.cancelled.new") contents: <<1>>) unwrap
+    (File writeBinary: (self path: "staging/a.etf.5.new") contents: <<1>>) unwrap
+    self block: "staging/b.etf.6.new"
+    (File writeBinary: (self path: "staging/c.cancelled.8.new") contents: <<1>>) unwrap
+    (File writeBinary: (self path: "staging/d.etf.7.new") contents: <<1>>) unwrap
     self given: "wf-1" steps: #({#sleep, 1}) after: #()
     self engine restart
     self assert: (self resultOf: "wf-1") equals: #(nil)
-    self deny: (File exists: (self path: "a.etf.new"))
-    self deny: (File exists: (self path: "c.cancelled.new"))
+    self deny: (File exists: (self path: "staging/a.etf.5.new"))
+    self deny: (File exists: (self path: "staging/c.cancelled.8.new"))
+    self deny: (File exists: (self path: "staging/d.etf.7.new"))
 
   // The next run cannot be written.
   testASwapThatCannotBeFinishedSuspends -> Nil =>

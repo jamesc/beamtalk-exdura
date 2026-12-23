@@ -25,7 +25,7 @@ TestCase subclass: ExduraHttpServerTest
     self.client getExecution: workflowId
 
   startWorkflow: workflowClass id: workflowId args: args =>
-    self.client start: workflowClass id: workflowId args: args taskQueue: "default" options: #{}
+    self.client start: workflowClass id: workflowId args: args
 
   /// The status of a POST to a path below `/api/v1/workflows`.
   post: path :: String body: body :: String -> Integer =>
@@ -452,7 +452,14 @@ TestCase subclass: ExduraHttpServerTest
         value: [EventStoreError signal: "/data/x" reason: {#wrongFormat, "/data/x", nil}]
       )
       equals: "internal error"
-    #({#engineNotRunning}, {#outcomeUnknown, "a"}, {#notRunning, "a"}, {#unknownQuery, "a", "q"})
+    #(
+      {#engineNotRunning},
+      {#processLimit, 1024},
+      {#fileLimit, 256},
+      {#outcomeUnknown, "a"},
+      {#notRunning, "a"},
+      {#unknownQuery, "a", "q"}
+    )
       do: [:reason |
         self assert: (told value: [EventStoreError signal: "told" reason: reason]) equals: "told"
       ]
@@ -487,6 +494,8 @@ TestCase subclass: ExduraHttpServerTest
       {{#suspended, "a"}, 409},
       {{#queryStateNotAvailable, "a"}, 409},
       {{#engineNotRunning}, 503},
+      {{#processLimit, 1024}, 503},
+      {{#fileLimit, 256}, 503},
       {{#outcomeUnknown, "a"}, 500},
       {{#queryFailed, "a", "q"}, 500},
       {{#io, "p", #enospc}, 500}

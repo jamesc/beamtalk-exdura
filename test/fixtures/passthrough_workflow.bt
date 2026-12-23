@@ -4,7 +4,7 @@
 ///
 /// ## Examples
 /// ```beamtalk
-/// engine startWorkflow: PassthroughWorkflow id: "wf-1" args: #("hello")
+/// client start: PassthroughWorkflow id: "wf-1" args: #("hello")
 /// ```
 Workflow subclass: PassthroughWorkflow
 

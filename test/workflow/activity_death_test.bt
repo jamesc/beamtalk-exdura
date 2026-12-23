@@ -1,0 +1,119 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// An activity's process that dies on its own has failed. One that dies with its
+/// supervisor has not, and runs again (SPEC.md §4.2, §7).
+///
+/// The supervisor of the tasks keeps its name until its last task is dead. In
+/// these tests "wf-stay" runs a task that ignores the request to stop, so the
+/// supervisor shuts down for as long as the test wants.
+typed TestCase subclass: ActivityDeathTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "activityDeathTest"
+    self
+
+  tearDown -> Nil =>
+    self engine open
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  supervisorPid -> Pid =>
+    tasks :: Pid := (Erlang erlang) whereis: #activityDeathTestTasks
+    tasks
+
+  /// Wait until the exit of a linked process has reached an execution. A request
+  /// that is sent to the execution afterwards is behind that exit.
+  await: id :: String toHearOf: task :: Pid -> Nil =>
+    process := (self engine processOf: id) pid
+    ScratchCore
+      waitFor: "the exit to arrive"
+      until: [
+        {_, links :: List} := (Erlang erlang) process_info: process with: #links
+        (links includes: task) not
+      ]
+
+  taskOf: id :: String -> Pid =>
+    process := (self engine processOf: id) pid
+    {_, links :: List} := (Erlang erlang) process_info: process with: #links
+    tasks := (ActivityTaskSupervisor named: #activityDeathTestTasks) unwrap
+    running := tasks children collect: [:task | task pid]
+    running detect: [:pid | links includes: pid]
+
+  /// Have the supervisor of the tasks shut down, and wait until that has ended
+  /// the activity of "wf-1". The one of "wf-stay" keeps the supervisor from ending.
+  shutDownUnder: step :: Tuple key: key :: String -> Nil =>
+    self engine run: "wf-stay" steps: #({#stay, "stay"})
+    self engine awaitActivity: "stay"
+    self engine run: "wf-1" steps: #(step)
+    self engine awaitActivity: key
+    task := self taskOf: "wf-1"
+    supervisor := self supervisorPid
+    (Erlang erlang) spawn: [(Erlang sys) terminate: supervisor with: #shutdown]
+    self await: "wf-1" toHearOf: task
+    self assert: self supervisorPid equals: supervisor
+
+  // The execution answers while the supervisor shuts down.
+  testAnActivityThatDiesWithItsSupervisorHasNotFailed -> Nil =>
+    self shutDownUnder: {#uncaught, {#activity, "a"}} key: "a"
+    pool := self engine poolPid
+    self assert: (self engine core query: "wf-1" name: "status") equals: "new"
+    self engine core signal: "wf-1" name: "go" payload: 1
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #SignalReceived)
+    self engine open
+    self engine awaitNextEngineAfter: pool
+    self
+      assert: (self engine await: "wf-1") result
+      equals: #(2)
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #SignalReceived, #ActivityCompleted,
+        #WorkflowCompleted
+      )
+
+  testAnActivityThatDiedWithItsSupervisorDoesNotTimeOut -> Nil =>
+    limits := #{#startToCloseTimeout => 1000, #heartbeatTimeout => 1000}
+    self shutDownUnder: {#uncaught, {#drive, "a", limits}} key: "a"
+    over := Time nowMs + 1100
+    ScratchCore waitFor: "the timeouts to pass" until: [Time nowMs > over]
+    self assert: (self engine core query: "wf-1" name: "status") equals: "new"
+    self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted, #ActivityScheduled)
+
+  // The other way round: the engine is healthy, whatever the reason is called.
+  testAnActivityThatShutsItselfDownHasFailed -> Nil =>
+    self engine run: "wf-1" steps: #({#uncaught, {#activity, "a"}})
+    self engine awaitActivity: "a"
+    supervisor := self supervisorPid
+    (self taskOf: "wf-1") exit: #shutdown
+    self
+      assert: (self engine await: "wf-1") error
+      equals: "Activity failed: The activity's process died: #shutdown"
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityFailed, #WorkflowFailed)
+    self
+      assert: self supervisorPid
+      equals: supervisor
+
+  // A supervisor that is only slow answers in the end.
+  testAnActivityHasFailedOnceItsSupervisorAnswers -> Nil =>
+    self engine run: "wf-1" steps: #({#uncaught, {#activity, "a"}})
+    self engine awaitActivity: "a"
+    task := self taskOf: "wf-1"
+    supervisor := self supervisorPid
+    (Erlang erlang) suspend_process: supervisor
+    [
+      task exit: #shutdown
+      self await: "wf-1" toHearOf: task
+      self assert: (self engine core query: "wf-1" name: "status") equals: "new"
+      self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted, #ActivityScheduled)
+    ] ensure: [(Erlang erlang) resume_process: supervisor]
+    self assert: (self engine await: "wf-1") status equals: #failed

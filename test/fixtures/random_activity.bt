@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// The activity of `RandomWorkflow`. It notes the time of every attempt in a
-/// named ETS table, under `{#start, key, run}`.
+/// named ETS table, under `{#start, key, run}`, and under `{#beside, key, run}`
+/// that it began while an earlier attempt was at work.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -15,21 +16,49 @@ typed Activity subclass: RandomActivity
   ///   RandomActivity flakiness   // => 2
   class flakiness -> Integer => 2
 
+  /// How much longer `#stubborn` work takes, in milliseconds.
+  ///
+  ///   RandomActivity stubbornness   // => 40
+  class stubbornness -> Integer => 40
+
   /// Work for `ms` milliseconds, and answer the key and the number of this
   /// attempt. `#flaky` fails at first, `#doomed` always, and `#beating` sends a
-  /// heartbeat every 2 ms.
+  /// heartbeat every 2 ms. `#stubborn` traps exits, so that only a kill ends it early,
+  /// and works `stubbornness` milliseconds longer, so that more happens meanwhile.
   ///
   ///   RandomActivity work: #(#my_table, "r/1", #plain, 0)   // => {"r/1", 1}
   class work: args :: List -> Tuple =>
     #[tableName, key, kind, ms :: Integer] := args asArray
     run := self count: {#runs, key} in: tableName
     (Ets named: tableName) at: {#start, key, run} put: Time nowMs
+    self enter: key run: run in: tableName
+    [self take: kind for: ms key: key in: tableName]
+      ensure: [(Ets named: tableName) removeKey: {#atWork, key}]
+    {key, run}
+
+  // A process that was killed leaves its entry behind.
+  class enter: key :: String run: run :: Integer in: tableName :: Symbol -> Nil =>
+    table := Ets named: tableName
+    (table at: {#atWork, key} ifAbsent: [nil]) match: [
+      other :: Pid -> other isAlive ifTrue: [table at: {#beside, key, run} put: other];
+      _ -> nil
+    ]
+    @expect class_method_process_resource
+    table at: {#atWork, key} put: (Erlang erlang) self
+    nil
+
+  class take: kind :: Symbol for: ms :: Integer key: key :: String in: tableName :: Symbol -> Nil =>
+    kind =:= #stubborn ifTrue: [
+      @expect class_method_process_resource
+      (Erlang erlang) process_flag: #trap_exit with: true
+    ]
+    kind =:= #stubborn ifTrue: [Timer sleep: self stubbornness]
     kind =:= #beating ifTrue: [self beatFor: ms] ifFalse: [ms > 0 ifTrue: [Timer sleep: ms]]
     kind =:= #doomed ifTrue: [self error: "doomed"]
     kind =:= #flaky ifTrue: [
       (self count: {#failures, key} in: tableName) <= self flakiness ifTrue: [self error: "flaky"]
     ]
-    {key, run}
+    nil
 
   class beatFor: ms :: Integer -> Nil =>
     deadline := (Time monotonic: #millisecond) + ms

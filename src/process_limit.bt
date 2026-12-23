@@ -1,0 +1,60 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The number of processes that this node may have, and errors that come from
+/// it.
+///
+/// An Erlang node has a fixed limit, about a million unless `erl +P` says
+/// otherwise. A workflow that waits needs two. At the limit, whatever would
+/// start another process raises `system_limit`.
+///
+/// ## Examples
+/// ```beamtalk
+/// problem := (Result tryDo: [(Erlang erlang) spawn: [nil]]) error
+/// ProcessLimit causeOf: problem
+/// // => "the node has reached its limit of 1048576 processes (erl +P)"
+/// ```
+typed Object subclass: ProcessLimit
+
+  /// The most processes that this node can have. The standard library has
+  /// nothing for this.
+  ///
+  ///   ProcessLimit size   // => 1048576
+  class size -> Integer =>
+    limit :: Object := (Erlang erlang) system_info: #process_limit
+    limit match: [
+      count :: Integer -> count;
+      // Only for the type checker: Erlang answers an integer for this item.
+      other -> self error: "Not a process limit: {other printString}"
+    ]
+
+  /// Whether `problem`, raised by the start of a process or answered by a
+  /// supervisor, came from the limit.
+  ///
+  /// The error of a supervisor has the reason of the failed start only as text,
+  /// in its hint.
+  ///
+  ///   ProcessLimit isCauseOf: e   // => false
+  class isCauseOf: problem :: Exception -> Boolean =>
+    problem match: [
+      e :: Error ->
+        e reason =:= #system_limit or: [
+          e kind =:= #child_start_failed
+            and: [(e hint ifNil: [""]) includesSubstring: "system_limit"]
+        ];
+      _ -> false
+    ]
+
+  /// What went wrong when a process was to start: the limit by its name, or
+  /// the message of any other error.
+  ///
+  ///   ProcessLimit causeOf: e
+  class causeOf: problem :: Exception -> String =>
+    (self isCauseOf: problem) ifTrue: [self reached] ifFalse: [problem message]
+
+  /// What an error or a record says when the limit is the cause.
+  ///
+  ///   ProcessLimit reached
+  ///   // => "the node has reached its limit of 1048576 processes (erl +P)"
+  class reached -> String =>
+    "the node has reached its limit of {self size} processes (erl +P)"

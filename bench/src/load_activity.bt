@@ -1,0 +1,32 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The activities of the load test. They do next to nothing, so that what is
+/// measured is the engine.
+///
+/// ## Examples
+/// ```beamtalk
+/// LoadActivity echo: #(1)   // => 1
+/// ```
+typed Activity subclass: LoadActivity
+
+  /// Answer the argument.
+  ///
+  ///   LoadActivity echo: #(1)   // => 1
+  class echo: args :: List -> Object => args first
+
+  /// Take some milliseconds.
+  ///
+  ///   LoadActivity pause: #(20)   // => 20
+  class pause: args :: List -> Integer =>
+    ms :: Integer := args first
+    Timer sleep: ms
+    ms
+
+  /// Add a line to a file. A kill of the node does not undo it, so the file
+  /// tells how often each step ran.
+  ///
+  ///   LoadActivity log: #("steps.log", "wf-1 a")
+  class log: args :: List -> Nil =>
+    #[path :: String, line :: String] := args asArray
+    (File appendBinary: path contents: "{line}\n") unwrap

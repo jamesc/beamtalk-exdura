@@ -6,7 +6,7 @@
 ///
 /// ## Examples
 /// ```beamtalk
-/// engine startWorkflow: OrderWorkflow id: "wf-1" args: #("order-42")
+/// client start: OrderWorkflow id: "wf-1" args: #("order-42")
 /// ```
 Workflow subclass: OrderWorkflow
 

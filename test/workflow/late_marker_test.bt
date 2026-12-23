@@ -22,11 +22,6 @@ typed TestCase subclass: LateMarkerTest
     bench :: EngineBench := self.bench
     bench
 
-  waitingForFileServer -> Integer =>
-    server := (Erlang erlang) whereis: #file_server_2
-    {_, length} := (Erlang erlang) process_info: server with: #message_queue_len
-    length
-
   // The history is repaired meanwhile, so the next process could append again,
   // but must see that the execution is closed.
   testAMarkerThatIsWrittenLateCounts -> Nil =>
@@ -43,9 +38,11 @@ typed TestCase subclass: LateMarkerTest
     core := self engine core
     (Erlang erlang) spawn: [core cancel: "wf-1"]
     [
-      ScratchCore waitFor: "the rename to be asked for" until: [self waitingForFileServer >= 1]
-      (self engine processOf: "wf-1") kill
-      ScratchCore waitFor: "the next process to wait" until: [self waitingForFileServer >= 2]
+      ScratchCore waitFor: "a request" until: [HeldFileServer waiting >= 1]
+      process := self engine processOf: "wf-1"
+      HeldFileServer letThroughUntilRenameOf: process pid
+      process kill
+      ScratchCore waitFor: "the next process to wait" until: [HeldFileServer waiting >= 2]
       // Without the file server, which is stopped.
       OS run: "mv {path}.whole {path} && rm -r {marker}.hold"
     ] ensure: [(Erlang sys) resume: #file_server_2]

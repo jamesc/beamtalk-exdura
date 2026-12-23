@@ -1,0 +1,14 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Stands for a class that does not exist, where the engine only asks a class
+/// for its name.
+///
+/// ## Examples
+/// ```beamtalk
+/// core start: OneActivityWorkflow id: "wf-1" args: #(
+///   #{#activity => (MissingClass name: #NoSuchActivity), #method => #run:, #with => #()}
+/// )
+/// ```
+typed Value subclass: MissingClass
+  field: name :: Symbol = #none

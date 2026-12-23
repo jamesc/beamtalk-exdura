@@ -1,4 +1,4 @@
-/// BUnit tests for ExduraSupervisor and ExduraWorker: what they start, and what
+/// BUnit tests for ExduraSupervisor: what they start, and what
 /// goes on when a part of it dies.
 typed TestCase subclass: ExduraSupervisorTest
   // The clients a test makes, for tearDown to destroy.
@@ -16,10 +16,13 @@ typed TestCase subclass: ExduraSupervisorTest
     nil
 
   // ── Helpers ──
-  worker: options :: Dictionary -> ExduraClient =>
-    self note: (ExduraWorker
-      start: (options at: #dataDir put: (ScratchStore freshDirectory: "exdura-supervisor"))
+  connect: options :: Dictionary -> ExduraClient =>
+    self note: (ExduraClient
+      connect: (options at: #dataDir put: (ScratchStore freshDirectory: "exdura-supervisor"))
     )
+
+  /// The options of an HTTP API on any free port.
+  http -> Dictionary => #{#port => 0, #workflows => #(PassthroughWorkflow)}
 
   note: client :: ExduraClient -> ExduraClient =>
     (Ets named: self.clients) at: client put: true
@@ -29,7 +32,7 @@ typed TestCase subclass: ExduraSupervisorTest
       id: id :: String
       args: args :: List
       on: client :: ExduraClient -> Dynamic =>
-    (client start: workflowClass id: id args: args taskQueue: "default" options: #{}) result
+    (client start: workflowClass id: id args: args) result
 
   post: id :: String to: port :: Integer -> HTTPResponse =>
     (HTTPClient
@@ -63,11 +66,11 @@ typed TestCase subclass: ExduraSupervisorTest
   // === ExduraSupervisor config (instance-side, ADR 0135) ===
   // The engine and the HTTP server do not depend on each other's state.
   testSupervisorStrategyIsOneForOne -> Nil =>
-    self assert: (self worker: #{}) supervisor strategy equals: #oneForOne
+    self assert: (self connect: #{}) supervisor strategy equals: #oneForOne
 
-  // === ExduraWorker boots supervision tree and runs workflows ===
-  testWorkerBootsAndRunsWorkflows -> Nil =>
-    client := self worker: #{#maxConcurrentActivities => 25}
+  // === A client boots the supervision tree and runs workflows ===
+  testConnectBootsAndRunsWorkflows -> Nil =>
+    client := self connect: #{#maxConcurrentActivities => 25}
     supervisor := client supervisor
     self assert: supervisor count equals: 1
     self assert: ((supervisor which: ExduraCore) unwrap isKindOf: ExduraCore)
@@ -79,10 +82,10 @@ typed TestCase subclass: ExduraSupervisorTest
       equals: 20
 
   testTheLimitOfActivitiesReachesThePool -> Nil =>
-    self assert: (self limitOf: (self worker: #{#maxConcurrentActivities => 25})) equals: 25
+    self assert: (self limitOf: (self connect: #{#maxConcurrentActivities => 25})) equals: 25
 
   testTenActivitiesRunAtOnceByDefault -> Nil =>
-    self assert: (self limitOf: (self worker: #{})) equals: 10
+    self assert: (self limitOf: (self connect: #{})) equals: 10
 
   limitOf: client :: ExduraClient -> Integer =>
     pool := (ActivityPool named: (client engine nameOf: "Pool")) unwrap
@@ -99,13 +102,8 @@ typed TestCase subclass: ExduraSupervisorTest
 
   // === The engine is started again, and the client finds it ===
   testClientSurvivesAnEngineCrash -> Nil =>
-    client := self worker: #{}
-    handle := client
-      start: ApprovalWorkflow
-      id: "wf-1"
-      args: #("r")
-      taskQueue: "default"
-      options: #{}
+    client := self connect: #{}
+    handle := client start: ApprovalWorkflow id: "wf-1" args: #("r")
     self killEngineOf: client
     // It goes on from its history.
     client signal: "wf-1" name: "approve" payload: #{#approver => "alice"}
@@ -114,9 +112,9 @@ typed TestCase subclass: ExduraSupervisorTest
     self assert: (result at: #status) equals: "approved"
     self assert: (self run: TwoActivityWorkflow id: "wf-2" args: #(5) on: client) equals: 20
 
-  // === ExduraWorker starts a real, supervised ExduraHttpServer when #http is configured ===
-  testWorkerStartsSupervisedHttpServer -> Nil =>
-    client := self worker: #{#workflows => #(PassthroughWorkflow), #http => #{#port => 0}}
+  // === A client starts a real, supervised ExduraHttpServer when #http is configured ===
+  testConnectStartsSupervisedHttpServer -> Nil =>
+    client := self connect: #{#http => self http}
     http :: ExduraHttpServer := client httpServer
     self assert: http port > 0
     self assert: client supervisor count equals: 2
@@ -124,14 +122,9 @@ typed TestCase subclass: ExduraSupervisorTest
     self assert: (self post: "sup-http-1" to: http port) status equals: 202
     self assert: (WorkflowHandle for: "sup-http-1" client: client) result equals: "hello"
 
-  testWorkerKeepsTheWorkflowsInHttp -> Nil =>
-    client := self worker: #{#http => #{#port => 0, #workflows => #(PassthroughWorkflow)}}
-    http :: ExduraHttpServer := client httpServer
-    self assert: (self post: "sup-http-2" to: http port) status equals: 202
-
   // === An engine crash leaves the HTTP server up, on the same port ===
   testHttpServerSurvivesAnEngineCrash -> Nil =>
-    client := self worker: #{#workflows => #(PassthroughWorkflow), #http => #{#port => 0}}
+    client := self connect: #{#http => self http}
     before :: ExduraHttpServer := client httpServer
     port := before port
     self killEngineOf: client
@@ -144,7 +137,7 @@ typed TestCase subclass: ExduraSupervisorTest
     free := HTTPServer start: 0 handler: (HTTPRouter routes: #())
     port := free port
     free stop
-    client := self worker: #{#workflows => #(PassthroughWorkflow), #http => #{#port => port}}
+    client := self connect: #{#http => (self http at: #port put: port)}
     old :: ExduraHttpServer := client httpServer
     engine := self registryOf: client
     old kill
@@ -162,16 +155,16 @@ typed TestCase subclass: ExduraSupervisorTest
 
   testAPortThatIsTakenFailsTheStart -> Nil =>
     other := HTTPServer start: 0 handler: (HTTPRouter routes: #())
-    outcome := Result tryDo: [self worker: #{#http => #{#port => other port}}]
+    outcome := Result tryDo: [self connect: #{#http => #{#port => other port}}]
     other stop
     self assert: outcome isError
     // The engine has not been left behind.
     self
-      assert: (self run: PassthroughWorkflow id: "wf-1" args: #(1) on: (self worker: #{}))
+      assert: (self run: PassthroughWorkflow id: "wf-1" args: #(1) on: (self connect: #{}))
       equals: 1
 
   testDestroyStopsTheHttpServer -> Nil =>
-    client := self worker: #{#workflows => #(PassthroughWorkflow), #http => #{#port => 0}}
+    client := self connect: #{#http => self http}
     http :: ExduraHttpServer := client httpServer
     port := http port
     client destroy

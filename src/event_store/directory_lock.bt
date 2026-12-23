@@ -167,10 +167,8 @@ typed Server subclass: DirectoryLock
 
   /// What tells one file from another, or nil if there is none at `path`.
   class fileAt: path :: String -> Tuple | Nil =>
-    ((Erlang file) read_file_info: path with: #(#raw)) match: [
-      // Its device and its inode in a `#file_info{}`.
-      Result ok: info ->
-        {(Erlang erlang) element: 10 with: info, (Erlang erlang) element: 12 with: info};
+    (File info: path) match: [
+      Result ok: info -> {info device, info inode};
       Result error: e -> e reason match: [
         #enoent -> nil;
         other -> self fail: "stat" path: path posix: other
@@ -282,8 +280,7 @@ typed Server subclass: DirectoryLock
     // This fails if the name is taken, whoever has it.
     self check: ((Erlang file) make_dir: private) path: private
     [
-      // 448 is 0700.
-      self check: ((Erlang file) change_mode: private with: 448) path: private
+      self check: (File setMode: private mode: 8r700) path: private
       self check: ((Erlang file) make_symlink: target with: link) path: link
       block value: (self addressOf: short)
     ]

@@ -149,9 +149,8 @@ typed TestCase subclass: DurableFileTest
 
   // === Permissions ===
   modeOf: name :: String -> Integer =>
-    info := ((Erlang file) read_file_info: (self pathOf: name)) unwrap
-    mode :: Integer := (Erlang erlang) element: 8 with: info
-    mode bitAnd: 511
+    mode :: Integer := (File info: (self pathOf: name)) unwrap mode
+    mode
 
   testNewFilesArePrivate -> Nil =>
     System osPlatform =:= "win32" ifTrue: [^self skip: "needs file modes"]
@@ -160,18 +159,37 @@ typed TestCase subclass: DurableFileTest
     self.store takeOver: "wf-1"
     self.store markCancelled: (ExecutionRecord new: #{#workflowId => "wf-1"})
     #("wf-1.etf", "wf-1.etf.torn", "wf-1.cancelled")
-      do: [:name | self assert: (self modeOf: name) equals: 384]
+      do: [:name | self assert: (self modeOf: name) equals: 8r600]
 
   testAHistoryKeepsItsPermissions -> Nil =>
     System osPlatform =:= "win32" ifTrue: [^self skip: "needs file modes"]
     self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
-    #(416, 384) do: [:mode |
-      ((Erlang file) change_mode: (self pathOf: "wf-1.etf") mode: mode) unwrap
+    #(8r640, 8r600) do: [:mode |
+      (File setMode: (self pathOf: "wf-1.etf") mode: mode) unwrap
       self.store takeOver: "wf-1"
       self assert: (self modeOf: "wf-1.etf") equals: mode
       self.store startNextRun: "wf-1" events: #(ScratchStore started: "wf-1")
       self assert: (self modeOf: "wf-1.etf") equals: mode
     ]
+
+  // The sticky bit can't be set, and must not keep the others from being set.
+  testAFileIsPrivateWithoutItsStickyBit -> Nil =>
+    System osPlatform =:= "win32" ifTrue: [^self skip: "needs file modes"]
+    path := self pathOf: "wf-1.etf"
+    (File writeBinary: path contents: <<1>>) unwrap
+    (File setMode: path mode: 8r644) unwrap
+    DurableFile setMode: 8r1600 of: path
+    self assert: (self modeOf: "wf-1.etf") equals: 8r600
+
+  // The new file takes the place of the link.
+  testAFileThatReplacesALinkHasThePermissionsOfItsTarget -> Nil =>
+    System osPlatform =:= "win32" ifTrue: [^self skip: "needs file modes"]
+    (File writeBinary: (self pathOf: "target") contents: <<1>>) unwrap
+    (File setMode: (self pathOf: "target") mode: 8r640) unwrap
+    self link: "wf-1.etf" to: "target"
+    path := self pathOf: "wf-1.etf"
+    DurableFile replace: path contents: <<2>> staging: "{path}.1.new"
+    self assert: (self modeOf: "wf-1.etf") equals: 8r640
 
   // === An owner that has been replaced ===
   testItCanChangeNothing -> Nil =>
@@ -264,10 +282,10 @@ typed TestCase subclass: DurableFileTest
     self assert: (self.store read: "wf-1") size equals: 1
     self deny: (File exists: "{path}.1.new")
 
-  // An earlier build could leave an empty file. Its owner is checked too.
-  testTheFirstAppendToAnEmptyFileChecksTheOwner -> Nil =>
+  // A take-over that cut off a torn first frame leaves such a file.
+  testTheFirstAppendToAFileWithoutFramesChecksTheOwner -> Nil =>
     path := self pathOf: "wf-1.etf"
-    (File writeBinary: path contents: Binary empty) unwrap
+    (File writeBinary: path contents: (FileIdentity headed: Binary empty)) unwrap
     old := (self.store take: "wf-1") file
     held := (self.store take: "wf-1") file
     first := #(ScratchStore started: "wf-1")
@@ -277,11 +295,33 @@ typed TestCase subclass: DurableFileTest
     self.store append: "wf-1" after: 0 events: first to: held
     self assert: (self.store read: "wf-1") size equals: 1
 
+  // === No room for another file ===
+  // An open that failed has done nothing, so the operation goes on where it was:
+  // also after the rename, when only the directory is still to be flushed.
+  testAnOpenIsTriedAgainInTheMiddleOfAnOperation -> Nil =>
+    path := self pathOf: "wf-1.etf"
+    contents := FileIdentity headed: <<1, 2, 3>>
+    ScarceFile opens reset
+    ScarceFile replace: path contents: contents staging: "{path}.1.new"
+    self assert: ScarceFile opens value equals: 4
+    self assert: (DurableFile contentsOf: path) equals: contents
+    self deny: (File exists: "{path}.1.new")
+    ScarceFile append: path contents: <<4>> to: (FileIdentity of: contents)
+    self assert: ScarceFile opens value equals: 6
+    self assert: (DurableFile contentsOf: path) equals: <<contents/binary, 4>>
+
+  testEveryOtherErrorIsRaisedAtOnce -> Nil =>
+    path := self pathOf: "none/wf-1.etf"
+    self
+      assert: (ScratchStore reasonFrom: [DurableFile append: path contents: <<1>>])
+      equals: {#io, path, #enoent}
+    self assert: (DurableFile hasRoom: path within: 0)
+
   // Files under /proc/self have fixed permissions, as on a file system without
   // any.
   testPermissionsThatCannotBeSetAreNoError -> Nil =>
     System osPlatform =:= "linux" ifFalse: [^self skip: "needs /proc"]
-    refused := (Erlang file) change_mode: "/proc/self/stat" mode: 384
+    refused := File setMode: "/proc/self/stat" mode: 8r600
     self
       assert: (refused match: [
         Result error: e -> e reason;
@@ -289,9 +329,9 @@ typed TestCase subclass: DurableFileTest
       ]
       )
       equals: #eperm
-    DurableFile setMode: 384 of: "/proc/self/stat"
+    DurableFile setMode: 8r600 of: "/proc/self/stat"
     self
-      assert: (ScratchStore reasonFrom: [DurableFile setMode: 384 of: (self pathOf: "none")])
+      assert: (ScratchStore reasonFrom: [DurableFile setMode: 8r600 of: (self pathOf: "none")])
       equals: {#io, self pathOf: "none", #enoent}
 
   /// Append events until one fails, and answer how many the history had then.
@@ -335,21 +375,16 @@ typed TestCase subclass: DurableFileTest
     (Erlang sys) suspend: #file_server_2
     [
       writer := (Erlang erlang) spawn: write
-      ScratchCore waitFor: "the rename to be asked for" until: [self waitingForFileServer >= 1]
+      HeldFileServer letThroughUntilRenameOf: writer
       writer kill
       (Erlang erlang) spawn: [table at: #events put: (store takeOver: "wf-1")]
       ScratchCore
         waitFor: "the other process to wait or end"
-        until: [self waitingForFileServer >= 2 or: [table includesKey: #events]]
+        until: [HeldFileServer waiting >= 2 or: [table includesKey: #events]]
     ] ensure: [(Erlang sys) resume: #file_server_2]
     ScratchCore waitFor: "the history to be taken over" until: [table includesKey: #events]
     DurableFile settle
     table at: #events
-
-  waitingForFileServer -> Integer =>
-    server := (Erlang erlang) whereis: #file_server_2
-    {_, length} := (Erlang erlang) process_info: server with: #message_queue_len
-    length
 
   testATakeOverWaitsForTheSwapOfADeadProcess -> Nil =>
     store := self.store

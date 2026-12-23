@@ -2,66 +2,27 @@
 
 ## 0.3.0
 
-The engine is new. Workflow and activity classes keep their API (`ctx runActivity:…`,
-`ctx sleep:`, signals, queries, child workflows, continue-as-new, `getVersion:…`). SPEC.md §12
-lists every difference in behaviour.
+The engine is new. It does not read data of 0.2.0, and code for 0.2.0 may need changes.
+[SPEC.md](SPEC.md) is the contract, and the README shows how to use it.
 
-### Before you upgrade
+It needs Beamtalk 0.10.0 and Erlang/OTP 28 or 29.
 
-- **v0.2.0 data is not read.** `connect:` refuses the directory and leaves it as it is. Let
-  your workflows finish on v0.2.0, then use a new directory.
-- **An id is used once.** `start:` raises for an id that has an execution, running or closed.
-  Ids are made of `A-Z a-z 0-9 . _ -`, at most 200 characters.
+- **Starting a workflow** takes its class, id and arguments: `client start: OrderWorkflow id: "order-1"
+  args: #(order)`. `taskQueue:` and `options:`, which were ignored, are gone.
+- **Workflows** go on after a crash or a restart of the node, without being asked. An event is on
+  disk (fsync) before the step it records counts.
+- **Activities** have retries, timeouts and heartbeats, and those of different workflows run at the
+  same time. When all places are taken, or the node has no room for another process, an activity
+  waits instead of failing.
+- **Timers, signals, conditions, queries and results** are waited for without polling, with a time
+  limit or `#infinity`.
+- **Child workflows** are never lost in a crash. What happens to them when their parent closes is an
+  option of each.
+- **Cancelling** lets a workflow run its cleanup. It is recorded as cancelled when that has ended.
+- **Continue-as-new** starts a workflow again with an empty history.
+- **Changed code** can be loaded while workflows run. Code that no longer fits a history suspends
+  the workflow, and so does a damaged history: repair the cause, then call `client resume: id`.
+  `ctx version:defaultVersion:maxVersion:` keeps old and new code apart.
+- **`ctx now` and `ctx random`** answer the same in a replay.
 - **One engine per data directory.** `connect:` raises if another one uses it.
-
-### What works now
-
-- Workflows go on after a crash or a restart of the node, without being asked.
-- Activities can take as long as they need, and those of different workflows run at the same
-  time. When all places are taken, an activity waits for one instead of failing.
-- Waiting for a result, a signal, a condition or a timer no longer polls, and `#infinity` is a
-  valid timeout.
-- An event is on disk (fsync) before the step it records counts.
-- Code that no longer fits a history suspends the workflow, and so does a damaged history.
-  Repair the cause, then call `client resume: id`.
-- Classes can be reloaded while workflows run.
-- New: activity heartbeats, `ctx now`, `ctx random`, `client resume:`, and
-  `POST /api/v1/workflows/:id/resume`.
-- A cancelled workflow runs its cleanup, and is recorded as cancelled when that has ended.
-- `ctx getVersion:…` answers 0 for a history from before the version point was added.
-
-### Changes in the API
-
-- `ExduraClient` is a value. `ExduraClient for: supervisor` makes one for an engine that runs
-  already.
-- Errors are `EventStoreError`, `WaitTimeoutError` and others with a `reason` to match on
-  (SPEC.md §10).
-- `getExecution:` raises for an unknown id, where it answered nil. It and `list:` answer
-  `ExecutionRecord`s. The reason of a failure is in `error`, no longer in `result`.
-  `suspended` has the reason of a suspension.
-- `signal:` and `cancel:` raise if the workflow is closed or suspended.
-- `client engine` is an `ExduraCore` and `client eventStore` a `HistoryStore`.
-  Use it to read histories (`readEvents: id fromSeq: 1`).
-- `client destroy` stops the engine and keeps the data directory, which v0.2.0 deleted.
-  Requests of that client then raise `{#engineNotRunning}`.
-- Event timestamps are milliseconds.
-- HTTP: an execution has the fields `workflowId`, `workflowType`, `status`, `result`, `error`,
-  `suspended`, `parentWorkflowId`, `startedAt` and `closedAt`, with times in milliseconds.
-  `runId` and `taskQueue` are gone, and the reason of a failure is in `error`, not in `result`.
-- HTTP: the cancel route answers `{"status": "cancelRequested"}`, where it said `"cancelled"`. The
-  workflow is cancelled when its cleanup has ended.
-- HTTP: `:id` and `:name` are percent-encoded.
-- HTTP: errors answered 400 or 404. They can be 409, 500 and 503 too; the README has the list.
-- HTTP: an unknown `?status=` is a 400, where it listed everything.
-- HTTP: `GET /api/v1/workflows` answers at most 100 workflows, where it listed all. If there are more,
-  the answer has `next`: send it as `?after=` for the next page. `?limit=` asks for 1 to 1000. The
-  README says what holds while workflows change.
-- `list:` takes `#limit` and `#after` too, and still answers all workflows without them. The order is
-  that of the ids, now without regard to case.
-- HTTP: a value that JSON has no form for, such as a tuple, is written as the text that it prints
-  as. It made the whole answer a 500.
-- HTTP: an unexpected error is a 500 with "internal error", and its message is in the log.
-- `ExduraWorker start:` keeps the `#workflows` that are given inside `#http`.
-- Removed: `WorkflowEngine`, `EventStore`, `WorkflowExecution`, `ActivityWorkerPool`,
-  `TimerManager`, the replay snapshots, and `setSupervisor:`, `setHttpServer:`,
-  `currentEngine` and `currentEventStore` of the client.
+- **An HTTP API** starts, lists, signals, queries, cancels and resumes workflows as JSON.

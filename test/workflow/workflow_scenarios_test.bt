@@ -20,8 +20,7 @@ typed TestCase subclass: WorkflowScenariosTest
 
   /// Run a workflow to its end, and answer its result.
   run: workflowClass :: Workflow class id: id :: String with: input :: Object -> Object =>
-    (self connected start: workflowClass id: id args: #(input) taskQueue: "default" options: #{}
-    ) result
+    (self connected start: workflowClass id: id args: #(input)) result
 
   typesOf: id :: String -> List(Symbol) =>
     (self connected eventStore readEvents: id fromSeq: 1) collect: [:e | e eventType]

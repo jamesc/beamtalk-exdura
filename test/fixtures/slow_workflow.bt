@@ -5,7 +5,7 @@
 ///
 /// ## Examples
 /// ```beamtalk
-/// engine startWorkflow: SlowWorkflow id: "wf-1" args: #(5000)
+/// client start: SlowWorkflow id: "wf-1" args: #(5000)
 /// ```
 Workflow subclass: SlowWorkflow
 

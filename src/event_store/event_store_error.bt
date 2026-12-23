@@ -17,7 +17,13 @@
 ///   or more.
 /// - `{#executionExists, existingId}`: the id already has an execution.
 /// - `{#suspended, workflowId}`: the execution was suspended before its start
-///   was acknowledged. It may or may not be in the history.
+///   was acknowledged. It may or may not be in the history. From `cancel:`, it
+///   names a child of the suspended execution that could not be started, so
+///   nothing was closed.
+/// - `{#processLimit, limit}`: the node has as many processes as it may have,
+///   so the execution was not started. Nothing was recorded.
+/// - `{#fileLimit, limit}`: the node could open no more files for a while, so
+///   the execution was not started. Nothing was recorded.
 /// - `{#unknownExecution, workflowId}`: there is no execution with that id.
 /// - `{#notRunning, workflowId}`: the execution is closed or suspended, so
 ///   the request was not recorded.
@@ -34,8 +40,9 @@
 /// - `{#queryStateNotAvailable, workflowId}`: the execution closed before the
 ///   engine started, or without running its code, so there is no query state
 ///   (SPEC.md §4.6).
-/// - `{#wrongFormat, dataDir, found}`: the directory was not written by
-///   v0.3.0. `found` is the value in `FORMAT`, or nil if there is none.
+/// - `{#wrongFormat, dataDir, found}`: the data directory is of another
+///   format, which `found` is, or it has no `FORMAT` file and is not empty. Then `found`
+///   is nil.
 /// - `{#directoryInUse, dataDir, holder}`: another engine uses the data
 ///   directory. `holder` is a text that says which, or nil if it did not answer.
 /// - `{#eventTooLarge, bytes}`: an event does not fit in a frame.

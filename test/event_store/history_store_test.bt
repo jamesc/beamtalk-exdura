@@ -115,7 +115,7 @@ typed TestCase subclass: HistoryStoreTest
     self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
     whole := self bytesOf: "wf-1.etf"
     header := FileIdentity headerSize
-    #(0, header, header + 1, header + 12, whole size - 1) do: [:length :: Integer |
+    #(header, header + 1, header + 12, whole size - 1) do: [:length :: Integer |
       cut := whole part: 0 size: length
       (File writeBinary: (self pathOf: "wf-2.etf") contents: cut) unwrap
       self deny: (self.store hasHistory: "wf-2")
@@ -166,29 +166,25 @@ typed TestCase subclass: HistoryStoreTest
     (File writeBinary: "{self.dir}/FORMAT" contents: <<255:8, 0:8>>) unwrap
     self refuses: "<<FF 00>>"
 
-  // It kept a history as bare ETF terms, and a record for each execution.
-  testADirectoryV020WroteIsRefused -> Nil =>
-    self.dir := ScratchStore freshDirectory: "history-store-v2"
-    event := #{
-      #eventId => 1,
-      #eventType => #WorkflowStarted,
-      #timestamp => 1700000000001,
-      #payload => #{#workflowId => "wf-1", #workflowType => "OrderWorkflow", #args => #()}
-    }
-    execution := #{#workflowId => "wf-1", #workflowType => "OrderWorkflow", #status => #completed}
-    #({"events", event}, {"executions", execution}) do: [:each |
-      {folder, term} := each
-      (File mkdirAll: "{self.dir}/{folder}") unwrap
-      (File writeBinary: "{self.dir}/{folder}/wf-1.etf" contents: (Binary serialize: term)) unwrap
+  // Whatever it is, the engine did not make it, so it stays as it is.
+  testADirectoryWithOtherFilesIsRefused -> Nil =>
+    places := #({"", "notes.txt"}, {"/executions", "wf-1.etf"}, {"/events", "wf-1.etf"})
+    places ++ #({"/events/staging", "wf-1.etf.7.new"}) do: [:place |
+      {folder, name} := place
+      self.dir := ScratchStore freshDirectory: "history-store-other"
+      path := "{self.dir}{folder}/{name}"
+      (File mkdirAll: "{self.dir}{folder}") unwrap
+      (File writeAll: path contents: "x") unwrap
+      self refuses: nil
+      self deny: (File exists: "{self.dir}/FORMAT")
     ]
-    self refuses: nil
-    // Either kind of file is enough.
-    (File deleteAll: "{self.dir}/events") unwrap
-    self refuses: nil
 
-  testAnEmptyV020DirectoryIsAccepted -> Nil =>
-    self.dir := ScratchStore freshDirectory: "history-store-empty"
-    (File mkdirAll: "{self.dir}/events") unwrap
+  // As after a crash in the first start of an engine.
+  testADirectoryThatWasNotFinishedIsAccepted -> Nil =>
+    self.dir := ScratchStore freshDirectory: "history-store-unfinished"
+    #("lock", "events/staging") do: [:name | (File mkdirAll: "{self.dir}/{name}") unwrap]
+    (File writeAll: "{self.dir}/lock/1" contents: "") unwrap
+    (File writeAll: "{self.dir}/FORMAT.tmp" contents: "exd") unwrap
     HistoryStore openAt: self.dir
     self assert: (File readAll: "{self.dir}/FORMAT") unwrap equals: "exdura-3"
 
@@ -198,16 +194,51 @@ typed TestCase subclass: HistoryStoreTest
     continued := ScratchStore event: #WorkflowContinuedAsNew payload: #{#args => #()}
     self.store append: "wf-1" after: 2 events: #(continued)
     next := self.store startNextRun: "wf-1" events: #(ScratchStore started: "wf-1")
-    self assert: (next collect: [:e | e eventId]) equals: #(1)
-    self assert: (self.store read: "wf-1") equals: next
-    self assert: (File listDirectory: "{self.dir}/events") unwrap equals: #("wf-1.etf")
+    self
+      assert: (next collect: [:e | e eventId])
+      equals: #(1)
+    self
+      assert: (self.store read: "wf-1")
+      equals: next
+    self
+      assert: (File listDirectory: "{self.dir}/events") unwrap sort
+      equals: #("staging", "wf-1.etf")
+    self
+      assert: (File listDirectory: "{self.dir}/events/staging") unwrap
+      equals: #()
     more := self.store append: "wf-1" after: 1 events: #(self fired: 1)
     self assert: (self.store read: "wf-1") equals: next ++ more
 
+  // A copy of a directory can leave out an empty one.
+  testAMissingStagingDirectoryIsMadeWhenTheStoreIsOpened -> Nil =>
+    self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+    (File deleteAll: (self pathOf: "staging")) unwrap
+    store := HistoryStore openAt: self.dir
+    self assert: (store takeOver: "wf-1") size equals: 1
+
+  // A file can only be renamed within one file system.
+  testTheEventsCanBeOnAnotherFileSystem -> Nil =>
+    (File isDirectory: "/dev/shm") ifFalse: [^self skip: "needs /dev/shm"]
+    other := "/dev/shm/exdura-test-{System uniqueId}"
+    dir := ScratchStore freshDirectory: "history-store-link"
+    [
+      (File mkdirAll: other) unwrap
+      (File mkdirAll: dir) unwrap
+      ((Erlang file) make_symlink: other with: "{dir}/events") unwrap
+      store := HistoryStore openAt: dir
+      store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
+      self assert: (store takeOver: "wf-1") size equals: 1
+      self assert: (File listDirectory: other) unwrap sort equals: #("staging", "wf-1.etf")
+    ]
+      ensure: [
+        File deleteAll: other
+        File deleteAll: dir
+      ]
+
   testAnUnfinishedSwapLeavesTheOldRun -> Nil =>
     stored := self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
-    (File writeAll: (self pathOf: "wf-1.etf.7.new") contents: "half") unwrap
-    (File writeAll: (self pathOf: "wf-2.cancelled.8.new") contents: "half") unwrap
+    (File writeAll: (self pathOf: "staging/wf-1.etf.7.new") contents: "half") unwrap
+    (File writeAll: (self pathOf: "staging/wf-2.cancelled.8.new") contents: "half") unwrap
     self assert: (self.store read: "wf-1") equals: stored
     self assert: self.store deleteLeftovers sort equals: #("wf-1.etf.7.new", "wf-2.cancelled.8.new")
     self assert: self.store deleteLeftovers isEmpty

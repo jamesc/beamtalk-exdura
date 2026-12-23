@@ -21,7 +21,9 @@ typed TestCase subclass: WorkflowIdPropertyTest
     (File isDirectory: self.dir) ifTrue: [(File deleteAll: self.dir) unwrap]
     ScratchStore openIn: self.dir
 
-  names -> List(String) => (File listDirectory: "{self.dir}/events") unwrap sort
+  names -> List(String) =>
+    events := (File listDirectory: "{self.dir}/events") unwrap reject: [:name | name =:= "staging"]
+    events ++ (File listDirectory: "{self.dir}/events/staging") unwrap |> sort
 
   /// The rule for a caller's id, stated without the engine's pattern.
   isAllowed: id :: String -> Boolean =>
@@ -44,8 +46,9 @@ typed TestCase subclass: WorkflowIdPropertyTest
     (File writeBinary: history contents: <<whole/binary, 0:8>>) unwrap
     store takeOver: id
     store markCancelled: (ExecutionRecord new: #{#workflowId => id})
-    #("etf", "etf.torn", "cancelled")
-      do: [:kind | (File writeAll: "{self.dir}/events/{id}.{kind}.7.new" contents: "x") unwrap]
+    #("etf", "etf.torn", "cancelled") do: [:kind |
+      (File writeAll: "{self.dir}/events/staging/{id}.{kind}.7.new" contents: "x") unwrap
+    ]
     self names reject: [:name | before includes: name]
 
   testTwoIdsNeverShareAFile -> Nil =>

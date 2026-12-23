@@ -3,17 +3,17 @@
 
 /// What the `ExecutionRegistry` knows about one execution.
 ///
-/// `process` is nil unless the execution is running. `starter` is the caller
-/// of `start:id:args:` until `WorkflowStarted` is stored. `canceller` is the
-/// caller of `cancelSuspended:` until the execution has closed. `crashes` are the
-/// monotonic times, in milliseconds, of the process's recent crashes. `ended`
-/// is the process that last closed or suspended the execution. `waiters` are
-/// parked until the execution closes. `queries` is the query state it closed
-/// with, or nil if it is open, closed before the engine started, or closed
-/// without running its code. `cancelAccepted` is whether a process has accepted
-/// a cancel request during a replay that has not come to its end yet.
-/// `parentCancelled` is nil until the execution's parent run closes, and then
-/// whether that run was cancelled.
+/// `process` is nil unless the execution is running. `starter` is the caller of `start:id:args:`
+/// until `WorkflowStarted` is stored. `canceller` is the caller of `cancelSuspended:` until the
+/// execution has closed. `crashes` are the monotonic times, in milliseconds, of the process's
+/// recent crashes. `crashReason` is why the process is about to crash, if it has said so. It is nil
+/// again once the next one is admitted. `ended` is the process that last closed or suspended the
+/// execution. `waiters` are parked until the execution closes. `queries` is the query state it
+/// closed with, or nil if it is open, closed before the engine started, or closed without running
+/// its code. `cancelAccepted` is whether a process has accepted a cancel request during a replay
+/// that has not come to its end yet. `parentCancelled` is nil until the execution's parent run
+/// closes, and then whether that run was cancelled. `awaited` has the ids of the children whose
+/// first event must be stored before the execution's process may close the run.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -26,7 +26,9 @@ typed Value subclass: RegistryEntry
   field: canceller :: ReplyTo | Nil = nil
   field: cancelAccepted :: Boolean = false
   field: crashes :: List(Integer) = #()
+  field: crashReason :: String | Nil = nil
   field: ended :: ExecutionProcess | Nil = nil
   field: waiters :: List(ResultWaiter) = #()
   field: queries :: QueryState | Nil = nil
   field: parentCancelled :: Boolean | Nil = nil
+  field: awaited :: Set(String) = Set new

@@ -40,9 +40,11 @@ type ExecutionFilter = #{
 /// ```
 typed Server subclass: ExecutionRegistry
   state: store :: HistoryStore
-  // The names of the registry itself, the pool and the supervisor.
+  // The names of the registry itself, the pool, and the supervisors of the
+  // activity tasks and of the executions.
   state: registry :: Symbol
   state: pool :: Symbol
+  state: tasks :: Symbol
   state: executions :: Symbol
   state: heartbeatWriteInterval :: Integer = 5000
   // Keyed by `WorkflowId caseKey:`, because ids are unique regardless of case.
@@ -77,6 +79,7 @@ typed Server subclass: ExecutionRegistry
   ///
   ///   self continueWith: #recover
   recover -> Nil =>
+    FileLimit loadCode
     self.store deleteLeftovers
     self.store workflowIds do: [:id |
       (self recoverRecord: id) match: [
@@ -87,6 +90,7 @@ typed Server subclass: ExecutionRegistry
     ]
     open := self.entries values collect: [:entry | entry record]
       |> select: [:record | record isClosed not and: [record suspended isNil]]
+    FileLimit check: open size
     open do: [:record | self launchOrSuspend: record]
     open isEmpty ifFalse: [
       Logger info: "exdura: resumed {open size} workflows" metadata: #{#count => open size}
@@ -131,8 +135,8 @@ typed Server subclass: ExecutionRegistry
   /// stable storage.
   ///
   /// Raises an `EventStoreError` if the id is not allowed or already has an
-  /// execution, running or closed (SPEC.md §4.7, §8), or if the history
-  /// cannot be written.
+  /// execution, running or closed (SPEC.md §4.7, §8), if the node has no room
+  /// for another process, or if the history cannot be written.
   ///
   ///   registry start: OrderWorkflow id: "order-123" args: #(order)
   start: workflowClass :: Workflow class id: workflowId :: String args: args :: List -> String =>
@@ -154,12 +158,7 @@ typed Server subclass: ExecutionRegistry
     self.entries := self.entries at: key put: ((self entryFor: record) withStarter: starter)
     (self launch: record) match: [
       Result ok: _ -> nil;
-      Result error: e -> [
-        waiters := (self.entries at: key) waiters
-        self.entries := self.entries removeKey: key
-        starter replyError: e
-        waiters do: [:waiter | waiter caller replyError: e]
-      ] value
+      Result error: e -> self forget: key because: (self notStarted: workflowId because: e)
     ]
     workflowId
 
@@ -178,6 +177,29 @@ typed Server subclass: ExecutionRegistry
       self launchOrSuspend: record
     ]
     (self.entries at: key) record
+
+  /// The process of `parentId` is about to close its run, and these are the
+  /// records of its children, as for `startChild:`. A run closes only once each
+  /// child that it recorded has its first event stored, or a crash could lose the
+  /// child (SPEC.md §4.7).
+  ///
+  /// A child without an execution is started, and so is one that was suspended
+  /// before its first event was stored. Answers `#begun` if none is left to wait
+  /// for. After `#waiting`, the process is sent `childrenBegun`, or
+  /// `childNotBegun:because:` if one cannot start. This never waits, so a child
+  /// can ask for whatever it needs to begin.
+  ///
+  /// It does not raise for a child that cannot start, because an error would
+  /// undo that the others are entered here.
+  ///
+  ///   registry beginChildren: records of: "order-123"   // => #waiting
+  beginChildren: records :: List(ExecutionRecord) of: parentId :: String -> Symbol | Tuple =>
+    waiting := records reject: [:record | self hasBegunNow: record]
+    ids := waiting collect: [:record | record workflowId]
+    failed := ids detect: [:id | (self entryOf: id) record suspended notNil] ifNone: [nil]
+    failed isNil ifFalse: [^{#notBegun, failed, (self entryOf: failed) record suspended}]
+    self awaitChildren: ids asSet of: parentId
+    ids isEmpty ifTrue: [#begun] ifFalse: [#waiting]
 
   /// Whether the parent run of a child was cancelled, or nil if it has not
   /// closed (SPEC.md §4.7). It is also nil if there is no such parent.
@@ -283,10 +305,10 @@ typed Server subclass: ExecutionRegistry
   hasEnded: workflowId :: String process: process :: ExecutionProcess -> Boolean =>
     (self entryOf: workflowId) ended =:= process
 
-  /// The record of an execution once it is closed, which answers the caller
-  /// only then. A suspended execution is not closed. Raises a
-  /// `WaitTimeoutError` if `timeout`, milliseconds or `#infinity`, passes
-  /// first, and an `EventStoreError` if there is no such execution.
+  /// The record of an execution once it is closed, which answers the caller only then. A suspended
+  /// execution is not closed. Raises a `WaitTimeoutError` if `timeout`, milliseconds or
+  /// `#infinity`, passes first, which says so if the execution is suspended then, and an
+  /// `EventStoreError` if there is no such execution.
   ///
   /// Call it without a time limit, as `ExduraCore resultOf:timeout:` does.
   ///
@@ -376,12 +398,30 @@ typed Server subclass: ExecutionRegistry
     crashed := died and: [lost not]
     crashes := crashed ifTrue: [recent addFirst: now] ifFalse: [recent]
     admitted := crashes size < self class crashLimit
-    self.entries := self.entries at: key put: (entry withCrashes: crashes |> withProcess: process)
+    self.entries := self.entries
+      at: key
+      put: (entry withCrashes: crashes |> withCrashReason: nil |> withProcess: process)
     admitted ifFalse: [
-      self suspended: workflowId reason: "Its process crashed {crashes size} times within a minute"
+      why := entry crashReason ifNil: [""] ifNotNil: [:reason | ". The last crash: {reason}"]
+      self
+        suspended: workflowId
+        reason: "Its process crashed {crashes size} times within a minute{why}"
       ^#refused
     ]
     (died or: [entry ended notNil]) ifTrue: [#again] ifFalse: [#first]
+
+  /// An execution's process is about to crash. If that is the crash that
+  /// suspends the execution, its record has `reason`.
+  ///
+  ///   registry crashing: "order-123" reason: "its body died: killed" process: self
+  crashing: workflowId :: String
+      reason: reason :: String
+      process: process :: ExecutionProcess -> Nil =>
+    key := WorkflowId caseKey: workflowId
+    entry := self.entries at: key ifAbsent: [^nil]
+    entry process =:= process
+      ifTrue: [self.entries := self.entries at: key put: (entry withCrashReason: reason)]
+    nil
 
   /// An execution's record changed. Sent with `!`, after the change is
   /// stored.
@@ -399,11 +439,29 @@ typed Server subclass: ExecutionRegistry
         ifTrue: [updated withEnded: entry process |> withProcess: nil]
         ifFalse: [updated]
       )
+    self childBegun: record
     record isClosed ifTrue: [
       self answerWaiters: key
       self answerCanceller: key
       self tellParent: record
     ]
+    nil
+
+  /// An execution's process stops without having recorded anything, because of
+  /// `problem`. The caller of `start:id:args:` gets that, and the id is free. If
+  /// nobody waits for the start any more, as after `resume:`, the execution is
+  /// suspended. Sent with `!`.
+  ///
+  ///   registry notStarted: "order-123" because: e process: self!
+  notStarted: workflowId :: String
+      because: problem :: Error
+      process: process :: ExecutionProcess -> Nil =>
+    key := WorkflowId caseKey: workflowId
+    entry := self.entries at: key ifAbsent: [^nil]
+    entry process =:= process ifFalse: [^nil]
+    entry starter isNil
+      ifTrue: [self suspended: workflowId reason: problem message]
+      ifFalse: [self forget: key because: problem]
     nil
 
   /// An execution was closed by a `.cancelled` marker. Sent with `!`, after the
@@ -548,7 +606,7 @@ typed Server subclass: ExecutionRegistry
     ]
     self.entries := self.entries
       at: key
-      put: (entry withRecord: (entry record withSuspended: reason)
+      put: (entry withRecord: (entry record withSuspended: reason |> withDelayed: nil)
         |> withStarter: nil
         |> withCanceller: nil
         |> withEnded: entry process
@@ -556,10 +614,69 @@ typed Server subclass: ExecutionRegistry
         |> withCrashes: #()
         |> withCancelAccepted: false
       )
+    self childNotBegun: (self.entries at: key) record
     entry cancelAccepted ifTrue: [self closeAccepted: key]
     nil
 
   // --- Private ---
+
+  /// Start the child if it has not begun, and answer whether it has.
+  hasBegunNow: record :: ExecutionRecord -> Boolean =>
+    known := self startChild: record
+    (self hasBegun: known) ifTrue: [^true]
+    // Whatever kept its first event from being stored may be over.
+    known suspended isNil ifFalse: [
+      again := known withSuspended: nil
+      key := WorkflowId caseKey: known workflowId
+      self.entries := self.entries at: key put: ((self.entries at: key) withRecord: again)
+      self launchOrSuspend: again
+    ]
+    false
+
+  /// Whether an execution has its first event stored. A history that is damaged
+  /// from its first event on has no start in the record, but it is there.
+  hasBegun: record :: ExecutionRecord -> Boolean =>
+    (record startedAt notNil or: [record isClosed]) ifTrue: [^true]
+    record suspended isNil ifTrue: [^false]
+    (Result tryDo: [self.store read: record workflowId]) match: [
+      Result error: e -> e match: [
+        problem :: EventStoreError -> problem reason match: [
+          {#damaged, _, _} -> true;
+          _ -> false
+        ];
+        _ -> false
+      ];
+      _ -> false
+    ]
+
+  awaitChildren: childIds :: Set(String) of: parentId :: String -> Nil =>
+    key := WorkflowId caseKey: parentId
+    self.entries := self.entries at: key put: ((self.entries at: key) withAwaited: childIds)
+    nil
+
+  /// The entry of the parent that waits for this child to begin, or nil.
+  parentAwaiting: record :: ExecutionRecord -> RegistryEntry | Nil =>
+    parentId := record parentWorkflowId ifNil: [^nil]
+    entry := self.entries at: (WorkflowId caseKey: parentId) ifAbsent: [^nil]
+    (entry awaited includes: record workflowId) ifTrue: [entry] ifFalse: [nil]
+
+  childBegun: record :: ExecutionRecord -> Nil =>
+    entry := (self parentAwaiting: record) ifNil: [^nil]
+    (self hasBegun: record) ifFalse: [^nil]
+    left := entry awaited remove: record workflowId
+    self awaitChildren: left of: entry record workflowId
+    left isEmpty ifTrue: [entry process ifNotNil: [:parent | parent childrenBegun!]]
+    nil
+
+  /// A child was suspended. If that was before its first event was stored, its
+  /// parent cannot close.
+  childNotBegun: record :: ExecutionRecord -> Nil =>
+    entry := (self parentAwaiting: record) ifNil: [^nil]
+    (self hasBegun: record) ifTrue: [^self childBegun: record]
+    self awaitChildren: Set new of: entry record workflowId
+    reason := record suspended ifNil: [""]
+    entry process ifNotNil: [:parent | parent childNotBegun: record workflowId because: reason!]
+    nil
 
   /// Close a suspended execution whose cancel request was accepted before. If
   /// the engine is stopping, the execution stays suspended: nobody waits for an
@@ -580,6 +697,16 @@ typed Server subclass: ExecutionRegistry
       ifTrue: [self.entries := self.entries at: key put: (entry withCancelAccepted: accepted)]
     nil
 
+  /// Drop an execution of which nothing is recorded, and tell all who wait for
+  /// it why.
+  forget: key :: String because: problem :: Error -> Nil =>
+    entry := self.entries at: key
+    self.entries := self.entries removeKey: key
+    self.losses := self.losses removeKey: key
+    entry starter ifNotNil: [:starter | starter replyError: problem]
+    entry waiters do: [:waiter | waiter caller replyError: problem]
+    nil
+
   /// Start a process that closes a suspended execution without a replay.
   /// `entry` is the one to keep for it.
   closeSuspended: entry :: RegistryEntry -> Nil =>
@@ -590,7 +717,7 @@ typed Server subclass: ExecutionRegistry
       put: (entry withRecord: record)
     (self launch: record cancelling: record) match: [
       Result ok: _ -> nil;
-      Result error: e -> self suspended: workflowId reason: e message
+      Result error: e -> self cannotStart: workflowId because: e
     ]
 
   /// Start the process of an execution that is entered here. It is known at
@@ -624,6 +751,7 @@ typed Server subclass: ExecutionRegistry
       #store => self.store,
       #registry => self.registry,
       #pool => self.pool,
+      #tasks => self.tasks,
       #heartbeatWriteInterval => self.heartbeatWriteInterval
     }
     // If the supervisor dies meanwhile, this raises.
@@ -642,8 +770,28 @@ typed Server subclass: ExecutionRegistry
   launchOrSuspend: record :: ExecutionRecord -> Nil =>
     (self launch: record) match: [
       Result ok: _ -> nil;
-      Result error: e -> self suspended: record workflowId reason: e message
+      Result error: e -> self cannotStart: record workflowId because: e
     ]
+
+  /// The error of `start:id:args:` if the execution's process could not be
+  /// started.
+  ///
+  /// It is certain that nothing was recorded, and the id is still free. Only a
+  /// process that has started writes a history, and the supervisor does not try
+  /// again to start one that failed.
+  notStarted: workflowId :: String because: problem :: Error -> Error =>
+    (ProcessLimit isCauseOf: problem) ifFalse: [^problem]
+    self errorFrom: [
+      EventStoreError
+        signal: "Workflow {workflowId} was not started: {ProcessLimit causeOf: problem}"
+        reason: {#processLimit, ProcessLimit size}
+    ]
+
+  /// Suspend an execution on disk whose process could not be started.
+  cannotStart: workflowId :: String because: problem :: Error -> Nil =>
+    self
+      suspended: workflowId
+      reason: "Its process could not be started: {ProcessLimit causeOf: problem}"
 
   logSuspended: record :: ExecutionRecord reason: reason :: String -> Nil =>
     Logger
@@ -704,10 +852,18 @@ typed Server subclass: ExecutionRegistry
     self.entries := self.entries
       at: key
       put: (entry withWaiters: (entry waiters reject: [:each | each token =:= token]))
-    waiter caller replyError: (self
-      errorFrom: [WaitTimeoutError signal: "Timed out waiting for workflow {workflowId} to close"]
-    )
+    waiter caller replyError: (self errorFrom: [self timedOut: entry record])
     nil
+
+  /// Raise the error of a caller that has waited too long for this execution.
+  timedOut: record :: ExecutionRecord -> Never =>
+    message := "Timed out waiting for workflow {record workflowId} to close"
+    why := record suspended
+      ifNil: [WaitTimeoutError signal: message]
+      ifNotNil: [:reason :: String | reason]
+    WaitTimeoutError
+      signal: "{message}. It is suspended: {why}"
+      reason: {#suspended, record workflowId, why}
 
   requireLimit: limit :: Object -> Nil =>
     ((limit isKindOf: Integer) and: [limit >= 1]) ifFalse: [

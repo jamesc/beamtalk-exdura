@@ -9,6 +9,9 @@
 /// - A signal that was acknowledged is in the history once, and in order. One
 ///   whose outcome is unknown is there at most once, and any other never.
 /// - An execution whose cancel request was acknowledged ends cancelled.
+/// - No run of an activity begins after its execution has closed, or while an
+///   earlier run of it is at work.
+/// - Every child that a history says was started has a history of its own.
 /// - A replay of each history ends in the same way, adds nothing else and runs no
 ///   activity.
 /// - Another start of the engine changes no history and no record.
@@ -170,6 +173,7 @@ typed Value subclass: ProgramRun
       {#full, n :: Integer} -> self fillDiskOf: (self idAt: n) for: ms;
       {#killPart, part :: String} -> [
         self notes at: #engineFault put: true
+        self notes at: {#killed, part} put: true
         (self pidOf: part) ifNotNil: [:pid | pid kill]
       ] value;
       {#killEngine} -> [
@@ -221,7 +225,7 @@ typed Value subclass: ProgramRun
     requests :: List(Tuple) := self notes at: #requests ifAbsent: [#()]
     requests
 
-  has: fault :: Symbol -> Boolean => self notes includesKey: fault
+  has: fault :: Object -> Boolean => self notes includesKey: fault
 
   /// What §10 allows, given what has happened so far.
   checkRefusal: outcome :: Tuple of: kind :: Symbol to: id :: String -> Boolean =>
@@ -424,6 +428,7 @@ typed Value subclass: ProgramRun
     records do: [:record |
       histories := histories at: record workflowId put: (self store read: record workflowId)
     ]
+    self checkChildrenIn: histories
     starts := self starts
     whole := records select: [:record |
       events :: List(ExduraEvent) := histories at: record workflowId
@@ -439,11 +444,82 @@ typed Value subclass: ProgramRun
       (self store read: id) =:= events
         ifFalse: [self wrong: "The history of {id} has changed: {self store read: id}"]
     ]
-    self starts =:= starts ifFalse: [self wrong: "An activity ran again after the end"]
+    self checkNoRunAfter: records in: histories
+    self checkNoRunBeside: histories
+    late := self starts reject: [:start | starts includes: start]
+    late isEmpty ifFalse: [
+      self wrong: "An activity ran again after the end: {late collect: [:start | {start, self notes at: start}]}; {self shownAll: histories}"
+    ]
     true
 
+  checkChildrenIn: histories :: Dictionary -> Boolean =>
+    histories keysAndValuesDo: [:id :: String :events :: List(ExduraEvent) |
+      events do: [:event |
+        childId := event payload at: #childWorkflowId ifAbsent: [nil]
+        (childId isNil or: [histories includesKey: childId])
+          ifFalse: [self wrong: "The child {childId} of {id} was lost; {self shownAll: histories}"]
+      ]
+    ]
+    true
+
+  /// Compare the time of each run with that of the closing event. A run whose
+  /// execution has continued as new since is left out, as its history is gone.
+  checkNoRunAfter: records :: List(ExecutionRecord) in: histories :: Dictionary -> Boolean =>
+    ends := #{}
+    records do: [:record |
+      script :: Dictionary := record args first
+      name :: String := script at: #name
+      events :: List(ExduraEvent) := histories at: record workflowId
+      ends := ends at: name put: events last timestamp
+    ]
+    self starts do: [:start :: Tuple |
+      {_, key :: String, _} := start
+      at :: Integer := self notes at: start
+      // The key of a step is the name of its script and a number.
+      parts := key split: "/"
+      name := (parts take: parts size - 1) join: "/"
+      end :: Integer := ends at: name ifAbsent: [at]
+      at > end ifTrue: [
+        self wrong: "{start} began at {at}, after its execution closed at {end}; {self shownAll: histories}"
+      ]
+    ]
+    true
+
+  /// No two runs of a step were at work at once. SPEC.md §7 has two exceptions:
+  /// two parts of the engine are killed at almost the same moment.
+  checkNoRunBeside: histories :: Dictionary -> Boolean =>
+    pairs := #({"Tasks", "Pool"}, {"Registry", "Executions"})
+    excused := pairs anySatisfy: [:pair |
+      {one, other} := pair
+      (self has: {#killed, one}) and: [self has: {#killed, other}]
+    ]
+    excused ifTrue: [^true]
+    beside := self notes keys select: [:key :: Object |
+      key match: [
+        {#beside, _, _} -> true;
+        _ -> false
+      ]
+    ]
+    beside isEmpty ifFalse: [
+      self wrong: "{beside printString} began beside an earlier run; {self shownAll: histories}"
+    ]
+    true
+
+  /// Every history, the requests and all runs, with their times.
+  shownAll: histories :: Dictionary -> String =>
+    shown := #()
+    histories keysAndValuesDo: [:id :: String :events :: List(ExduraEvent) |
+      shown := shown add: {
+        id,
+        events collect: [:event | {event timestamp, event eventId, event eventType, event payload}]
+      }
+    ]
+    runs := self starts collect: [:start | {self notes at: start, start}]
+    faults := #(#engineFault, #processFault, #reloaded) select: [:fault | self has: fault]
+    "histories {shown printString}; runs {runs printString}; requests {self requests printString}; faults {faults printString}"
+
   /// The runs of all activities so far.
-  starts -> List =>
+  starts -> List(Tuple) =>
     (self notes keys select: [:key :: Object |
       key match: [
         {#start, _, _} -> true;

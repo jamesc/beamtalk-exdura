@@ -5,7 +5,7 @@
 ///
 /// ## Examples
 /// ```beamtalk
-/// engine startWorkflow: SleepWorkflow id: "wf-1" args: #("hello")
+/// client start: SleepWorkflow id: "wf-1" args: #("hello")
 /// ```
 Workflow subclass: SleepWorkflow
 

@@ -31,7 +31,7 @@ typed TestCase subclass: ExduraClientTest
   start: workflowClass :: Workflow class
       id: workflowId :: String
       args: args :: List -> WorkflowHandle =>
-    self connected start: workflowClass id: workflowId args: args taskQueue: "default" options: #{}
+    self connected start: workflowClass id: workflowId args: args
 
   run: id :: String steps: steps :: List -> WorkflowHandle =>
     self start: ScriptedWorkflow id: id args: #(#{#table => self.table, #steps => steps})
@@ -54,8 +54,8 @@ typed TestCase subclass: ExduraClientTest
     // The first engine is not disturbed.
     self assert: (self start: PassthroughWorkflow id: "wf-1" args: #(1)) result equals: 1
 
-  testConnectRefusesDataOfTheOldVersion -> Nil =>
-    dir := ScratchStore freshDirectory: "exdura-client-old"
+  testConnectRefusesADirectoryOfSomethingElse -> Nil =>
+    dir := ScratchStore freshDirectory: "exdura-client-other"
     DurableFile makeDirectory: "{dir}/executions"
     (File writeAll: "{dir}/executions/wf-1.etf" contents: "old") unwrap
     self
@@ -78,7 +78,7 @@ typed TestCase subclass: ExduraClientTest
     other := ExduraClient connect: #{#dataDir => (ScratchStore freshDirectory: "exdura-client-2")}
     [
       self start: PassthroughWorkflow id: "wf-1" args: #("one")
-      other start: PassthroughWorkflow id: "wf-1" args: #("two") taskQueue: "default" options: #{}
+      other start: PassthroughWorkflow id: "wf-1" args: #("two")
       self assert: (WorkflowHandle for: "wf-1" client: self connected) result equals: "one"
       self assert: (WorkflowHandle for: "wf-1" client: other) result equals: "two"
     ] ensure: [other destroy]

@@ -1,0 +1,11 @@
+# Copyright 2026 exdura authors
+# SPDX-License-Identifier: Apache-2.0
+
+# The load test. See run.sh.
+[package]
+name = "exdura_bench"
+version = "0.1.0"
+min-beamtalk = "0.10.0"
+
+[dependencies]
+exdura = { path = ".." }

@@ -14,31 +14,40 @@ Workflows are ordinary sequential code. The engine handles persistence, retries,
   `withAll:` and `asList` there.
 - **Erlang/OTP 28 or 29.** CI runs the tests on both.
 
+Until 0.3.0 is released, add exdura to a project from this repository:
+
+```bash
+beamtalk deps add exdura --git https://github.com/jamesc/beamtalk-exdura --branch main
+```
+
 ## Example
 
-Define a workflow and its activities:
+Define a workflow and its activities. Each class is a file of its own. This is
+`src/order_activities.bt`:
 
 ```beamtalk
 /// Activities are stateless — class methods that do real work.
 Activity subclass: OrderActivities
 
   // The arguments arrive as a list, here with the order in it.
-  class reserveInventory: args =>
+  class reserveInventory: args :: List(Dictionary) -> Dictionary =>
     order := args first
     // Call external inventory service...
     #{#status => "reserved", #itemId => (order at: #itemId)}
 
-  class chargePayment: args =>
+  class chargePayment: args :: List(Dictionary) -> Dictionary =>
     order := args first
     // Call payment gateway...
     #{#status => "charged", #amount => (order at: #amount)}
 ```
 
+And this is `src/order_workflow.bt`:
+
 ```beamtalk
 /// Workflows are sequential code. The engine makes them durable.
 Workflow subclass: OrderWorkflow
 
-  class run: order ctx: ctx =>
+  class run: order :: Object ctx: ctx :: WorkflowContext -> Dictionary =>
     // Each activity is recorded — on crash, replay skips completed steps
     inventory := ctx
       runActivity: OrderActivities
@@ -53,25 +62,26 @@ Workflow subclass: OrderWorkflow
     #{#inventory => inventory, #payment => payment}
 ```
 
-Start the engine and run a workflow:
+Start the engine and run a workflow, for example in `beamtalk repl`:
 
 ```beamtalk
 // Boot the supervision tree
 client := ExduraClient connect: #{}
 
 // Start a workflow
-handle := client
-  start: OrderWorkflow
-  id: "order-123"
-  args: #(#{#itemId => "SKU-42", #amount => 2999})
-  taskQueue: "default"
-  options: #{}
+order := #{#itemId => "SKU-42", #amount => 2999}
+handle := client start: OrderWorkflow id: "order-123" args: #(order)
 
 // Block until the workflow completes (5 second timeout)
 result := handle result: 5000
 // => #{#inventory => #{#status => "reserved", ...},
 //     #payment => #{#status => "charged", ...}}
 ```
+
+`handle result` without a time limit waits until the workflow ends, also while it is suspended, as
+after a code change that does not fit its history. So give a time limit in a service. The
+`WaitTimeoutError` says if the workflow is suspended and why, and `client list: #{}` shows it in
+`suspended`.
 
 `client destroy` stops the engine and keeps the data directory. The next `connect:` on that
 directory goes on with the workflows that have not ended.
@@ -89,12 +99,21 @@ The full event history is persisted automatically:
 
 If the process crashes after step 3, the engine replays events 1-3 (skipping the completed activity) and resumes live execution from step 4.
 
+A replay runs the workflow's code again, so that code must take the same steps each time:
+
+- Do I/O in activities, and take the time and random numbers from `ctx now` and `ctx random`.
+- Sort the keys of a Dictionary before you go through it: `order keys sort do: [:key | ...]`. Its
+  own order can be another one after a restart of the node, and an activity would then be given
+  the recorded result of another key.
+
 ## Features
 
 - **Durable execution** — workflows survive crashes via event-sourced replay
 - **Activity retry** — exponential backoff with configurable retry policies
 - **Activity pool** — activities run in processes of their own, 10 at once unless you set
-  `#maxConcurrentActivities`; the others wait for a place
+  `#maxConcurrentActivities`; the others wait for a place. If the node has as many processes as it
+  may have (`erl +P`), an activity waits until it can start, which does not count as an attempt. The
+  workflow's record, also over HTTP, says why in `delayed`
 - **Signals** — send data to running workflows; a signal sent before the workflow waits is kept
 - **Queries** — read workflow state without affecting execution
 - **Timers** — durable sleep that reconstructs remaining time on replay
@@ -105,6 +124,32 @@ If the process crashes after step 3, the engine replays events 1-3 (skipping the
 - **File persistence** — each event is on disk before the step it records counts, and workflows
   go on after a node restart
 - **HTTP API** — start, look at, signal, query, cancel and resume workflows as JSON
+
+## What one node can do
+
+Measured on 2026-12-22 and 23 on a virtual machine with 4 CPUs and a very fast disk. A slower disk makes
+each step slower.
+
+- **Throughput:** about 500 to 600 workflows with five activities each per second, or about 1,300
+  with one. The CPU is the limit.
+- **Waiting:** 100,000 workflows that wait for a signal took about 1.5 GiB of memory, and one was
+  answered about 1 ms after its signal.
+- **Recovery:** after `kill -9` with 10,000 unfinished workflows, the engine answered again after
+  3.5 seconds, and all of them went on within 10 seconds. No recorded step was lost or ran again.
+
+[docs/load-test.md](docs/load-test.md) has all results, and `bench/run.sh` measures your machine.
+
+## Limits
+
+- **Finished workflows are kept.** Nothing deletes the history of a finished workflow, so disk
+  use grows with every workflow you run (about 4 KiB each in the load test), and so does memory
+  (about 1.3 KiB each).
+- **A start reads every history,** those of finished workflows too, so it takes longer the more
+  there are. The same happens if an internal part of the engine crashes while the node runs. No
+  workflow is lost, but until the histories are read, requests fail with `#engineNotRunning` or
+  have to wait. In the load test that took 2 seconds with 10,000 finished workflows, and 11
+  seconds with 50,000.
+- **One node.** A data directory belongs to one engine at a time.
 
 ## Activity heartbeats
 
@@ -216,7 +261,7 @@ An error is `{"error": "..."}` with one of these codes:
 | 400 | the body, the path, the workflow id, or the `?status=`, `?limit=` or `?after=` is not valid |
 | 404 | there is no such workflow or query |
 | 409 | the state does not allow it: the id is taken, the workflow is closed, suspended, or (for `resume`) not suspended, or a closed workflow has no query state any more |
-| 503 | the engine is starting again; nothing was done, so send the request again |
+| 503 | the engine is starting again, or the node has no room for another workflow's process, or for another open file; nothing was done, so send the request again |
 | 500 | anything else, also when the engine cannot say whether a request was recorded. An unexpected error says only "internal error"; its message is in the log |
 
 ## Reloading code
@@ -271,19 +316,18 @@ Limits:
 beamtalk repl
 ```
 
+In this repository, the REPL loads `src/` and starts an engine on the directory `data`. So give the
+example an engine of its own, on another directory:
+
 ```beamtalk
-// Load the example workflows (src/ is auto-loaded)
-:load "examples/"
+// Load an example workflow and its activities
+Workspace load: "examples/math_activities.bt"
+Workspace load: "examples/double_workflow.bt"
 
 // Boot the engine and run a workflow. An id is used once, so the next one is "demo-2".
-client := ExduraClient connect: #{}
+client := ExduraClient connect: #{#dataDir => "/tmp/exdura-demo"}
 
-handle := client
-  start: DoubleWorkflow
-  id: "demo-1"
-  args: #(5)
-  taskQueue: "default"
-  options: #{}
+handle := client start: DoubleWorkflow id: "demo-1" args: #(5)
 
 result := handle result: 5000
 // => 20  (5 doubled to 10, then 10+10=20)
@@ -301,7 +345,7 @@ history do: [:e | Transcript show: "{e eventId}: {e eventType}"; cr]
 
 ## Building
 
-> **Note:** CI uses nightly beamtalk builds to track the latest compiler features.
+> **Note:** CI uses the edge build of Beamtalk, which is its latest main.
 
 ```bash
 beamtalk build
@@ -313,12 +357,18 @@ beamtalk build
 beamtalk test
 ```
 
+`bench/run.sh` runs a load test on Linux and prints its measurements. It takes about an hour, and
+`bench/run.sh tiny` a few minutes.
+
 ## Project Structure
 
 ```
 src/              Library source — engine, actors, data model
 test/             BUnit test suites
 test/fixtures/    Test-only workflows and activities
+examples/         Workflows to try in the REPL
+bench/            Load test, a package of its own
+docs/             Results of the load test
 SPEC.md           Full specification
 CHANGELOG.md      What changed in each version
 AGENTS.md         Agent development guide
@@ -326,13 +376,16 @@ AGENTS.md         Agent development guide
 
 ## Spec
 
-[SPEC.md](SPEC.md) is the contract for v0.3.0. [CHANGELOG.md](CHANGELOG.md) says what to
-change in code written for v0.2.0.
+[SPEC.md](SPEC.md) is the contract of the engine.
 
-- SPEC.md §12 lists every difference from v0.2.0. v0.3.0 does not read v0.2.0 data:
-  `connect:` refuses the directory. Let your workflows finish on v0.2.0, then use a new
-  directory.
 - One engine at a time can use a data directory. A second one does not start, and the error
   names the first. This does not cover engines on different machines that share a network file
   system, nor Windows.
-- SPEC.md §13 lists what is not implemented, including task queues, sagas and metrics.
+- A data directory must be new or empty. `connect:` refuses one with other files in it, or with
+  data in another format. Files such as `.DS_Store` and `.gitkeep` count too, and so does the
+  `lost+found` in the root of a new volume: use a directory below it.
+- SPEC.md §12 lists what is not implemented, including task queues, sagas and metrics.
+
+## License
+
+Apache-2.0 -- Copyright 2026 James Casey

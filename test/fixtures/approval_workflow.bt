@@ -1,11 +1,11 @@
-/// Test workflow implementing the ApprovalWorkflow pattern from SPEC §5.4.
+/// Test workflow implementing the ApprovalWorkflow of SPEC.md §4.5.
 ///
 /// Registers an "approve" signal handler, then waits for the #approved
 /// condition to become true. Returns the approval status and approver name.
 ///
 /// ## Examples
 /// ```beamtalk
-/// engine startWorkflow: ApprovalWorkflow id: "wf-1" args: #("req-123")
+/// client start: ApprovalWorkflow id: "wf-1" args: #("req-123")
 /// ```
 Workflow subclass: ApprovalWorkflow
 

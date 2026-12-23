@@ -138,9 +138,30 @@ typed TestCase subclass: ExecutionResultTest
   testASuspendedExecutionKeepsItsCallersWaiting -> Nil =>
     fired := ScratchStore event: #TimerFired payload: #{#commandId => 9, #duration => 1}
     self engine resume: "wf-1" steps: #({#sleep, 1}) after: #(fired)
+    core := self engine core
+    why := (ScratchCore await: "wf-1" in: core) suspended
+    self assert: why notNil
+    {problem, message, reason} := [
+      core resultOf: "wf-1" timeout: 20
+      {nil, nil, nil}
+    ] on: WaitTimeoutError do: [:e | {#timedOut, e message, e reason}]
     self
-      assert: (self errorFrom: [self engine core resultOf: "wf-1" timeout: 20])
-      equals: {#WaitTimeoutError, "Timed out waiting for workflow wf-1 to close"}
+      assert: problem
+      equals: #timedOut
+    self
+      assert: message
+      equals: "Timed out waiting for workflow wf-1 to close. It is suspended: {why}"
+    self
+      assert: reason
+      equals: {#suspended, "wf-1", why}
+
+  testATimeLimitOnASlowWorkflowHasNoReason -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    reason := [
+      self engine core resultOf: "wf-1" timeout: 0
+      #none
+    ] on: WaitTimeoutError do: [:e | e reason]
+    self assert: reason equals: nil
 
   testACrashKeepsTheCallersWaiting -> Nil =>
     self engine run: "wf-1" steps: #({#signal, "go", #infinity})

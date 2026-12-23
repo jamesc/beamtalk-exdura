@@ -49,8 +49,9 @@ typed Supervisor subclass: ExduraCore
   /// `#maxConcurrentActivities` is 10 if it is not given. `#heartbeatWriteInterval` is the least
   /// time in milliseconds between two writes of one attempt's heartbeat details, 5000 if it is not
   /// given (SPEC.md §4.3). `#name` is the prefix of the registered names; give each engine on a
-  /// node its own. Raises an `EventStoreError` if the data directory is not one of v0.3.0 (SPEC.md
-  /// §9), and one with reason `{#directoryInUse, dataDir, holder}` if another engine uses it.
+  /// node its own. Raises an `EventStoreError` if the data directory is not one of this format
+  /// (SPEC.md §9), and one with reason `{#directoryInUse, dataDir, holder}` if another engine uses
+  /// it.
   ///
   ///   ExduraCore start: #{#dataDir => "data"}
   class start: options :: CoreOptions -> ExduraCore =>
@@ -119,6 +120,7 @@ typed Supervisor subclass: ExduraCore
         #store => store,
         #registry => (self nameOf: "Registry"),
         #pool => (self nameOf: "Pool"),
+        #tasks => (self nameOf: "Tasks"),
         #executions => (self nameOf: "Executions"),
         #heartbeatWriteInterval => (self args at: #heartbeatWriteInterval)
       }
@@ -180,7 +182,9 @@ typed Supervisor subclass: ExduraCore
   /// this answers, even if its history is damaged or missing (§6.3). If a file
   /// operation fails before anything is written, this raises an `EventStoreError`
   /// with reason `{#io, path, posix}`. The execution is then still suspended, and
-  /// can be cancelled once the cause is fixed. An execution that is being
+  /// can be cancelled once the cause is fixed. The same goes for the reason
+  /// `{#suspended, childId}`: a child that the execution had recorded had not
+  /// started yet, and could not be started now. An execution that is being
   /// replayed, as after `resume:`, handles the request once the replay is done.
   /// If the replay suspends it instead, it is closed in the same way. Only if
   /// the engine itself stops or dies before that, the execution can be suspended
@@ -265,7 +269,8 @@ typed Supervisor subclass: ExduraCore
   /// waiting.
   ///
   /// Raises an `Error` with the reason if the workflow failed or was
-  /// cancelled, a `WaitTimeoutError` if the time passes first, or an
+  /// cancelled, a `WaitTimeoutError` if the time passes first (it says so if the
+  /// execution is suspended then), or an
   /// `EventStoreError` if there is no such execution.
   ///
   /// The caller waits in this class. If this very class is reloaded twice
@@ -326,7 +331,7 @@ typed Supervisor subclass: ExduraCore
     deadline := (Time monotonic: #millisecond) + 10000
     #("Stopper", "Registry", "Executions", "Pool", "Tasks", "Lock") do: [:part |
       (self orphanNamed: (self nameOf: part)) ifNotNil: [:orphan |
-        left :: Integer := deadline - (Time monotonic: #millisecond) max: 0
+        left := deadline - (Time monotonic: #millisecond) max: 0
         PredecessorWatch await: orphan within: left
       ]
     ]

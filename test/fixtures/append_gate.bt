@@ -31,6 +31,11 @@ typed Actor subclass: AppendGate
   ///   gate isHolding   // => false
   isHolding -> Boolean => self.writers isEmpty not
 
+  /// How many writers wait.
+  ///
+  ///   gate waiting   // => 0
+  waiting -> Integer => self.writers size
+
   /// Let the writers go on, and all that come later.
   ///
   ///   gate open
