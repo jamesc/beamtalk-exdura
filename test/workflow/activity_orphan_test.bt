@@ -35,13 +35,42 @@ typed TestCase subclass: ActivityOrphanTest
     self engine open
     self assert: (self engine await: "wf-1") result equals: #(#linked, 2)
 
+  // Another test may load a class at any time, and the crash after that does not
+  // count (SPEC.md §7). So the body dies until the execution is suspended.
   testNoAttemptOutlivesASuspension -> Nil =>
     self engine run: "wf-1" steps: #({#link, "fault"}, {#stay, "a"})
-    (1 to: ExecutionRegistry crashLimit) do: [:number |
-      self awaitAttempt: number
+    self assert: (self crashFrom: 1) >= ExecutionRegistry crashLimit
+    self checkNoTaskIsLeft
+
+  testACrashAfterALoadOnlyDelaysTheSuspension -> Nil =>
+    self engine run: "wf-1" steps: #({#link, "fault"}, {#stay, "a"})
+    self awaitAttempt: 1
+    // One load of the same code takes nothing away from what runs it.
+    Reloader restore: NonRetryableActivity
+    self assert: (self crashFrom: 1) > ExecutionRegistry crashLimit
+    self checkNoTaskIsLeft
+
+  /// Let the body die in each attempt from `first` on, until the execution is
+  /// suspended. Answers the number of the last attempt.
+  crashFrom: first :: Integer -> Integer =>
+    number := first
+    [self hasAttempt: number] whileTrue: [
       self engine release: "fault"
+      number := number + 1
     ]
-    self assert: (self engine await: "wf-1") suspended notNil
+    number - 1
+
+  /// Wait for an attempt or a suspension, and answer whether it is the attempt.
+  hasAttempt: number :: Integer -> Boolean =>
+    ScratchCore
+      waitFor: "attempt {number} or a suspension"
+      until: [(self engine attemptsOf: "a") >= number or: [self isSuspended]]
+    (self engine attemptsOf: "a") >= number
+
+  isSuspended -> Boolean =>
+    (self engine core getExecution: "wf-1") suspended notNil
+
+  checkNoTaskIsLeft -> Nil =>
     tasks := (ActivityTaskSupervisor named: #activityOrphanTestTasks) unwrap
     ScratchCore waitFor: "every attempt to die" until: [tasks children isEmpty]
 

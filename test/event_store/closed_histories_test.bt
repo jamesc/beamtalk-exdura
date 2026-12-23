@@ -63,6 +63,17 @@ typed TestCase subclass: ClosedHistoriesTest
       self deny: (File exists: "{self.dir}/FORMAT")
     ]
 
+  // A copy may leave out empty folders.
+  testADirectoryThatLostItsClosedFolderIsRefused -> Nil =>
+    path := "{self.dir}/closed"
+    (File deleteAll: path) unwrap
+    problem := (Result tryDo: [HistoryStore openAt: self.dir]) error
+    self assert: (problem message includesSubstring: "its folder closed/ is missing")
+    self
+      assert: (ScratchStore reasonFrom: [HistoryStore openAt: self.dir])
+      equals: {#io, path, #enoent}
+    self deny: (File exists: path)
+
   // === The move ===
   testAClosedHistoryMovesToTheFolderOfItsStatus -> Nil =>
     closings := #(
