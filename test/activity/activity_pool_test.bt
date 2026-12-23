@@ -205,14 +205,15 @@ typed TestCase subclass: ActivityPoolTest
     table := self.table
     answers := "answers_{System uniqueId}" asAtom
     (Erlang erlang) suspend_process: poolPid
-    (Erlang erlang) spawn: [
-      answer := Result tryDo: [pool withdraw: token]
-      (Ets named: table) at: answers put: answer
-    ]
-    ScratchCore waitFor: #withdraw: inMailboxOf: poolPid
-    task kill
-    ScratchCore waitFor: "the attempt to be dead" until: [task isAlive not]
-    (Erlang erlang) resume_process: poolPid
+    [
+      (Erlang erlang) spawn: [
+        answer := Result tryDo: [pool withdraw: token]
+        (Ets named: table) at: answers put: answer
+      ]
+      ScratchCore waitFor: #withdraw: inMailboxOf: poolPid
+      task kill
+      ScratchCore waitFor: "the attempt to be dead" until: [task isAlive not]
+    ] ensure: [(Erlang erlang) resume_process: poolPid]
     ScratchCore waitFor: "the answer" until: [(Ets named: table) includesKey: answers]
     self assert: ((Ets named: table) at: answers) unwrap equals: nil
     self assert: poolPid isAlive
