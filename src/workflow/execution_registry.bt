@@ -84,8 +84,8 @@ typed Server subclass: ExecutionRegistry
 
   /// How many executions the mover gets at a time.
   ///
-  ///   ExecutionRegistry movesAtOnce   // => 16
-  class movesAtOnce -> Integer => 16
+  ///   ExecutionRegistry movesAtOnce   // => 200
+  class movesAtOnce -> Integer => 200
 
   /// How long to wait after a move failed, in milliseconds.
   ///

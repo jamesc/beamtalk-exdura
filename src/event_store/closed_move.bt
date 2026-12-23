@@ -1,0 +1,42 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// How far the move of one closed execution's files has come. See
+/// `HistoryStore moveAllClosed:`.
+///
+/// `endings` are those of its files in `events/`, in the order in which they are
+/// deleted there. `problem` is why the move goes no further, or nil.
+///
+/// ## Examples
+/// ```beamtalk
+/// (ClosedMove of: {"wf-1", #completed}) status   // => #completed
+/// ```
+typed Value subclass: ClosedMove
+  field: workflowId :: String
+  field: status :: ExecutionStatus
+  field: endings :: List(String) = #()
+  field: folder :: String = ""
+  field: problem :: Exception | Nil = nil
+
+  /// The move of an execution, `{workflowId, status}`, which has not begun.
+  ///
+  ///   ClosedMove of: {"wf-1", #completed}
+  class of: closed :: Tuple -> ClosedMove =>
+    {workflowId, status} := closed
+    self new: #{#workflowId => workflowId, #status => status}
+
+  /// Take a step, which answers how far the move is then. If it raises, or an
+  /// earlier one has, the move stays where it is.
+  ///
+  ///   move next: [:each | self link: each]
+  next: step :: Block(ClosedMove, ClosedMove) -> ClosedMove =>
+    self.problem isNil ifFalse: [^self]
+    (Result tryDo: [step value: self]) match: [
+      Result ok: after -> after;
+      Result error: e -> self withProblem: e
+    ]
+
+  /// Whether a marker is among its files.
+  ///
+  ///   move hasMarker   // => false
+  hasMarker -> Boolean => self.endings includes: ".cancelled"

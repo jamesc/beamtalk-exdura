@@ -528,32 +528,91 @@ typed Value subclass: HistoryStore
   /// `closed/` (SPEC.md §9), and answer the status under which they are there. One
   /// with a `.cancelled` marker is `#cancelled`, whatever `status` says.
   ///
-  /// Only call it when the closing event or the marker is on stable storage and
-  /// the execution has no process. If it is cut short, everything is still in
-  /// `events/`, or in both places, or partly in `closed/` alone: call it again,
-  /// which goes on from there. It raises an `EventStoreError` if a file operation
-  /// fails. For `#running` that is the first link, as there is no such folder.
+  /// Raises what `moveAllClosed:` answers as an error.
   ///
   ///   store moveClosed: "wf-1" status: #completed   // => #completed
   moveClosed: workflowId :: String status: status :: ExecutionStatus -> ExecutionStatus =>
+    move := (self moveAllClosed: #({workflowId, status})) first
+    self raise: move problem
+    move status
+
+  /// Like `moveClosed:status:` for many, each `{workflowId, status}`. If a
+  /// file operation fails, that is the `problem` of the moves that needed it, and
+  /// the others go on.
+  ///
+  /// All files are linked before the first folder is flushed. One flush of a
+  /// journaling file system takes all of them to the disk, and the next folders
+  /// have next to nothing left to write.
+  ///
+  /// Only call it when the closing events or the markers are on stable storage and
+  /// the executions have no process. If it is cut short, everything is still in
+  /// `events/`, or in both places, or partly in `closed/` alone: call it again,
+  /// which goes on from there. For `#running` the first link fails, as there is no
+  /// such folder.
+  ///
+  ///   store moveAllClosed: #({"wf-1", #completed})   // => #(a ClosedMove)
+  moveAllClosed: closed :: List(Tuple) -> List(ClosedMove) =>
     DurableFile settle
-    base := "{self eventsDir}/{WorkflowId requireAnyId: workflowId}"
-    present := #(".etf.torn", ".etf", ".cancelled")
-      select: [:ending | (DurableFile sizeOf: "{base}{ending}") notNil]
-    isMarked := present includes: ".cancelled"
-    place := isMarked ifTrue: [#cancelled] ifFalse: [status]
-    present isEmpty ifTrue: [^(self closed statusOf: workflowId) ifNil: [status]]
-    present do: [:ending |
-      self link: "{base}{ending}" to: (self closed pathFor: workflowId status: place ending: ending)
-    ]
+    linked := closed collect: [:each | (ClosedMove of: each) next: [:move | self linkFilesOf: move]]
+    moves := linked select: [:move | move endings isEmpty not]
     // A name that was there already may be from a move that did not get this far.
-    self syncFolder: (self closed folderFor: workflowId status: place)
-    present do: [:ending |
-      // A history that came back without its marker would look open.
-      ending =:= ".cancelled" ifTrue: [self syncFolder: self eventsDir]
-      self remove: "{base}{ending}"
+    flushed := self flush: (moves collect: [:move | move folder]) unique
+    done := linked collect: [:each |
+      each next: [:move |
+        self raise: (flushed at: move folder ifAbsent: [nil])
+        (move endings reject: [:ending | ending =:= ".cancelled"])
+          do: [:ending | self remove: (self openPathOf: move ending: ending)]
+        move
+      ]
     ]
-    place
+    (done anySatisfy: [:move | move problem isNil and: [move hasMarker]]) ifFalse: [^done]
+    // A history that came back without its marker would look open.
+    problem := (self flush: #(self eventsDir)) at: self eventsDir
+    done collect: [:each |
+      each hasMarker
+        ifFalse: [each]
+        ifTrue: [
+          each next: [:move |
+            self raise: problem
+            self remove: (self openPathOf: move ending: ".cancelled")
+            move
+          ]
+        ]
+    ]
+
+  linkFilesOf: move :: ClosedMove -> ClosedMove =>
+    workflowId := WorkflowId requireAnyId: move workflowId
+    endings := #(".etf.torn", ".etf", ".cancelled")
+      select: [:ending | (DurableFile sizeOf: (self openPathOf: move ending: ending)) notNil]
+    endings isEmpty
+      ifTrue: [^move withStatus: ((self closed statusOf: workflowId) ifNil: [move status])]
+    status := (endings includes: ".cancelled") ifTrue: [#cancelled] ifFalse: [move status]
+    endings do: [:ending |
+      self
+        link: (self openPathOf: move ending: ending)
+        to: (self closed pathFor: workflowId status: status ending: ending)
+    ]
+    move withStatus: status
+      |> withEndings: endings
+      |> withFolder: (self closed folderFor: workflowId status: status)
+
+  openPathOf: move :: ClosedMove ending: ending :: String -> String =>
+    "{self eventsDir}/{move workflowId}{ending}"
+
+  raise: problem :: Exception | Nil -> Boolean =>
+    problem isNil ifFalse: [problem signal]
+    true
+
+  /// Flush each of these folders. Answers for each the error, or nil.
+  flush: folders :: List(String) -> Dictionary(String, Exception | Nil) =>
+    folders
+      inject: #{}
+      into: [:flushed :folder |
+        (Result tryDo: [self syncFolder: folder]) match: [
+          Result ok: _ -> flushed at: folder put: nil;
+          Result error: e -> flushed at: folder put: e
+        ]
+      ]
 
   // The steps of a move, which answer the path that they changed. Tests stop it
   // at each of them.
