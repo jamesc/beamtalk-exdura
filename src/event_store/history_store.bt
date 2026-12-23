@@ -67,7 +67,8 @@ typed Value subclass: HistoryStore
   /// Raises an `EventStoreError` with reason `{#wrongFormat, dataDir, found}`,
   /// and changes nothing, for a directory whose `FORMAT` holds another value,
   /// or that has no `FORMAT` and is not empty. The reason is `{#io, path,
-  /// #exdev}` if `events/` and `closed/` are on different file systems.
+  /// #exdev}` if `events/` and `closed/` are on different file systems, and
+  /// `{#io, path, #enoent}` if `closed/` is gone.
   ///
   ///   HistoryStore openAt: "data"   // => a HistoryStore
   class openAt: dataDir :: String -> HistoryStore =>
@@ -77,11 +78,22 @@ typed Value subclass: HistoryStore
     store := self dataDir: dataDir
     isNew := (self formatIn: formatPath) isNil
     // All of them are there before the first move, which so never creates one.
-    isNew ifTrue: [ClosedFolder makeAt: store closed path]
+    isNew ifTrue: [ClosedFolder makeAt: store closed path] ifFalse: [self requireClosed: store]
     DurableFile requireOneFileSystem: store stagingDir and: store closed path
     isNew
       ifTrue: [DurableFile replace: formatPath contents: self format staging: "{formatPath}.tmp"]
     store
+
+  /// Raise if a directory that has been in use has no `closed/`. It is not made
+  /// again, because the ids of what was in it would then be free.
+  class requireClosed: store :: HistoryStore -> Nil =>
+    path := store closed path
+    (DurableFile sizeOf: path) isNil ifTrue: [
+      EventStoreError
+        signal: "Cannot use data directory {store dataDir}: its folder closed/ is missing, which holds the closed workflows. A copy must include it, empty folders too"
+        reason: {#io, path, #enoent}
+    ]
+    nil
 
   /// Raise the error of `openAt:` for a directory that it does not open. Changes
   /// nothing in any case.

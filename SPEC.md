@@ -901,8 +901,9 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   three status folders and the 256 in each of them before it writes `FORMAT`, and fsyncs each folder
   that got new entries, `<dataDir>` included. If that is cut short, there is no `FORMAT` yet, and the
   next start does all of it again. So a move never creates a folder. If one is missing later, the
-  move fails. `events/` and `closed/` must be on one file system. If they are not, `connect:` raises
-  `{#io, path, #exdev}`.
+  move fails. If `closed/` itself is missing, `connect:` raises `{#io, path, #enoent}`, because the ids
+  of what was in it would otherwise be free. So a backup has to keep empty folders. `events/` and
+  `closed/` must be on one file system. If they are not, `connect:` raises `{#io, path, #exdev}`.
 - **The move** of a closed execution's files has these steps. The engine does not start it yet.
   1. Each file is linked into its new folder. If the name is there already, from a move that was cut
      short, it stays as it is, because the events of a closed history never change.
