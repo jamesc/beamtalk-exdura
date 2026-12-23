@@ -1,0 +1,49 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+type DeathVerdict = #failed | #engineDown | #unknown
+
+/// The death of an attempt's process, and the question to its supervisor what
+/// it means.
+///
+/// An attempt that dies on its own has failed. One that dies with its supervisor
+/// has not, because the engine starts again and makes it again (SPEC.md §4.2).
+/// The supervisor's name does not tell the two apart: a supervisor that shuts
+/// down keeps its name until its last task is dead. But it answers nothing from
+/// then on. So it is asked for something, and either it answers, or it dies.
+///
+/// Nobody waits for that. It can take as long as the slowest task needs to stop.
+/// Whichever comes is a message to the process that has asked.
+///
+/// ## Examples
+/// ```beamtalk
+/// death := AttemptDeath of: token reason: #shutdown under: #exduraCoreTasks
+/// death verdictIn: message   // => #failed
+/// ```
+typed Value subclass: AttemptDeath
+  field: token :: Reference
+  field: reason :: Object
+  // The id of the request.
+  field: request :: Object
+
+  /// Ask the supervisor with the name `tasks`. The answer comes to the calling
+  /// process.
+  ///
+  ///   AttemptDeath of: token reason: #shutdown under: #exduraCoreTasks
+  class of: token :: Reference reason: reason :: Object under: tasks :: Symbol -> AttemptDeath =>
+    // `DynamicSupervisor count` waits for the answer, and the standard library
+    // has no way to ask without that. This is the request that it makes.
+    request := (Erlang gen_server) send_request: tasks with: #count_children
+    self token: token reason: reason request: request
+
+  /// What a message to the process that asked says about this death: that the
+  /// attempt has `#failed`, that its supervisor is dead (`#engineDown`), or
+  /// nothing (`#unknown`).
+  ///
+  ///   death verdictIn: message   // => #unknown
+  verdictIn: message :: Object -> DeathVerdict =>
+    ((Erlang gen_server) check_response: message with: self.request) match: [
+      {#reply, _} -> #failed;
+      Result error: _ -> #engineDown;
+      _ -> #unknown
+    ]

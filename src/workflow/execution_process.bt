@@ -89,9 +89,11 @@ typed Server subclass: ExecutionProcess
   // replay, because it is suspended (SPEC.md §6.3).
   state: cancelling :: ExecutionRecord | Nil = nil
   state: store :: HistoryStore
-  // The registered names of the ExecutionRegistry and the ActivityPool.
+  // The registered names of the ExecutionRegistry, the ActivityPool and the
+  // ActivityTaskSupervisor.
   state: registry :: Symbol
   state: pool :: Symbol
+  state: tasks :: Symbol
   // Heartbeat details are written at most once in this many milliseconds
   // while an attempt runs (SPEC.md §4.3).
   state: heartbeatWriteInterval :: Integer = 5000
@@ -125,6 +127,9 @@ typed Server subclass: ExecutionProcess
   state: entering :: Boolean = false
   // Its reports, once the new body is in its step, until they are acted on.
   state: postponed :: List(Tuple) = #()
+  // The attempts whose process died, until it is known whether their supervisor
+  // still runs.
+  state: deaths :: List(AttemptDeath) = #()
   state: inbox :: SignalInbox = SignalInbox new
   state: queries :: QueryState = QueryState new
   // Queries that wait, each `{name, caller}`: for `registerQueries:` to be
@@ -753,7 +758,7 @@ typed Server subclass: ExecutionProcess
       {#later, 0, {#stepDue, token}} -> self stepDue: token;
       {#later, 0, _} -> nil;
       {#later, remaining :: Integer, later} -> self send: later after: remaining;
-      _ -> nil
+      _ -> self heardOfDeath: message
     ]
 
   /// A linked process ended: the body, or an activity task. One that has
@@ -773,17 +778,37 @@ typed Server subclass: ExecutionProcess
     (self.kept ifNil: [false] ifNotNil: [:running | running hasEnded]) ifTrue: [^nil]
     (self.kept ifNil: [self.step] ifNotNil: [:running | running step]) match: [
       step :: ActivityStep -> (step task notNil and: [step task =:= source]) ifTrue: [
-        // It died with its supervisor, and the engine starts again.
-        ((Result tryDo: [(ActivityPool named: self.pool) unwrap hasTasks]) valueOr: false)
-          ifFalse: [
-            self stopWith: {#shutdown, #engineNotRunning}
-            ^nil
-          ]
-        self attemptDied: step token reason: reason
+        death := AttemptDeath of: step token reason: reason under: self.tasks
+        self.deaths := self.deaths add: death
       ];
       _ -> nil
     ]
     nil
+
+  /// The supervisor of the tasks has answered, or is dead. In the second case
+  /// the attempt died with it and has not failed (SPEC.md §4.2). The engine then
+  /// starts again, and this execution replays.
+  heardOfDeath: message :: Object -> Nil =>
+    self.deaths do: [:death |
+      (death verdictIn: message) matchExhaustive: [
+        #unknown -> nil;
+        #engineDown -> [
+          self stopWith: {#shutdown, #engineNotRunning}
+          ^nil
+        ] value;
+        #failed -> [
+          self.deaths := self.deaths reject: [:other | other token =:= death token]
+          self attemptDied: death token reason: death reason
+          ^nil
+        ] value
+      ]
+    ]
+    nil
+
+  /// Whether the attempt's process is dead, and it is not known yet what that
+  /// means. It can't time out any more.
+  isDead: token :: Reference -> Boolean =>
+    self.deaths anySatisfy: [:death | death token =:= token]
 
   attemptDied: token :: Reference reason: reason :: Object -> Nil =>
     error := "The activity's process died: {reason printString}"
@@ -1861,6 +1886,7 @@ typed Server subclass: ExecutionProcess
     nil
 
   attemptTimedOut: token :: Reference -> Nil =>
+    (self isDead: token) ifTrue: [^nil]
     (self postpone: #attemptTimedOut: with: #(token)) ifTrue: [^nil]
     (self currentStep: token) match: [
       step :: ActivityStep ->
@@ -1888,8 +1914,10 @@ typed Server subclass: ExecutionProcess
       error: "No heartbeat for {silent options heartbeatTimeout} ms"
 
   /// The attempt if its heartbeat timeout has passed. If it has not, answers nil,
-  /// and `heartbeatDue:` comes again when it will have.
+  /// and `heartbeatDue:` comes again when it will have, unless the attempt's
+  /// process is dead.
   silentAttempt: token :: Reference -> ActivityStep | Nil =>
+    (self isDead: token) ifTrue: [^nil]
     (self attempt: token) match: [
       step :: ActivityStep -> [
         limit := step options heartbeatTimeout ifNil: [^nil]

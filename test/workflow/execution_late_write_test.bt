@@ -253,7 +253,8 @@ typed TestCase subclass: ExecutionLateWriteTest
       #workflowId => "wf-1",
       #store => (ScratchCore storeOf: "executionLateWriteTest"),
       #registry => #executionLateWriteTestRegistry,
-      #pool => #executionLateWriteTestPool
+      #pool => #executionLateWriteTestPool,
+      #tasks => #executionLateWriteTestTasks
     }
     ) unwrap
     ScratchCore waitFor: "the other process to stop" until: [another isAlive not]

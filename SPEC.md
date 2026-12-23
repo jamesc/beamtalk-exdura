@@ -745,6 +745,11 @@ resumed as at node start. An execution loses nothing by that. It is not a crash 
 execution, and an activity that dies with its supervisor has not failed: it runs again under
 the same number.
 
+When an activity's process dies, the execution therefore asks the supervisor of the activity
+workers for a sign of life before it records anything. One that shuts down gives none, however
+long its last activity takes to stop. The execution does not wait for the answer. It goes on
+answering queries and recording inputs, and the dead attempt can no longer time out.
+
 If the supervisor of the whole tree is killed, its parts live on for a moment. A new engine
 with the same name waits up to 10 seconds for them to end. If a living engine has the name, the
 new one fails at once.
