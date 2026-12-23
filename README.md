@@ -379,3 +379,7 @@ change in code written for v0.2.0.
   names the first. This does not cover engines on different machines that share a network file
   system, nor Windows.
 - SPEC.md §13 lists what is not implemented, including task queues, sagas and metrics.
+
+## License
+
+Apache-2.0 -- Copyright 2026 James Casey
