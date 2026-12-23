@@ -382,7 +382,7 @@ AGENTS.md         Agent development guide
   names the first. This does not cover engines on different machines that share a network file
   system, nor Windows.
 - A data directory must be new or empty. `connect:` refuses one with other files in it, or with
-  data in another format.
+  data in another format. The root of a new volume often holds `lost+found`: use a directory below it.
 - SPEC.md §12 lists what is not implemented, including task queues, sagas and metrics.
 
 ## License

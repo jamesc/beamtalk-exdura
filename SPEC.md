@@ -956,6 +956,9 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   bytes out of the new file and adds them to `<name>.etf.torn`, logs that with the workflow id,
   and the execution resumes from what is left. If the take-over fails after that, the next one
   adds the same bytes again, so `.etf.torn` can hold them twice.
+- A file without its whole 21-byte header is damaged at byte 0, whatever its length. No crash leaves
+  one, because a file only gets its name when it is complete. It is not changed, and its id stays
+  taken.
 - Any other frame that cannot be read is an error reported with the workflow id, and the
   readable prefix is not used silently. That includes a complete header whose length CRC does
   not match, so a corrupted length is never mistaken for a torn frame. It also includes a
