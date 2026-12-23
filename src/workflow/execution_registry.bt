@@ -769,7 +769,8 @@ typed Server subclass: ExecutionRegistry
 
   /// Keep these for another try, and log one line for all of them.
   moveFailed: failed :: List(Tuple) -> Nil =>
-    {{workflowId, _}, problem} := failed first
+    {move :: Tuple, problem} := failed first
+    {workflowId, _} := move
     Logger
       warning: "exdura: could not move {failed size} closed workflows out of events/, and will try again: {workflowId}: {problem}"
       metadata: #{#workflowId => workflowId, #count => failed size}
