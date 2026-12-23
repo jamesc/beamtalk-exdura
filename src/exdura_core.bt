@@ -180,7 +180,9 @@ typed Supervisor subclass: ExduraCore
   /// this answers, even if its history is damaged or missing (§6.3). If a file
   /// operation fails before anything is written, this raises an `EventStoreError`
   /// with reason `{#io, path, posix}`. The execution is then still suspended, and
-  /// can be cancelled once the cause is fixed. An execution that is being
+  /// can be cancelled once the cause is fixed. The same goes for the reason
+  /// `{#suspended, childId}`: a child that the execution had recorded had not
+  /// started yet, and could not be started now. An execution that is being
   /// replayed, as after `resume:`, handles the request once the replay is done.
   /// If the replay suspends it instead, it is closed in the same way. Only if
   /// the engine itself stops or dies before that, the execution can be suspended

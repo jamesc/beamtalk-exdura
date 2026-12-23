@@ -311,6 +311,21 @@ from it, not started again. An existing execution with that id can only be this 
 because the id contains the run token. The parent never raises "already running" for its own
 child, and never restarts a child that has a history.
 
+**A run closes only once each child in its history has its own first event stored**, so no crash
+can lose a child that its parent's history says was started. `startChildWorkflow:` does not wait
+for that, but every closing event does: when the body has returned or failed, when the run was
+cancelled or closes for its own parent, before the swap of a continue-as-new (§4.9), and when a
+suspended execution is cancelled (§6.3). A child that has no execution then is started first.
+A child that has closed since, or that was suspended after its first event, for example because
+its class cannot be found, has begun and holds up nothing. The parent waits for no more than its
+own children's first events, never for their work.
+
+Until then the execution is `#running`. It answers queries, and a cancel request is recorded, or
+a close of its own parent acted on, and can still change how the run closes. The body has ended,
+so signals wait: the next run gets them, or their senders the error of §4.5 rule 4. If a child's
+first event cannot be stored, for example because the disk is full, nothing is closed. The parent
+is suspended with that reason (§6.3), and `resume:` goes on from there.
+
 A child reports its close to its parent by message. That message is lost if the parent's
 process is down, so the message is never the only route to the result. When the parent starts a
 child, and on every resume (§6.2), it reads the child's execution record. If the record says
@@ -401,7 +416,8 @@ Child workflow ids include it (§4.7).
 A continue-as-new closes the old run, so the old run's children that are still running are
 handled under their `#parentClosePolicy` exactly as at any other close (§4.7). A `#terminate`
 child fails with "Parent workflow closed". An `#abandon`ed child keeps running, and the new run
-gets no result from it.
+gets no result from it. The old run closes, and its history is swapped, only once they have all
+begun (§4.7).
 
 ### 4.10 Versioning
 
@@ -477,10 +493,10 @@ these types:
 command when other events lie between them.
 
 A history ends with exactly one closing event: `WorkflowCompleted`, `WorkflowFailed`,
-`WorkflowCancelled` or `WorkflowContinuedAsNew`. Nothing is appended after it, and an event
-that follows it is damage (§9). An input that reaches an execution's process after the closing
-event is not recorded, unless that event is a `WorkflowContinuedAsNew`, whose next run gets it
-(§4.9):
+`WorkflowCancelled` or `WorkflowContinuedAsNew`. It is appended only once every child in the
+history has begun (§4.7). Nothing is appended after it, and an event that follows it is damage
+(§9). An input that reaches an execution's process after the closing event is not recorded,
+unless that event is a `WorkflowContinuedAsNew`, whose next run gets it (§4.9):
 
 - a signal or cancel request, whose sender is waiting for an answer, is answered with the
   same structured "not running" error as §4.5 rule 4, so the sender never hangs and is never
@@ -640,9 +656,13 @@ keeps waiting, and so does `handle result`.
 `cancel:` on a suspended execution closes it without replay. The engine appends
 `CancelRequested`, unless the history has one, and `WorkflowCancelled`, then applies the close
 policy to the execution's running children (§4.7). That is how an execution whose class is gone
-for good, or whose history stays unreadable, is ended. If the history is damaged or missing,
+for good, or whose history stays unreadable, is ended. A child that the history has a
+`ChildWorkflowStarted` for, but that has no execution, is started before that, as on a resume
+(§4.7). If it cannot be, nothing is closed: `cancel:` raises `{#suspended, childId}`, and the
+execution stays suspended and can be cancelled again. If the history is damaged or missing,
 nothing can be appended to it, so the close is recorded in a marker file, `<name>.cancelled`
-beside it. If a file operation fails while the history is taken over (§9), as on a full disk,
+beside it. Such a history does not tell which children there should be, so none is started then.
+If a file operation fails while the history is taken over (§9), as on a full disk,
 nothing is written. `cancel:` then raises `{#io, path, posix}`, and the execution stays
 suspended and can be cancelled again once the cause is fixed. If the file can never be opened
 or read again, an operator moves it out of `events/` and then calls `cancel:`, because the
@@ -1007,7 +1027,7 @@ Errors that cross the client API are structured errors, never `nil`. The `reason
 | `{#invalidWorkflowId, id}` | by `start:`, for an id outside the allowed set (§4.7), and by `list:`, for an `#after` that is neither such an id nor that of a child |
 | `{#invalidLimit, limit}` | by `list:`, for a `#limit` that is not an integer of 1 or more |
 | `{#executionExists, id}` | by `start:`, for an id that has an execution, or differs from that of one only in case |
-| `{#suspended, workflowId}` | by `start:`, when the execution was suspended before its start was acknowledged. It may or may not be in the history |
+| `{#suspended, workflowId}` | by `start:`, when the execution was suspended before its start was acknowledged. It may or may not be in the history. By `cancel:` on a suspended execution, with the id of a child that it had recorded and that could not be started. Nothing was closed, and the execution is still suspended (§6.3) |
 | `{#unknownQuery, workflowId, name}` | by `query:`, when there is no handler of that name |
 | `{#queryFailed, workflowId, name}` | by `query:`, when the handler raises |
 | `{#queryStateNotAvailable, workflowId}` | by `query:`, when a closed execution has no query state any more (§4.6) |

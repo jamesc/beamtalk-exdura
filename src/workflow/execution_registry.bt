@@ -176,6 +176,29 @@ typed Server subclass: ExecutionRegistry
     ]
     (self.entries at: key) record
 
+  /// The process of `parentId` is about to close its run, and these are the
+  /// records of its children, as for `startChild:`. A run closes only once each
+  /// child that it recorded has its first event stored, or a crash could lose the
+  /// child (SPEC.md §4.7).
+  ///
+  /// A child without an execution is started, and so is one that was suspended
+  /// before its first event was stored. Answers `#begun` if none is left to wait
+  /// for. After `#waiting`, the process is sent `childrenBegun`, or
+  /// `childNotBegun:because:` if one cannot start. This never waits, so a child
+  /// can ask for whatever it needs to begin.
+  ///
+  /// It does not raise for a child that cannot start, because an error would
+  /// undo that the others are entered here.
+  ///
+  ///   registry beginChildren: records of: "order-123"   // => #waiting
+  beginChildren: records :: List(ExecutionRecord) of: parentId :: String -> Symbol | Tuple =>
+    waiting := records reject: [:record | self hasBegunNow: record]
+    ids := waiting collect: [:record | record workflowId]
+    failed := ids detect: [:id | (self entryOf: id) record suspended notNil] ifNone: [nil]
+    failed isNil ifFalse: [^{#notBegun, failed, (self entryOf: failed) record suspended}]
+    self awaitChildren: ids asSet of: parentId
+    ids isEmpty ifTrue: [#begun] ifFalse: [#waiting]
+
   /// Whether the parent run of a child was cancelled, or nil if it has not
   /// closed (SPEC.md §4.7). It is also nil if there is no such parent.
   ///
@@ -414,6 +437,7 @@ typed Server subclass: ExecutionRegistry
         ifTrue: [updated withEnded: entry process |> withProcess: nil]
         ifFalse: [updated]
       )
+    self childBegun: record
     record isClosed ifTrue: [
       self answerWaiters: key
       self answerCanceller: key
@@ -588,10 +612,69 @@ typed Server subclass: ExecutionRegistry
         |> withCrashes: #()
         |> withCancelAccepted: false
       )
+    self childNotBegun: (self.entries at: key) record
     entry cancelAccepted ifTrue: [self closeAccepted: key]
     nil
 
   // --- Private ---
+
+  /// Start the child if it has not begun, and answer whether it has.
+  hasBegunNow: record :: ExecutionRecord -> Boolean =>
+    known := self startChild: record
+    (self hasBegun: known) ifTrue: [^true]
+    // Whatever kept its first event from being stored may be over.
+    known suspended isNil ifFalse: [
+      again := known withSuspended: nil
+      key := WorkflowId caseKey: known workflowId
+      self.entries := self.entries at: key put: ((self.entries at: key) withRecord: again)
+      self launchOrSuspend: again
+    ]
+    false
+
+  /// Whether an execution has its first event stored. A history that is damaged
+  /// from its first event on has no start in the record, but it is there.
+  hasBegun: record :: ExecutionRecord -> Boolean =>
+    (record startedAt notNil or: [record isClosed]) ifTrue: [^true]
+    record suspended isNil ifTrue: [^false]
+    (Result tryDo: [self.store read: record workflowId]) match: [
+      Result error: e -> e match: [
+        problem :: EventStoreError -> problem reason match: [
+          {#damaged, _, _} -> true;
+          _ -> false
+        ];
+        _ -> false
+      ];
+      _ -> false
+    ]
+
+  awaitChildren: childIds :: Set(String) of: parentId :: String -> Nil =>
+    key := WorkflowId caseKey: parentId
+    self.entries := self.entries at: key put: ((self.entries at: key) withAwaited: childIds)
+    nil
+
+  /// The entry of the parent that waits for this child to begin, or nil.
+  parentAwaiting: record :: ExecutionRecord -> RegistryEntry | Nil =>
+    parentId := record parentWorkflowId ifNil: [^nil]
+    entry := self.entries at: (WorkflowId caseKey: parentId) ifAbsent: [^nil]
+    (entry awaited includes: record workflowId) ifTrue: [entry] ifFalse: [nil]
+
+  childBegun: record :: ExecutionRecord -> Nil =>
+    (self hasBegun: record) ifFalse: [^nil]
+    entry := (self parentAwaiting: record) ifNil: [^nil]
+    left := entry awaited remove: record workflowId
+    self awaitChildren: left of: entry record workflowId
+    left isEmpty ifTrue: [entry process ifNotNil: [:parent | parent childrenBegun!]]
+    nil
+
+  /// A child was suspended. If that was before its first event was stored, its
+  /// parent cannot close.
+  childNotBegun: record :: ExecutionRecord -> Nil =>
+    entry := (self parentAwaiting: record) ifNil: [^nil]
+    (self hasBegun: record) ifTrue: [^self childBegun: record]
+    self awaitChildren: Set new of: entry record workflowId
+    reason := record suspended ifNil: [""]
+    entry process ifNotNil: [:parent | parent childNotBegun: record workflowId because: reason!]
+    nil
 
   /// Close a suspended execution whose cancel request was accepted before. If
   /// the engine is stopping, the execution stays suspended: nobody waits for an

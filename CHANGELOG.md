@@ -30,6 +30,9 @@ differences below. SPEC.md §12 lists every difference in behaviour.
 - New: activity heartbeats, `ctx now`, `ctx random`, `client resume:`, and
   `POST /api/v1/workflows/:id/resume`.
 - A cancelled workflow runs its cleanup, and is recorded as cancelled when that has ended.
+- A child workflow that was started is never lost in a crash, even if its parent ends right after
+  starting it. The parent closes once the child's start is on disk. If that cannot be written, the
+  parent is suspended.
 
 ### Changes for workflow code
 

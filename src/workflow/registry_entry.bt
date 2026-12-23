@@ -12,7 +12,8 @@
 /// closed with, or nil if it is open, closed before the engine started, or closed without running
 /// its code. `cancelAccepted` is whether a process has accepted a cancel request during a replay
 /// that has not come to its end yet. `parentCancelled` is nil until the execution's parent run
-/// closes, and then whether that run was cancelled.
+/// closes, and then whether that run was cancelled. `awaited` has the ids of the children whose
+/// first event must be stored before the execution's process may close the run.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -30,3 +31,4 @@ typed Value subclass: RegistryEntry
   field: waiters :: List(ResultWaiter) = #()
   field: queries :: QueryState | Nil = nil
   field: parentCancelled :: Boolean | Nil = nil
+  field: awaited :: Set(String) = Set new

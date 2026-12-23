@@ -17,7 +17,9 @@
 ///   or more.
 /// - `{#executionExists, existingId}`: the id already has an execution.
 /// - `{#suspended, workflowId}`: the execution was suspended before its start
-///   was acknowledged. It may or may not be in the history.
+///   was acknowledged. It may or may not be in the history. From `cancel:`, it
+///   names a child of the suspended execution that could not be started, so
+///   nothing was closed.
 /// - `{#processLimit, limit}`: the node has as many processes as it may have,
 ///   so the execution was not started. Nothing was recorded.
 /// - `{#fileLimit, limit}`: the node could open no more files for a while, so
