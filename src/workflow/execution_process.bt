@@ -1121,7 +1121,8 @@ typed Server subclass: ExecutionProcess
     ]
 
   /// End this process at once, because of an error in a call. The caller is not
-  /// answered, and the supervisor starts the process again.
+  /// answered, and the supervisor starts the process again. This does not return: a
+  /// process that kills itself is dead before its next step.
   crash: problem :: Exception -> Nil =>
     reason := ProcessLimit causeOf: problem
     self engineRuns ifTrue: [

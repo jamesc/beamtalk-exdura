@@ -23,8 +23,6 @@ typed Server subclass: ActivityPool
   state: tasks :: Symbol
   // The running tasks, each `{token, task}`, by monitor.
   state: running :: Dictionary(Reference, Tuple) = #{}
-  // Who waits for the end of a task that was given up, by its monitor.
-  state: withdrawn :: Dictionary(Reference, ReplyTo) = #{}
   state: waiting :: Queue(ActivityDispatch) = Queue new
   // Those that have a place, and could not start for lack of room on the node.
   state: delayed :: List(ActivityDispatch) = #()
@@ -77,25 +75,18 @@ typed Server subclass: ActivityPool
   /// Give up an attempt: take it out of the queue, or out of those that could
   /// not start, or kill its task. An attempt that has ended is ignored.
   ///
-  /// It answers once the attempt can do nothing more. For one that runs, that is
-  /// when its process is dead, and the pool goes on with other work until then.
+  /// It answers once the attempt can do nothing more: it will not start, or its
+  /// process is dead.
   ///
   ///   pool withdraw: aDispatch token
   withdraw: token :: Reference -> Nil =>
-    caller := self deferReply
     self.waiting := Queue withAll: (self.waiting asList reject: [:job | job token =:= token])
     self.delayed := self.delayed reject: [:job | job token =:= token]
     self.delayed isEmpty ifTrue: [self stopTimer]
-    isRunning := false
-    self.running keysAndValuesDo: [:monitor :entry |
+    self.running values do: [:entry |
       {started, task} := entry
-      started =:= token ifTrue: [
-        isRunning := true
-        self.withdrawn := self.withdrawn at: monitor put: caller
-        self kill: task
-      ]
+      started =:= token ifTrue: [self kill: task]
     ]
-    isRunning ifFalse: [caller reply: nil]
     // An error in a call would not end the pool, as `start:` needs it to.
     self continueWith: #admit
     nil
@@ -123,10 +114,9 @@ typed Server subclass: ActivityPool
       (Ets named: self tableName) removeKey: token
     ]
     self.running := self.running removeKey: monitor
-    (self.withdrawn at: monitor ifAbsent: [nil]) ifNotNil: [:caller | caller reply: nil]
-    self.withdrawn := self.withdrawn removeKey: monitor
     nil
 
+  /// Kill a task. This answers once its process is dead, unlike `Pid kill`.
   kill: task :: ActivityTask -> Nil =>
     task kill
     nil
