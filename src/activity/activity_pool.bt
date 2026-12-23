@@ -4,8 +4,9 @@
 /// Admits activities, at most `limit` at once, and queues the rest in the
 /// order they came (SPEC.md §7).
 ///
-/// It only starts tasks and hears that they ended. It never waits for one,
-/// and an outcome goes from the task straight to its execution process.
+/// It only starts tasks and hears that they ended. It waits for none, except for
+/// one that it kills to be dead (`withdraw:`). An outcome goes from the task
+/// straight to its execution process.
 ///
 /// If the node has no room for another process, no task can start. Those that
 /// have a place then keep it, and the pool tries to start them again, in their
@@ -73,10 +74,12 @@ typed Server subclass: ActivityPool
   hasTasks -> Boolean => (ActivityTaskSupervisor named: self.tasks) isOk
 
   /// Give up an attempt: take it out of the queue, or out of those that could
-  /// not start, or kill its task. An attempt that has ended is ignored. Send it
-  /// with `!`.
+  /// not start, or kill its task. An attempt that has ended is ignored.
   ///
-  ///   pool withdraw: aDispatch token!
+  /// It answers once the attempt can do nothing more: it will not start, or its
+  /// process is dead.
+  ///
+  ///   pool withdraw: aDispatch token
   withdraw: token :: Reference -> Nil =>
     self.waiting := Queue withAll: (self.waiting asList reject: [:job | job token =:= token])
     self.delayed := self.delayed reject: [:job | job token =:= token]
@@ -85,7 +88,9 @@ typed Server subclass: ActivityPool
       {started, task} := entry
       started =:= token ifTrue: [self kill: task]
     ]
-    self admit
+    // An error in a call would not end the pool, as `start:` needs it to.
+    self continueWith: #admit
+    nil
 
   /// A task ended, so there is a place for another. Or it is time to try again
   /// to start those that found no room on the node.
@@ -112,6 +117,7 @@ typed Server subclass: ActivityPool
     self.running := self.running removeKey: monitor
     nil
 
+  /// Kill a task. This answers once its process is dead, unlike `Pid kill`.
   kill: task :: ActivityTask -> Nil =>
     task kill
     nil

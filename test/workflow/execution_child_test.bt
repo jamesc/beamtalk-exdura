@@ -370,6 +370,25 @@ typed TestCase subclass: ExecutionChildTest
     self assert: (self engine await: "wf-1") status equals: #completed
     self replaysTheSame: "wf-1"
 
+  // The child does not know yet that its activity has started.
+  testATerminatedChildClosesOnlyOnceItsActivityIsDead -> Nil =>
+    childSteps := #({#hold, "a"}, {#activity, "a"})
+    self engine run: "wf-1" steps: #({#child, #c, childSteps, #{}}, {#hold, "parent"})
+    self engine awaitHold: "a"
+    childId := self onlyChild
+    bench := self engine
+    task := bench
+      overtakeStartOf: "a"
+      in: childId
+      by: #parentClosed:
+      request: [bench release: "parent"]
+    [
+      self assert: task isAlive
+      self assert: (self engine typesOf: childId) equals: #(#WorkflowStarted, #ActivityScheduled)
+    ] ensure: [self engine resumePool]
+    self terminated: childId as: #WorkflowFailed
+    self deny: task isAlive
+
   testTerminateFailsTheChildWhenTheParentFails -> Nil =>
     childId := self parentWith: #terminate then: #({#fail, "boom"})
     record := self terminated: childId as: #WorkflowFailed

@@ -7,7 +7,8 @@
 /// finds that another process has taken the history over, which is possible after its engine was
 /// killed. The workflow body runs in a second process linked to this one. Each step of the body is
 /// a call here, answered when the step's outcome is known. Activities, timers and the end of the
-/// body arrive as messages, so nothing here waits.
+/// body arrive as messages, so nothing here waits for them. Only an attempt that is given up is
+/// waited for, until it is dead (`stopAttempt:`).
 ///
 /// The process always begins by taking over the history, so that a write its
 /// predecessor was killed in can no longer reach it. With no history it
@@ -903,10 +904,11 @@ typed Server subclass: ExecutionProcess
     self close: #WorkflowCancelled payload: #{#workflowId => self.workflowId}
 
   close: type :: Symbol payload: payload :: Dictionary -> Nil =>
-    closing := self record: type payload: payload
-    closing isNil ifTrue: [^nil]
+    // Nothing that this run started may go on after its closing event.
     self stopActivity
     self stopKept
+    closing := self record: type payload: payload
+    closing isNil ifTrue: [^nil]
     type =:= #WorkflowContinuedAsNew ifTrue: [^self startNextRun: closing]
     self.ended := true
     // An execution that is stopped before its queries are registered has no state
@@ -1119,7 +1121,8 @@ typed Server subclass: ExecutionProcess
     ]
 
   /// End this process at once, because of an error in a call. The caller is not
-  /// answered, and the supervisor starts the process again.
+  /// answered, and the supervisor starts the process again. This does not return: a
+  /// process that kills itself is dead before its next step.
   crash: problem :: Exception -> Nil =>
     reason := ProcessLimit causeOf: problem
     self engineRuns ifTrue: [
@@ -1974,20 +1977,26 @@ typed Server subclass: ExecutionProcess
       _ -> nil
     ]
 
-  /// Kill the running attempt, or take it out of the pool's queue.
+  /// Kill the running attempt, or take it out of the pool's queue. When this
+  /// answers, the attempt can do nothing more.
   stopActivity -> Nil =>
     self.step match: [
       step :: ActivityStep -> self stopAttempt: step;
       _ -> nil
     ]
 
+  // The pool may have started the attempt without this process knowing it yet. So
+  // the pool is asked in any case, and answers once the attempt is dead or can no
+  // longer start. It never waits for an execution, so this cannot deadlock. If it
+  // has died, the attempt may still run, and nothing may be recorded. The engine
+  // starts again then, and this execution replays.
   stopAttempt: step :: ActivityStep -> Nil =>
-    task := step task
-    task isNil ifFalse: [
-      task kill
-      ^nil
-    ]
-    (ActivityPool named: self.pool) unwrap withdraw: step token!
+    [
+      (ActivityPool named: self.pool) unwrap
+        perform: #withdraw:
+        withArguments: #(step token)
+        timeout: #infinity
+    ] on: Exception do: [:e | self crash: e]
     self noteDelay: nil
 
   /// Deliver `message` to `handleInfo:` after `delay` milliseconds, as
