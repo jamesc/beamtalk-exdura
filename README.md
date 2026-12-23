@@ -99,6 +99,13 @@ The full event history is persisted automatically:
 
 If the process crashes after step 3, the engine replays events 1-3 (skipping the completed activity) and resumes live execution from step 4.
 
+A replay runs the workflow's code again, so that code must take the same steps each time:
+
+- Do I/O in activities, and take the time and random numbers from `ctx now` and `ctx random`.
+- Sort the keys of a Dictionary before you go through it: `order keys sort do: [:key | ...]`. Its
+  own order can be another one after a restart of the node, and an activity would then be given
+  the recorded result of another key.
+
 ## Features
 
 - **Durable execution** — workflows survive crashes via event-sourced replay
