@@ -28,13 +28,15 @@ typed Value subclass: WorkflowHandle
   /// continue-as-new this is the result of the last run.
   ///
   /// Raises an `Error` with the reason if the workflow failed or was cancelled.
-  /// While a workflow is suspended, this keeps waiting.
+  /// While a workflow is suspended, this keeps waiting, because it can still
+  /// complete after a `resume:`. So a service should use `result:`.
   ///
   ///   handle result
   result -> Dynamic => self.client engine resultOf: self.workflowId
 
   /// Like `result`, but raises a `WaitTimeoutError` if `timeout`, milliseconds
-  /// or `#infinity`, passes first. The workflow goes on.
+  /// or `#infinity`, passes first. The workflow goes on. If it is
+  /// suspended, the error says why (see `WaitTimeoutError`).
   ///
   ///   handle result: 5000
   result: timeout :: Timeout -> Dynamic =>

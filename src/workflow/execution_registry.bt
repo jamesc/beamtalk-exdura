@@ -280,10 +280,10 @@ typed Server subclass: ExecutionRegistry
   hasEnded: workflowId :: String process: process :: ExecutionProcess -> Boolean =>
     (self entryOf: workflowId) ended =:= process
 
-  /// The record of an execution once it is closed, which answers the caller
-  /// only then. A suspended execution is not closed. Raises a
-  /// `WaitTimeoutError` if `timeout`, milliseconds or `#infinity`, passes
-  /// first, and an `EventStoreError` if there is no such execution.
+  /// The record of an execution once it is closed, which answers the caller only then. A suspended
+  /// execution is not closed. Raises a `WaitTimeoutError` if `timeout`, milliseconds or
+  /// `#infinity`, passes first, which says so if the execution is suspended then, and an
+  /// `EventStoreError` if there is no such execution.
   ///
   /// Call it without a time limit, as `ExduraCore resultOf:timeout:` does.
   ///
@@ -766,10 +766,18 @@ typed Server subclass: ExecutionRegistry
     self.entries := self.entries
       at: key
       put: (entry withWaiters: (entry waiters reject: [:each | each token =:= token]))
-    waiter caller replyError: (self
-      errorFrom: [WaitTimeoutError signal: "Timed out waiting for workflow {workflowId} to close"]
-    )
+    waiter caller replyError: (self errorFrom: [self timedOut: entry record])
     nil
+
+  /// Raise the error of a caller that has waited too long for this execution.
+  timedOut: record :: ExecutionRecord -> Never =>
+    message := "Timed out waiting for workflow {record workflowId} to close"
+    why := record suspended
+      ifNil: [WaitTimeoutError signal: message]
+      ifNotNil: [:reason :: String | reason]
+    WaitTimeoutError
+      signal: "{message}. It is suspended: {why}"
+      reason: {#suspended, record workflowId, why}
 
   requireLimit: limit :: Object -> Nil =>
     ((limit isKindOf: Integer) and: [limit >= 1]) ifFalse: [

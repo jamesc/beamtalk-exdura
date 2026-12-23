@@ -2,10 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// Raised in a workflow body when the deadline of a `waitForSignal:timeout:`
-/// or `waitForCondition:timeout:` passes first (SPEC.md §4.5, §10).
+/// or `waitForCondition:timeout:` passes first (SPEC.md §4.5, §10), and by
+/// `handle result: ms` when the workflow has not closed in time.
+///
+/// If that workflow is suspended, the message says why, and the `reason` is
+/// `{#suspended, workflowId, why}`. Otherwise the `reason` is nil.
 ///
 /// ## Examples
 /// ```beamtalk
 /// [ctx waitForSignal: "approve" timeout: 60000] on: WaitTimeoutError do: [:e | #tooLate]
+/// [handle result: 5000] on: WaitTimeoutError do: [:e | e reason]
+/// // => {#suspended, "order-123", "..."}
 /// ```
 typed Error subclass: WaitTimeoutError

@@ -793,6 +793,11 @@ client destroy
 - `handle result` answers the result, or raises if the workflow failed or was cancelled.
   After a continue-as-new it follows the workflow id to the new run and answers that run's
   outcome. A handle names only a workflow id, so it still works after a node restart.
+  While the workflow is suspended (§6.3), it keeps waiting, because the workflow can still
+  complete after a `resume:`. So a service should give a deadline and look at `list:` for records
+  with `suspended` set. If the workflow is suspended when the deadline passes, the
+  `WaitTimeoutError` says why, and its `reason` is `{#suspended, workflowId, why}`. It is nil for a
+  workflow that is only slow.
 - `list:` filters on `#status` and `#workflowType`; both are optional. The records come in the
   order of their ids, compared without regard to case. `#limit` is the most records to answer,
   and `#after` is an id: the answer begins with the next one. Without `#limit` it answers all.
