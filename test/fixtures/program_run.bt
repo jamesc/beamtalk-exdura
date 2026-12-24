@@ -60,7 +60,10 @@ typed Value subclass: ProgramRun
     {steps, happenings :: List} := program
     [
       self begin
+      // Some engines forget a closed execution as soon as its files have moved.
+      self notes at: #keepClosed put: (#(0, 1, 1000) at: (steps size + happenings size) % 3 + 1)
       script := #{#table => self.table, #name => "r", #steps => steps}
+      self startEngine
       self core start: RandomWorkflow id: ProgramRun rootId args: #(script)
       happenings do: [:happening :: Tuple |
         {events :: Integer, ms :: Integer, what :: Tuple} := happening
@@ -87,11 +90,13 @@ typed Value subclass: ProgramRun
   begin -> Boolean =>
     self notes keys do: [:key | self notes removeKey: key]
     ScratchStore freshDirectory: self.name
-    self startEngine
     true
 
   startEngine -> Boolean =>
-    self notes at: #core put: (ScratchCore restart: self.name limit: 3 dataDir: self dataDir)
+    kept :: Integer := self notes at: #keepClosed
+    self notes
+      at: #core
+      put: (ScratchCore restart: self.name limit: 3 dataDir: self dataDir keepClosed: kept)
     true
 
   pidOf: part :: String -> Pid | Nil =>
@@ -134,7 +139,7 @@ typed Value subclass: ProgramRun
     ScratchCore
       waitFor: "the engine to stop"
       until: [
-        #("Stopper", "Registry", "Executions", "Pool", "Tasks", "Lock")
+        #("Stopper", "Registry", "Executions", "Pool", "Tasks", "Mover", "Lock")
           allSatisfy: [:part | (self pidOf: part) isNil]
       ]
     true
@@ -196,7 +201,7 @@ typed Value subclass: ProgramRun
   /// The id of one of the executions there are.
   idAt: n :: Integer -> String =>
     n =:= 0 ifTrue: [^ProgramRun rootId]
-    ids := (self store workflowIds) reject: [:id | id =:= ProgramRun rootId]
+    ids := (ScratchStore idsIn: self store) reject: [:id | id =:= ProgramRun rootId]
     ids isEmpty ifTrue: [ProgramRun rootId] ifFalse: [ids at: (n - 1) % ids size + 1]
 
   /// Note a request, and what it raised, in the order of the requests.
@@ -238,6 +243,9 @@ typed Value subclass: ProgramRun
       // A child has a history before the registry knows of it.
       {_, {#unknownExecution, wanted}} -> wanted =:= id and: [id =/= ProgramRun rootId];
       {_, {#queryStateNotAvailable, wanted}} -> wanted =:= id and: [kind =:= #query];
+      // A new engine replays a suspended execution by itself (SPEC.md §6.3).
+      {_, {#notSuspended, wanted}} ->
+        wanted =:= id and: [kind =:= #resume and: [self hasRestartedSinceList]];
       _ -> false
     ]
     allowed ifFalse: [self wrong: "{kind} to {id} answered {outcome}"]
@@ -316,28 +324,26 @@ typed Value subclass: ProgramRun
     process := self processOf: id
     process isNil ifTrue: [^true]
     pid := process pid
-    opened := (Erlang file) open: (self store historyPath: id) with: #(#append, #raw, #binary)
     suspended := Result tryDo: [(Erlang erlang) suspend_process: pid]
     events := (Result tryDo: [self store read: id]) valueOr: #()
-    isIdle := suspended isOk and: [self isIdle: pid]
+    isOpen := events isEmpty not and: [events last isClosing not]
+    // A suspended process does not close its execution. Without that, the files
+    // could move, and this would make a new one in their place.
+    file := (suspended isOk and: [isOpen and: [self isIdle: pid]])
+      ifTrue: [
+        ((Erlang file) open: (self store historyPath: id) with: #(#append, #raw, #binary)) unwrap
+      ]
+      ifFalse: [nil]
     self noteKillOf: id
     pid kill
-    opened match: [
-      Result ok: file -> [
-        (isIdle and: [events isEmpty not and: [events last isClosing not]]) ifTrue: [
-          payload := self nextPayload
-          self log: #stale to: id payload: payload request: [EventStoreError outcomeUnknown: id]
-          event := ScratchStore
-            event: #SignalReceived
-            payload: #{#signalName => "a", #payload => payload}
-          Timer sleep: ms
-          stamped := event withEventId: events last eventId + 1 |> withTimestamp: Time nowMs
-          (Erlang file) write: file with: (EventFrame encode: #(stamped))
-        ]
-        (Erlang file) close: file
-      ] value;
-      _ -> nil
-    ]
+    file isNil ifTrue: [^true]
+    payload := self nextPayload
+    self log: #stale to: id payload: payload request: [EventStoreError outcomeUnknown: id]
+    event := ScratchStore event: #SignalReceived payload: #{#signalName => "a", #payload => payload}
+    Timer sleep: ms
+    stamped := event withEventId: events last eventId + 1 |> withTimestamp: Time nowMs
+    (Erlang file) write: file with: (EventFrame encode: #(stamped))
+    (Erlang file) close: file
     true
 
   isIdle: pid :: Pid -> Boolean =>
@@ -379,6 +385,7 @@ typed Value subclass: ProgramRun
     sizes := #()
     movedAt := Time monotonic: #millisecond
     [true] whileTrue: [
+      self notes at: #listing put: (self pidOf: "Registry")
       records := self records
       running := records reject: [:record | record isClosed]
       running isEmpty ifTrue: [^true]
@@ -400,6 +407,10 @@ typed Value subclass: ProgramRun
       Timer sleep: 2
     ]
     true
+
+  /// Whether the engine that `settle` asked for the records has died since.
+  hasRestartedSinceList -> Boolean =>
+    (self pidOf: "Registry") =/= (self notes at: #listing ifAbsent: [nil])
 
   resume: record :: ExecutionRecord -> Boolean =>
     id := record workflowId

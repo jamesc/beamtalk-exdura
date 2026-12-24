@@ -169,10 +169,13 @@ typed Object subclass: MixedLoad
 
   class printRow: label :: Object in: dir :: String -> Nil =>
     path := "{dir}/data/events"
-    histories := (File listDirectory: path) match: [
+    open := (File listDirectory: path) match: [
       Result ok: names -> names size;
       _ -> 0
     ]
+    folder := ClosedFolder path: "{dir}/data/closed"
+    closed := ClosedFolder statuses flatMap: [:status | folder keysOf: status]
+    histories := open + closed size
     LoadTest row: #(
       label,
       histories,

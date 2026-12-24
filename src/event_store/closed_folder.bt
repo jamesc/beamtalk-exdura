@@ -66,16 +66,37 @@ typed Value subclass: ClosedFolder
     ]
     foreign
 
+  /// The ids, in lower case, of the executions that closed so. Lists 256
+  /// folders and reads no file.
+  ///
+  ///   closed keysOf: #failed   // => #("order-1", ...)
+  keysOf: status :: ExecutionStatus -> List(String) =>
+    endings := status =:= #cancelled ifTrue: [#(".etf", ".cancelled")] ifFalse: [#(".etf")]
+    keys :: List(String) := #()
+    ClosedFolder parts do: [:part |
+      found :: List(String) := #()
+      (DurableFile namesIn: "{self.path}/{status asString}/{part}") do: [:name |
+        endings do: [:ending |
+          (name endsWith: ending)
+            ifTrue: [found := found addFirst: (name take: name size - ending size)]
+        ]
+      ]
+      // A marker and a history of one execution are in the same folder.
+      (found select: [:key | WorkflowId isAnyId: key]) unique
+        do: [:key | keys := keys addFirst: key]
+    ]
+    keys
+
   /// How an execution closed, or nil if none with this id, in any spelling, has
   /// its files here. Reads no file.
   ///
   ///   closed statusOf: "order-1"   // => #completed
   statusOf: workflowId :: String -> ExecutionStatus | Nil =>
-    (self pathOf: workflowId ending: ".cancelled") notNil ifTrue: [^#cancelled]
+    key := WorkflowId caseKey: (WorkflowId requireAnyId: workflowId)
+    name := "{self partOf: key}/{key}"
+    (DurableFile sizeOf: "{self.path}/cancelled/{name}.cancelled") notNil ifTrue: [^#cancelled]
     ClosedFolder statuses
-      detect: [:status |
-        (DurableFile sizeOf: (self pathFor: workflowId status: status ending: ".etf")) notNil
-      ]
+      detect: [:status | (DurableFile sizeOf: "{self.path}/{status asString}/{name}.etf") notNil]
       ifNone: [nil]
 
   /// The file of an execution with this ending, or nil if there is none.
@@ -104,5 +125,6 @@ typed Value subclass: ClosedFolder
   ///
   ///   closed folderFor: "Order-1" status: #failed   // => "data/closed/failed/9f"
   folderFor: workflowId :: String status: status :: ExecutionStatus -> String =>
-    part := (Digest sha256: (WorkflowId caseKey: workflowId)) asHex take: 2
-    "{self.path}/{status asString}/{part}"
+    "{self.path}/{status asString}/{self partOf: (WorkflowId caseKey: workflowId)}"
+
+  partOf: key :: String -> String => (Digest sha256: key) asHex take: 2

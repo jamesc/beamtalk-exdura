@@ -97,7 +97,7 @@ typed Object subclass: RandomProgram
     target := Arbitrary elements: #(0, 0, 0, 1, 2)
     // The first two are the ones that hold running activities.
     parts := Arbitrary elements: #(
-      "Tasks", "Tasks", "Pool", "Pool", "Registry", "Executions", "Stopper", "Lock"
+      "Tasks", "Tasks", "Pool", "Pool", "Registry", "Executions", "Stopper", "Lock", "Mover"
     )
     what := Arbitrary frequency: {
       {8, Arbitrary tuple: {Arbitrary constant: #signal, target, self signalName}},

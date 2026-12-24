@@ -130,7 +130,7 @@ A replay runs the workflow's code again, so that code must take the same steps e
 Measured on 2026-12-22 and 23 on a virtual machine with 4 CPUs and a very fast disk. A slower disk makes
 each step slower.
 
-- **Throughput:** about 500 to 600 workflows with five activities each per second, or about 1,300
+- **Throughput:** about 500 to 600 workflows with five activities each per second, or about 1,000
   with one. The CPU is the limit.
 - **Waiting:** 100,000 workflows that wait for a signal took about 1.5 GiB of memory, and one was
   answered about 1 ms after its signal.
@@ -142,14 +142,25 @@ each step slower.
 ## Limits
 
 - **Finished workflows are kept.** Nothing deletes the history of a finished workflow, so disk
-  use grows with every workflow you run (about 4 KiB each in the load test), and so does memory
-  (about 1.3 KiB each).
-- **A start reads every history,** those of finished workflows too, so it takes longer the more
-  there are. The same happens if an internal part of the engine crashes while the node runs. No
-  workflow is lost, but until the histories are read, requests fail with `#engineNotRunning` or
-  have to wait. In the load test that took 2 seconds with 10,000 finished workflows, and 11
-  seconds with 50,000.
+  use grows with every workflow you run (about 4 KiB each in the load test). Their files move to
+  `closed/` in the data directory. Memory and the time of a start don't grow with them.
+- **A list takes longer the more finished workflows there are,** unless it asks for `#running`
+  ones. In the load test a page of 100 took 0.3 seconds with 50,000 finished workflows, and so did
+  `client count`. A page of a rare `#workflowType` may have to read many histories.
 - **One node.** A data directory belongs to one engine at a time.
+
+## Backups
+
+Stop the engine, and copy the whole data directory:
+
+```bash
+tar -czf backup.tar.gz data
+```
+
+A copy must keep empty folders, as `tar` does. The engine makes the folders in `closed/` only once.
+If `closed/` is missing, `connect:` refuses the directory, and if a folder in it is missing, finished
+workflows that belong there can't move. Git leaves empty folders out. `tar` says that it ignores the
+sockets in `lock/`, which are not needed.
 
 ## Activity heartbeats
 
@@ -283,7 +294,8 @@ oldest one, and takes the code of its blocks. The engine notices that and goes o
   can go on from `Activity lastHeartbeatDetails`, which has the last details it sent. One that
   was already asked to cancel does not run again.
 - **A query of a closed execution** raises `{#queryStateNotAvailable, workflowId}` once its
-  handler's code is gone, or if the execution closed before its body began.
+  handler's code is gone, if the execution closed before its body began, if it closed before the
+  engine last started, or if it is not among the 1,000 that closed last.
 
 Limits:
 

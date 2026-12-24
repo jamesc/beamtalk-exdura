@@ -115,7 +115,7 @@ typed Object subclass: LoadTest
     1
       to: windows
       do: [:window |
-        known := (client list: #{}) size
+        known := client count at: #completed
         times := self
           loadFrom: client
           clients: 10
@@ -330,6 +330,10 @@ typed Object subclass: LoadTest
         to: count - known
         do: [:number | (WorkflowHandle for: "upto-{count}-{number}" client: client) result]
       known := count
+      // How far the moves to closed/ were behind the closes.
+      closed := self now
+      [client eventStore workflowIds isEmpty] whileFalse: [Timer sleep: 20]
+      Transcript show: "# moved after {LoadFigures ms: self now - closed} ms"; cr
       NodeFigures collect
       bytes := NodeFigures erlangBytes - before
       page := (1 to: 5) asList collect: [:_ |
@@ -337,18 +341,23 @@ typed Object subclass: LoadTest
         client list: #{#status => #completed, #limit => 100}
         self now - began
       ]
+      asked := self now
+      counted := client count at: #completed
+      counting := self now - asked
       cpu := NodeFigures cpuMs
       times := #(1, 2, 3) collect: [:_ | self restartOf: client]
       took := NodeFigures cpuMs - cpu
-      listed := (client list: #{#status => #completed}) size
       self row: #(
         count,
         LoadFigures ms: (LoadFigures percentile: 50 of: times),
         took div: 3,
         LoadFigures fixed: bytes / 1024 / count,
-        LoadFigures ms: (LoadFigures percentile: 50 of: page)
+        LoadFigures ms: (LoadFigures percentile: 50 of: page),
+        LoadFigures ms: counting
       )
-      listed =:= count ifFalse: [self error: "{listed} of {count} are known after a restart"]
+      left := client count at: #completed
+      (counted =:= count and: [left =:= count])
+        ifFalse: [self error: "{counted} of {count} are known, and {left} after a restart"]
     ]
     client destroy
     nil

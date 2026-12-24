@@ -1,0 +1,108 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The records that `ExduraCore list:` answers: those that the registry has in
+/// memory, and those of closed executions that are only on disk (SPEC.md §5.3).
+///
+/// `next` is nil if the page is all there is up to the filter's limit.
+/// Otherwise the page ended early because it had read as many histories as it
+/// may, and `next` is the id to go on after.
+///
+/// It is built in the process of the caller, so that a long list holds up
+/// nobody else.
+///
+/// ## Examples
+/// ```beamtalk
+/// page := ExecutionPage
+///   from: (registry list: filter)
+///   and: store
+///   filter: filter
+///   reading: 1000
+/// page records   // => #(ExecutionRecord(wf-1 completed), ...)
+/// ```
+typed Value subclass: ExecutionPage
+  field: records :: List(ExecutionRecord) = #()
+  field: next :: String | Nil = nil
+
+  /// Merge `known`, what the registry answered for `filter`, with the closed
+  /// executions of `store`, and read at most `most` histories for it, or as many as
+  /// it takes if that is nil.
+  ///
+  /// The registry must have been asked before this. Then an execution whose files
+  /// move meanwhile is in one of the two, or in both, and is answered once.
+  ///
+  ///   ExecutionPage from: known and: store filter: #{#limit => 10} reading: nil
+  class from: known :: List(ExecutionRecord)
+      and: store :: HistoryStore
+      filter: filter :: ExecutionFilter
+      reading: most :: Integer | Nil -> ExecutionPage =>
+    status := filter at: #status ifAbsent: [nil]
+    status =:= #running ifTrue: [^self records: known next: nil]
+    workflowType := filter at: #workflowType ifAbsent: [nil]
+    closed := self keysIn: store closed status: status after: (filter at: #after ifAbsent: [nil])
+    limit := filter at: #limit ifAbsent: [known size + closed size]
+    readable := most ifNil: [closed size]
+    inMemory := known
+    found :: List(ExecutionRecord) := #()
+    count := 0
+    read := 0
+    last :: String | Nil := nil
+    [count < limit and: [(inMemory isEmpty and: [closed isEmpty]) not]] whileTrue: [
+      inMemoryKey := inMemory isEmpty
+        ifTrue: [nil]
+        ifFalse: [WorkflowId caseKey: inMemory first workflowId]
+      isInMemory := inMemoryKey notNil and: [closed isEmpty or: [inMemoryKey <= closed first]]
+      isInMemory
+        ifTrue: [
+          // Its files have moved since the registry was asked, or a while ago.
+          (closed isEmpty not and: [closed first =:= inMemoryKey]) ifTrue: [closed := closed rest]
+          found := found addFirst: inMemory first
+          count := count + 1
+          inMemory := inMemory rest
+          last := inMemoryKey
+        ]
+        ifFalse: [
+          read < readable ifFalse: [^self records: found reversed next: last]
+          key := closed first
+          closed := closed rest
+          read := read + 1
+          last := key
+          (self recordOf: key in: store) match: [
+            nil -> nil;
+            record :: ExecutionRecord -> (workflowType isNil
+              or: [record workflowType =:= workflowType]
+            )
+              ifTrue: [
+                found := found addFirst: record
+                count := count + 1
+              ]
+          ]
+        ]
+    ]
+    self records: found reversed next: nil
+
+  /// The ids of closed executions, in lower case and sorted, that come after one.
+  class keysIn: closed :: ClosedFolder
+      status: status :: ExecutionStatus | Nil
+      after: after :: String | Nil -> List(String) =>
+    statuses := status isNil ifTrue: [ClosedFolder statuses] ifFalse: [#(status)]
+    keys :: List(String) := statuses flatMap: [:each | closed keysOf: each]
+    after match: [
+      id :: String -> [
+        last := WorkflowId caseKey: id
+        (keys select: [:key | key > last]) sort
+      ] value;
+      _ -> keys sort
+    ]
+
+  /// The record of a closed execution. One whose history cannot be read is
+  /// closed all the same, and its record has the reason as its `error`. Nil if
+  /// its files are gone.
+  class recordOf: key :: String in: store :: HistoryStore -> ExecutionRecord | Nil =>
+    (Result tryDo: [store recordFor: key]) match: [
+      Result ok: record -> record;
+      Result error: e -> (store closed statusOf: key) match: [
+        nil -> nil;
+        status -> (store partialRecordFor: key) withStatus: status |> withError: e message
+      ]
+    ]

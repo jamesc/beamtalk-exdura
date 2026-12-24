@@ -156,15 +156,52 @@ The node is killed while workflows sleep. When the next one starts, all their ti
 
 ## One part of the engine crashes
 
-| finished workflows | engine away ms | CPU ms |
-|---|---|---|
-| 1000 | 260.64 | 626 |
-| 10000 | 1996.72 | 4130 |
-| 50000 | 10968.13 | 22000 |
+Measured on 2026-12-23, after the histories of finished workflows got a folder of their own,
+`closed/`, and on the commit before that, on the same kind of machine:
 
-If one of the engine's six parts crashes, all of them start again and read every history, finished
-ones included. Until then no request is answered. The time grows with the number of workflows ever
-run in the data directory. A node start reads them in the same way.
+| finished workflows | engine away ms, before | after | CPU ms, before | after | KiB each in memory, before | after |
+|---|---|---|---|---|---|---|
+| 1000 | 153.54 | 23.00 | 450 | 26 | 11.03 | 7.47 |
+| 10000 | 1669.84 | 23.00 | 4106 | 13 | 1.92 | 0.95 |
+| 50000 | 9483.41 | 22.82 | 19476 | 13 | 1.58 | 0.16 |
+
+If one of the engine's seven parts crashes, all of them start again and read the histories of the
+workflows that have not finished. Before, they read every history. A node start does the same. The
+engine keeps the last 1,000 finished ones in memory, so the memory for each gets less the more there are.
+
+What asks for finished workflows now reads their folder and their histories:
+
+| finished workflows | page of 100 ms, before | after | `count` ms |
+|---|---|---|---|
+| 1000 | 0.78 | 11.74 | 39.49 |
+| 10000 | 23.73 | 72.75 | 63.41 |
+| 50000 | 136.55 | 302.15 | 303.37 |
+
+**Short workflows are a little slower.** When one closes, its files are linked into `closed/`, that
+folder is fsynced, and the old names are deleted. The workflow doesn't wait for it, and the moves
+keep up with the closes at full speed. When one starts, `closed/` is searched for its id, which takes
+four file information calls. Both take CPU time, which is the limit here:
+
+| activities | at once | workflows/s before | after | |
+|---|---|---|---|---|
+| 1 | 1 | 214 | 212 | −1 % |
+| 1 | 10 | 1007 | 874 | −13 % |
+| 1 | 100 | 1210 | 1162 | −4 % |
+| 1 | 1000 | 1272 | 1166 | −8 % |
+| 5 | 1 | 109 | 101 | −7 % |
+| 5 | 10 | 491 | 463 | −6 % |
+| 5 | 100 | 601 | 566 | −6 % |
+| 5 | 1000 | 584 | 552 | −5 % |
+
+These are means of three runs for each version, which took turns. Runs of the same version differ by
+up to 47 %. Two things that were tried:
+
+- **The registry searched `closed/` itself** at first. Every start goes through that one process, and
+  with 100 and more at once the loss was 15 % with one activity.
+- **Moving up to 200 workflows together,** with one fsync for each folder, made no difference, as the
+  CPU is the limit and not the disk.
+
+The tables above are from one run each. The other numbers in this document are from before the change.
 
 ## One long history
 
@@ -195,7 +232,8 @@ process of a random workflow is killed each second, and a part of the engine eac
   engine were killed. None was lost, left open or suspended, and no result was wrong.
 - Processes and open files stay level.
 - Disk use is about 4 KiB for each execution.
-- Memory grows by about 1.3 KiB for each finished execution, after garbage collection.
+- Memory grew by about 1.3 KiB for each finished execution, after garbage collection. It no longer
+  does (see "One part of the engine crashes").
 - CPU time grows from 19 to 50 seconds a minute at the same load. All of that growth comes from the
   kills, and a part of it is fixed since. The next section has the numbers.
 

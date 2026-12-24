@@ -1,0 +1,477 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Executions whose files have moved to `closed/` (SPEC.md §9), and which the
+/// engine may have forgotten (§5.3).
+///
+/// `ClosedHistoriesTest` has the move itself, and a crash at each point of it.
+typed TestCase subclass: ClosedExecutionsTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "closedExecutionsTest"
+    self
+
+  tearDown -> Nil =>
+    self engine open
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  core -> ExduraCore => self engine core
+
+  store -> HistoryStore => ScratchCore storeOf: "closedExecutionsTest"
+
+  token -> String => "0123456789abcdef0123456789abcdef"
+
+  childId -> String => "{self token}#2"
+
+  reasonOf: block :: Block(Object) -> Object | Nil =>
+    ScratchStore reasonFrom: block
+
+  /// Put a history on disk whose run token is `self token`.
+  given: id :: String
+      steps: steps :: List
+      parent: parentId :: String | Nil
+      policy: policy :: Symbol | Nil
+      after: events :: List(ExduraEvent) -> Nil =>
+    started := ScratchStore
+      event: #WorkflowStarted
+      payload: #{
+        #workflowId => id,
+        #workflowType => "ScriptedWorkflow",
+        #args => #((self engine script: steps)),
+        #runToken => self token,
+        #parentWorkflowId => parentId,
+        #parentClosePolicy => policy
+      }
+    self store append: id after: 0 events: (events addFirst: started)
+    nil
+
+  given: id :: String steps: steps :: List after: events :: List(ExduraEvent) -> Nil =>
+    self given: id steps: steps parent: nil policy: nil after: events
+
+  completed: result :: Object -> ExduraEvent =>
+    ScratchStore event: #WorkflowCompleted payload: #{#result => result}
+
+  failed: error :: String -> ExduraEvent =>
+    ScratchStore event: #WorkflowFailed payload: #{#error => error}
+
+  cancelled -> ExduraEvent =>
+    ScratchStore event: #WorkflowCancelled payload: #{}
+
+  /// Change a byte in the last frame of a moved history.
+  damage: id :: String -> Nil =>
+    status := (self store closed statusOf: id) ifNil: [self error: "{id} has not moved"]
+    path := self pathOf: id status: status
+    bytes := (File readBinary: path) unwrap
+    size := bytes size
+    last := bytes part: size - 1 size: 1
+    other := last =:= <<0:8>> ifTrue: [<<1:8>>] ifFalse: [<<0:8>>]
+    kept := bytes part: 0 size: size - 1
+    (File writeBinary: path contents: <<kept/binary, other/binary>>) unwrap
+    nil
+
+  pathOf: id :: String status: status :: ExecutionStatus -> String =>
+    self store closed pathFor: id status: status ending: ".etf"
+
+  idsOf: records :: List(ExecutionRecord) -> List(String) =>
+    records collect: [:record | record workflowId]
+
+  // === One that the engine has forgotten ===
+  testAForgottenExecutionAnswersFromItsHistory -> Nil =>
+    self engine restartKeeping: 0
+    self engine run: "Wf-1" steps: #({#now}, {#random})
+    self engine run: "wf-2" steps: #({#fail, "boom"})
+    result := self core resultOf: "Wf-1" timeout: 10000
+    #("Wf-1", "wf-2") do: [:id | self engine awaitForgotten: id]
+    self assert: self store workflowIds isEmpty
+    record := self core getExecution: "Wf-1"
+    self assert: record status equals: #completed
+    self assert: record result equals: result
+    self assert: (self core resultOf: "Wf-1" timeout: 10000) equals: result
+    self assert: (self core getExecution: "wf-2") error equals: "boom"
+    self should: [self core resultOf: "wf-2" timeout: 10000] raise: #user_error
+    self
+      assert: (self reasonOf: [self core signal: "Wf-1" name: "a" payload: 1])
+      equals: {#notRunning, "Wf-1"}
+    self
+      assert: (self reasonOf: [self core cancel: "Wf-1"])
+      equals: {#notRunning, "Wf-1"}
+    self
+      assert: (self reasonOf: [self core resume: "Wf-1"])
+      equals: {#notSuspended, "Wf-1"}
+    self
+      assert: (self reasonOf: [self core query: "Wf-1" name: "status"])
+      equals: {#queryStateNotAvailable, "Wf-1"}
+
+  // As for one in memory.
+  testAForgottenIdIsTakenInEverySpelling -> Nil =>
+    self engine restartKeeping: 0
+    self engine run: "Order-1" steps: #({#now})
+    self engine awaitForgotten: "Order-1"
+    stored := self store read: "Order-1"
+    #("Order-1", "order-1", "ORDER-1") do: [:id |
+      self
+        assert: (self reasonOf: [self engine run: id steps: #({#now})])
+        equals: {#executionExists, "Order-1"}
+    ]
+    self assert: (self store read: "Order-1") equals: stored
+    #("order-1", "ORDER-1", "order-2") do: [:id |
+      self
+        assert: (self reasonOf: [self core getExecution: id])
+        equals: {#unknownExecution, id}
+      self
+        assert: (self reasonOf: [self core cancel: id])
+        equals: {#unknownExecution, id}
+      self
+        assert: (self reasonOf: [self core resultOf: id timeout: 1000])
+        equals: {#unknownExecution, id}
+    ]
+
+  testTheLastOnesToMoveStayInMemory -> Nil =>
+    self engine restartKeeping: 2
+    #("wf-4", "wf-3", "wf-2", "wf-1") do: [:id |
+      self engine run: id steps: #({#now})
+      self engine await: id
+      self engine awaitMoved: id
+    ]
+    #("wf-4", "wf-3") do: [:id | self engine awaitForgotten: id]
+    self
+      assert: self core registry statuses keys sort
+      equals: #("wf-1", "wf-2")
+    self
+      assert: (self core query: "wf-1" name: "status")
+      equals: "new"
+    self
+      assert: (self reasonOf: [self core query: "wf-3" name: "status"])
+      equals: {#queryStateNotAvailable, "wf-3"}
+
+  // === The move ===
+  testAnExecutionThatClosedBeforeACrashIsMovedAtTheNextStart -> Nil =>
+    self given: "wf-1" steps: #() after: #(self completed: 1)
+    self given: "wf-2" steps: #() after: #(self failed: "boom")
+    self given: "wf-3" steps: #({#signal, "go", #infinity}) after: #()
+    // The crash came after the first step of this move.
+    from := self store historyPath: "wf-2"
+    DurableFile link: from to: (self pathOf: "wf-2" status: #failed)
+    self engine restartKeeping: 0
+    #("wf-1", "wf-2") do: [:id | self engine awaitForgotten: id]
+    self assert: self store workflowIds equals: #("wf-3")
+    self assert: (self core getExecution: "wf-1") result equals: 1
+    self assert: (self core getExecution: "wf-2") error equals: "boom"
+    self core signal: "wf-3" name: "go" payload: 7
+    self assert: (self core resultOf: "wf-3" timeout: 10000) equals: #(7)
+
+  testAMoveThatFailedIsTriedAgain -> Nil =>
+    self engine restartKeeping: 0
+    folder := self store closed folderFor: "wf-1" status: #completed
+    (File deleteAll: folder) unwrap
+    self engine run: "wf-1" steps: #({#now})
+    // Its last one is a move too, so the first has been tried when this is done.
+    self engine await: "wf-1"
+    self engine run: "wf-2" steps: #({#now})
+    self engine awaitForgotten: "wf-2"
+    self assert: self store workflowIds equals: #("wf-1")
+    self assert: (self core getExecution: "wf-1") status equals: #completed
+    self assert: (self core query: "wf-1" name: "status") equals: "new"
+    (File mkdirAll: folder) unwrap
+    // The timer would do this after a minute.
+    self core registry moveAgain!
+    self engine awaitForgotten: "wf-1"
+    self assert: self store workflowIds isEmpty
+
+  // The engine starts again, and nothing is lost or run twice.
+  testTheMoverIsKilled -> Nil =>
+    self engine open
+    self engine run: "wf-1" steps: #({#activity, "a"}, {#signal, "go", #infinity})
+    self engine await: "wf-1" event: #ActivityCompleted
+    pool := self engine poolPid
+    mover :: Pid := (Erlang erlang) whereis: #closedExecutionsTestMover
+    mover kill
+    self engine awaitNextEngineAfter: pool
+    self core signal: "wf-1" name: "go" payload: 7
+    self assert: (self core resultOf: "wf-1" timeout: 10000) equals: #(1, 7)
+    self assert: (self engine attemptsOf: "a") equals: 1
+
+  // The next process of a closed execution writes nothing.
+  testAProcessThatIsStartedForAForgottenExecutionStops -> Nil =>
+    self engine restartKeeping: 0
+    self engine run: "wf-1" steps: #({#now})
+    self engine awaitForgotten: "wf-1"
+    before := ScratchStore filesOf: self store
+    process := ScratchCore resume: "wf-1" in: self core named: "closedExecutionsTest"
+    ScratchCore waitFor: "the process to stop" until: [process isAlive not]
+    self engine awaitForgotten: "wf-1"
+    self assert: (ScratchStore filesOf: self store) equals: before
+    self assert: (self core getExecution: "wf-1") status equals: #completed
+
+  testOnlyTheLastRunIsMoved -> Nil =>
+    self engine restartKeeping: 0
+    self engine run: "wf-1" steps: #({#random}, {#again, #({#now}, {#again, #({#sleep, 1})})})
+    self assert: (self core resultOf: "wf-1" timeout: 10000) equals: #(nil)
+    self engine awaitForgotten: "wf-1"
+    types := #(#WorkflowStarted, #TimerStarted, #TimerFired, #WorkflowCompleted)
+    self assert: (self engine typesOf: "wf-1") equals: types
+    self assert: (ScratchStore filesOf: self store) keys equals: #("wf-1.etf")
+
+  // === Parents and children ===
+  childStarted: steps :: List -> ExduraEvent =>
+    ScratchStore
+      event: #ChildWorkflowStarted
+      payload: #{
+        #childWorkflowId => self childId,
+        #workflowType => "ScriptedWorkflow",
+        #args => #((self engine script: steps)),
+        #parentClosePolicy => #terminate
+      }
+
+  /// Put a parent on disk that waits for its child, and the child in `closed/`.
+  givenClosedChild: closing :: ExduraEvent status: status :: ExecutionStatus -> Nil =>
+    steps := #({#activity, "child"})
+    self
+      given: "wf-1"
+      steps: #({#child, #c, steps, #{}}, {#result, #c, #infinity})
+      after: #(self childStarted: steps)
+    self given: self childId steps: steps parent: "wf-1" policy: #terminate after: #(closing)
+    self store moveClosed: self childId status: status
+    nil
+
+  testAParentCollectsAChildThatHasMoved -> Nil =>
+    self engine open
+    self givenClosedChild: (self completed: #(5)) status: #completed
+    self engine restart
+    self assert: (self core resultOf: "wf-1" timeout: 10000) equals: #(self childId, #(5))
+    self assert: (self engine attemptsOf: "child") equals: 0
+
+  testAParentHearsOfAFailedChildThatHasMoved -> Nil =>
+    self givenClosedChild: (self failed: "boom") status: #failed
+    self engine restart
+    result := self core resultOf: "wf-1" timeout: 10000
+    self assert: result equals: #(self childId, {#raised, #Error, "Child workflow failed: boom"})
+
+  testAParentIsSuspendedIfTheResultOfItsChildCannotBeRead -> Nil =>
+    self givenClosedChild: (self completed: #(5)) status: #completed
+    path := self pathOf: self childId status: #completed
+    whole := (File readBinary: path) unwrap
+    self damage: self childId
+    self engine restart
+    record := self engine await: "wf-1"
+    self assert: (record suspended includesSubstring: "The result of its child cannot be read")
+    (File writeBinary: path contents: whole) unwrap
+    self core resume: "wf-1"
+    self assert: (self core resultOf: "wf-1" timeout: 10000) equals: #(self childId, #(5))
+
+  /// Put a parent in `closed/`, and a child of it that still runs on disk. Answers
+  /// the child's record once it has closed.
+  childAfter: closing :: ExduraEvent status: status :: ExecutionStatus -> ExecutionRecord =>
+    self given: "wf-1" steps: #() after: #(closing)
+    self
+      given: self childId
+      steps: #({#signal, "never", #infinity})
+      parent: "wf-1"
+      policy: #terminate
+      after: #()
+    self store moveClosed: "wf-1" status: status
+    self engine restart
+    self engine await: self childId
+
+  testAChildEndsAsItsParentThatHasMovedAsks -> Nil =>
+    child := self childAfter: (self completed: 1) status: #completed
+    self assert: child status equals: #failed
+    self assert: child error equals: "Parent workflow closed"
+
+  testAChildIsCancelledWithAParentThatHasMoved -> Nil =>
+    self assert: (self childAfter: self cancelled status: #cancelled) status equals: #cancelled
+
+  // The folder says how it closed.
+  testAChildOfADamagedParentIsCancelledToo -> Nil =>
+    self given: "wf-1" steps: #() after: #(self cancelled)
+    self store moveClosed: "wf-1" status: #cancelled
+    self damage: "wf-1"
+    self
+      given: self childId
+      steps: #({#signal, "never", #infinity})
+      parent: "wf-1"
+      policy: #terminate
+      after: #()
+    self engine restart
+    self assert: (self engine await: self childId) status equals: #cancelled
+
+  // The parent's run that started this child ended in a continue-as-new. The
+  // cancel was one of a later run.
+  testAChildOfAnEarlierRunIsNotCancelled -> Nil =>
+    self given: "wf-1" steps: #() after: #(self cancelled)
+    self store moveClosed: "wf-1" status: #cancelled
+    earlier := "fedcba9876543210fedcba9876543210#2"
+    self
+      given: earlier
+      steps: #({#signal, "never", #infinity})
+      parent: "wf-1"
+      policy: #terminate
+      after: #()
+    self engine restart
+    child := self engine await: earlier
+    self assert: child status equals: #failed
+    self assert: child error equals: "Parent workflow closed"
+
+  // Everything about a family is forgotten at once.
+  testFamiliesCloseWhileTheyAreForgotten -> Nil =>
+    self engine open
+    self engine restartKeeping: 0
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    steps := #({#child, #c, #({#activity, "x"}), #{}}, {#result, #c, #infinity})
+    ids do: [:id | self engine run: id steps: steps]
+    ids do: [:id |
+      result :: List := self core resultOf: id timeout: 10000
+      self assert: result size equals: 2
+    ]
+    ids do: [:id | self engine awaitForgotten: id]
+    self assert: (self core statusCounts at: #completed) equals: 40
+
+  // === Lists ===
+
+  /// Put closed executions of two types and a running one on disk, and start an
+  /// engine that knows only the running one.
+  givenMany -> List(String) =>
+    ids := (10 to: 39) asList collect: [:n | "Wf-{n}"]
+    ids do: [:id |
+      rare := id =:= "Wf-31"
+      started := ScratchStore started: id
+      typed := rare
+        ifTrue: [started withPayload: (started payload at: #workflowType put: "RareWorkflow")]
+        ifFalse: [started]
+      self store append: id after: 0 events: #(typed, self completed: id)
+      self store moveClosed: id status: #completed
+    ]
+    self given: "wf-25x" steps: #({#signal, "go", #infinity}) after: #()
+    self given: "wf-40" steps: #() after: #(self failed: "boom")
+    self store moveClosed: "wf-40" status: #failed
+    self engine restart
+    self assert: self core registry statuses keys equals: #("wf-25x")
+    ids
+
+  testAListHasThoseInMemoryAndThoseOnDisk -> Nil =>
+    ids := self givenMany
+    all := (ids ++ #("wf-25x", "wf-40")) sort: [:a :b | a lowercase < b lowercase]
+    self assert: (self idsOf: (self core list: #{})) equals: all
+    self assert: (self idsOf: (self core list: #{#status => #running})) equals: #("wf-25x")
+    self assert: (self idsOf: (self core list: #{#status => #failed})) equals: #("wf-40")
+    self assert: (self idsOf: (self core list: #{#status => #completed})) equals: ids
+    page := self core list: #{#limit => 3, #after => "wf-24"}
+    self assert: (self idsOf: page) equals: #("Wf-25", "wf-25x", "Wf-26")
+    self assert: (self reasonOf: [self core list: #{#limit => 0}]) equals: {#invalidLimit, 0}
+
+  after: page :: ExecutionPage in: filter :: ExecutionFilter -> ExecutionFilter =>
+    next := page next ifNil: [self error: "There is no next page"]
+    filter at: #after put: next
+
+  testAPageOfARareTypeEndsAfterSoManyHistories -> Nil =>
+    self givenMany
+    filter := #{#workflowType => "RareWorkflow", #limit => 5}
+    self assert: (self idsOf: (self core list: filter)) equals: #("Wf-31")
+    first := self core page: filter reading: 10
+    self assert: first records isEmpty
+    self assert: first next equals: "wf-19"
+    second := self core page: (self after: first in: filter) reading: 10
+    self assert: second records isEmpty
+    third := self core page: (self after: second in: filter) reading: 10
+    self assert: (self idsOf: third records) equals: #("Wf-31")
+    self assert: third next equals: "wf-39"
+    last := self core page: (self after: third in: filter) reading: 10
+    self assert: last records isEmpty
+    self assert: last next isNil
+
+  // The registry trusts a caller that has just looked, and else looks itself. In
+  // each case the id closed and moved after the caller looked.
+  testAnIdThatMovesWhileACallerLooksIsTaken -> Nil =>
+    // The first engine drops an execution at once, the second keeps it a while.
+    #(0, 60000) do: [:delay |
+      self engine restartKeeping: 0 for: delay
+      id := "wf-{delay}"
+      // So that the caller looks later than the engine started.
+      self engine run: "before-{delay}" steps: #({#sleep, 5})
+      self engine await: "before-{delay}"
+      looked := Time monotonic: #millisecond
+      self engine run: id steps: #({#now})
+      self engine await: id
+      self engine awaitMoved: id
+      delay =:= 0 ifTrue: [self engine awaitForgotten: id]
+      self assert: (self startAgain: id absentAt: looked) equals: {#executionExists, id}
+      // The next engine never knew it, however short ago the caller looked.
+      looked := Time monotonic: #millisecond
+      self engine restartKeeping: 0 for: 60000
+      self assert: (self startAgain: id absentAt: looked) equals: {#executionExists, id}
+    ]
+
+  // The same for a child. One that is started a second time would do its work twice.
+  testAChildThatMovesWhileItsParentLooksIsNotStartedAgain -> Nil =>
+    #(0, 60000) do: [:delay |
+      self engine restartKeeping: 0 for: delay
+      self engine run: "before-{delay}" steps: #({#sleep, 5})
+      self engine await: "before-{delay}"
+      child := ExecutionRecord new: #{
+        #workflowId => "0123456789abcdef0123456789abcdef#{delay + 2}",
+        #workflowType => "ScriptedWorkflow",
+        #args => #((self engine script: #({#now}))),
+        #parentWorkflowId => "no-parent",
+        #parentClosePolicy => #abandon
+      }
+      id := child workflowId
+      looked := Time monotonic: #millisecond
+      self core registry startChild: child absentAt: looked
+      self engine awaitMoved: id
+      events := self store read: id
+      delay =:= 0
+        ifTrue: [
+          self engine awaitForgotten: id
+          self assert: (self core registry startChild: child absentAt: looked) isNil
+        ]
+        ifFalse: [
+          known := self core registry startChild: child absentAt: looked
+          self assert: known status equals: #completed
+        ]
+      looked := Time monotonic: #millisecond
+      self engine restartKeeping: 0 for: 60000
+      self assert: (self core registry startChild: child absentAt: looked) isNil
+      self assert: (self store read: id) equals: events
+      self assert: self store workflowIds isEmpty
+    ]
+
+  startAgain: id :: String absentAt: time :: Integer -> Object =>
+    self reasonOf: [self core registry start: ScriptedWorkflow id: id args: #(#()) absentAt: time]
+
+  testTheCountsNeedNoHistory -> Nil =>
+    self givenMany
+    self damage: "Wf-12"
+    self given: "wf-cancelled" steps: #() after: #(self cancelled)
+    self store markCancelled: (ExecutionRecord new: #{#workflowId => "wf-marked"})
+    (File writeAll: (self store historyPath: "wf-damaged") contents: "x") unwrap
+    self engine restart
+    self
+      assert: self core statusCounts
+      equals: #{#running => 2, #suspended => 1, #completed => 30, #failed => 1, #cancelled => 2}
+
+  // === Damage ===
+  testADamagedClosedHistoryIsReported -> Nil =>
+    self given: "wf-1" steps: #() after: #(self completed: 1)
+    self given: "wf-2" steps: #() after: #(self completed: 2)
+    #("wf-1", "wf-2") do: [:id | self store moveClosed: id status: #completed]
+    self damage: "wf-1"
+    self engine restart
+    {kind, id, _offset} := self reasonOf: [self core getExecution: "wf-1"]
+    self assert: {kind, id} equals: {#damaged, "wf-1"}
+    #[first, second] := (self core list: #{#status => #completed}) asArray
+    self assert: first workflowId equals: "wf-1"
+    self assert: first status equals: #completed
+    self assert: first workflowType equals: "ScriptedWorkflow"
+    self assert: (first error includesSubstring: "damaged")
+    self
+      assert: second result
+      equals: 2
+    self
+      assert: (self reasonOf: [self engine run: "wf-1" steps: #({#now})])
+      equals: {#executionExists, "wf-1"}

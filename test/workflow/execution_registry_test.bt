@@ -66,7 +66,7 @@ typed TestCase subclass: ExecutionRegistryTest
       self assert: (ScratchStore reasonFrom: [self pass: id]) equals: {#executionExists, "Order-1"}
     ]
     self assert: (self store read: "Order-1") equals: stored
-    self assert: self store workflowIds equals: #("Order-1")
+    self assert: (ScratchStore idsIn: self store) equals: #("Order-1")
 
   testAnIdOfARunningExecutionIsRefused -> Nil =>
     self run: "wf-1" activity: GateActivity method: #pass: with: #(self.table, "a") options: #{}
@@ -94,15 +94,14 @@ typed TestCase subclass: ExecutionRegistryTest
     self assert: (ScratchStore reasonFrom: [self pass: "wf-1"]) equals: {#executionExists, "wf-1"}
 
   testAnExecutionWhoseHistoryIsDamagedIsSuspended -> Nil =>
-    self pass: "wf-1"
-    self await: "wf-1"
+    self store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
     path := "{self store dataDir}/events/wf-1.etf"
     (File appendBinary: path contents: <<0:128>>) unwrap
     self restart
     record := self engine getExecution: "wf-1"
     self assert: record status equals: #running
     self assert: (record suspended includesSubstring: "The history of wf-1 is damaged")
-    self assert: record workflowType equals: "PassthroughWorkflow"
+    self assert: record workflowType equals: "OrderWorkflow"
     self assert: (ScratchStore reasonFrom: [self pass: "wf-1"]) equals: {#executionExists, "wf-1"}
 
   // A first append that was cut short was never acknowledged.

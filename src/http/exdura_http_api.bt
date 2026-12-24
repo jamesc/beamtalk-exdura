@@ -43,6 +43,12 @@ typed Value subclass: ExduraHttpApi
   ///   ExduraHttpApi largestLimit   // => 1000
   class largestLimit -> Integer => 1000
 
+  /// The most histories of closed executions that the list route reads for one
+  /// answer.
+  ///
+  ///   ExduraHttpApi mostRead   // => 1000
+  class mostRead -> Integer => 1000
+
   // === Helpers ===
 
   /// Parse a request body as JSON. Answers an error for one that is not UTF-8
@@ -115,6 +121,7 @@ typed Value subclass: ExduraHttpApi
     error match: [
       problem :: EventStoreError -> problem reason match: [
         {#outcomeUnknown, _} -> true;
+        {#damaged, _, _} -> true;
         {#queryFailed, _, _} -> true;
         reason -> (self statusForReason: reason) =/= 500
       ];
@@ -177,6 +184,10 @@ typed Value subclass: ExduraHttpApi
   /// List the executions that `?status=` and `?workflowType=` select, at most
   /// `?limit=` of them. If there are more, the answer has `next`, the value of
   /// `?after=` for the page that follows. An empty parameter counts as absent.
+  ///
+  /// It reads at most `mostRead` histories of closed executions, so that a rare
+  /// `?workflowType=` does not keep a request waiting for all of them. The page can
+  /// then be empty and have a `next`.
   list: request :: HTTPRequest -> HTTPResponse =>
     query := request queryParams
     statusText := query at: "status" ifAbsent: [""]
@@ -198,10 +209,12 @@ typed Value subclass: ExduraHttpApi
     status ifNotNil: [:wanted | filter := filter at: #status put: wanted]
     after ifNotNil: [:id | filter := filter at: #after put: id]
     workflowType isEmpty ifFalse: [filter := filter at: #workflowType put: workflowType]
-    found := self core list: filter
+    listed := self core page: filter reading: ExduraHttpApi mostRead
+    found := listed records
     page := found take: limit
-    found size > limit ifFalse: [^self jsonResponse: 200 body: #{"workflows" => page}]
-    next := self cursorFor: page last workflowId
+    last := found size > limit ifTrue: [page last workflowId] ifFalse: [listed next]
+    last isNil ifTrue: [^self jsonResponse: 200 body: #{"workflows" => page}]
+    next := self cursorFor: last
     self jsonResponse: 200 body: #{"workflows" => page, "next" => next}
 
   /// Answer the record of an execution.

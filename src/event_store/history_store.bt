@@ -511,8 +511,7 @@ typed Value subclass: HistoryStore
     last := events last
     record isClosed ifTrue: [
       // The process that closed it may have died before the sync.
-      DurableFile sync: (self historyPath: workflowId)
-      DurableFile syncDirectory: self eventsDir
+      self syncClosed: workflowId
       ^record
     ]
     last eventType =:= #WorkflowContinuedAsNew ifFalse: [^record]
@@ -568,6 +567,16 @@ typed Value subclass: HistoryStore
 
   remove: path :: String -> String =>
     DurableFile remove: path
+    path
+
+  /// Flush the history of a closed execution, unless it has moved meanwhile: a
+  /// process of an engine whose supervisor was killed may still do that.
+  syncClosed: workflowId :: String -> String =>
+    path := self historyPath: workflowId
+    [DurableFile sync: path]
+      on: EventStoreError
+      do: [:e | (e reason =:= {#io, path, #enoent}) ifFalse: [e pass]]
+    DurableFile syncDirectory: self eventsDir
     path
 
   // === Continue-as-new ===

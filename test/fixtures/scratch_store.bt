@@ -59,9 +59,50 @@ typed Object subclass: ScratchStore
   ///
   ///   ScratchStore framesAt: "_build/bt-test-tmp/my-test/events/wf-1.etf"
   class framesAt: path :: String -> Binary =>
-    bytes := (File readBinary: path) unwrap
+    self framesIn: (File readBinary: path) unwrap
+
+  /// The contents of a history file after its header, if it has one.
+  class framesIn: bytes :: Binary -> Binary =>
     skipped := (FileIdentity isHeaded: bytes) ifTrue: [FileIdentity headerSize] ifFalse: [0]
     bytes part: skipped size: bytes size - skipped
+
+  /// The files of all executions in a data directory by their names, in lower case,
+  /// with their contents as `framesAt:` has them. It does not matter which of them
+  /// have moved to `closed/`, or do so meanwhile.
+  ///
+  ///   ScratchStore filesOf: store   // => #{"wf-1.etf" => <<...>>}
+  class filesOf: store :: HistoryStore -> Dictionary(String, Binary) =>
+    found := #{}
+    // Files move in this direction only, so this misses none.
+    folders := #("{store dataDir}/events")
+      ++ (ClosedFolder statuses flatMap: [:status |
+        ClosedFolder parts collect: [:part | "{store dataDir}/closed/{status asString}/{part}"]
+      ]
+      )
+    folders do: [:folder |
+      (DurableFile namesIn: folder) reject: [:name | name =:= "staging"]
+        |> do: [:name |
+          (DurableFile contentsOf: "{folder}/{name}") match: [
+            nil -> nil;
+            bytes :: Binary -> found := found at: name lowercase put: (self framesIn: bytes)
+          ]
+        ]
+    ]
+    found
+
+  /// The ids of all executions in a data directory that have a history, sorted.
+  ///
+  ///   ScratchStore idsIn: store   // => #("wf-1")
+  class idsIn: store :: HistoryStore -> List(String) =>
+    open := store workflowIds
+    keys := open collect: [:id | WorkflowId caseKey: id]
+    moved := ClosedFolder statuses flatMap: [:status | store closed keysOf: status]
+      |> reject: [:key :: String | keys includes: key]
+      |> collect: [:key |
+        id :: String := store closedIdOf: key
+        id
+      ]
+    (open ++ moved) sort
 
   /// Every file under `path`, with its contents. That is `framesAt:` for a
   /// history. The sockets of a `DirectoryLock` have none, and are left out.

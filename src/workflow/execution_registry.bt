@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// What `admit:process:` answers. `#again` means that an earlier process of the
-/// execution died or suspended it.
-type Admission = #first | #again | #refused
+/// execution died or suspended it, and `#closed` that one has closed it.
+type Admission = #first | #again | #closed | #refused
 
 /// What `list:` selects. An absent `#status` or `#workflowType` matches every
 /// execution. `#limit` is the most records to answer, and `#after` an id: the
@@ -23,6 +23,11 @@ type ExecutionFilter = #{
 /// caller when that report comes. So it is with `recordOnceClosed:timeout:`.
 /// It runs no code of a workflow. The records are a view of the histories,
 /// read from disk when the registry starts.
+///
+/// It keeps the open executions, and the ones that closed last. The files of a
+/// closed one move to `closed/` through the `HistoryMover`. One whose files have
+/// moved can be dropped here, and the caller of a request then reads its history
+/// (`ExduraCore`).
 ///
 /// Having read them all, it resumes every execution that has not closed, each
 /// in its own process. An execution that is neither closed nor suspended
@@ -46,12 +51,29 @@ typed Server subclass: ExecutionRegistry
   state: pool :: Symbol
   state: tasks :: Symbol
   state: executions :: Symbol
+  state: mover :: Symbol
+  // How many closed executions it keeps, besides those that have not moved yet.
+  state: keepClosed :: Integer = 1000
+  // For how many milliseconds it keeps each of them at least. See `isAbsent:since:`.
+  state: dropDelay :: Integer = 2000
   state: heartbeatWriteInterval :: Integer = 5000
   // Keyed by `WorkflowId caseKey:`, because ids are unique regardless of case.
   state: entries :: Dictionary(String, RegistryEntry) = #{}
   // When each execution's process was admitted, and how often one was lost to a
   // reload, by the same key.
   state: losses :: Dictionary(String, ReloadLosses) = #{}
+  // The closed executions that are to move, each `{workflowId, status}`; those
+  // whose move failed; and whether the mover has some just now.
+  state: movesDue :: Queue(Tuple) = Queue new
+  state: movesFailed :: List(Tuple) = #()
+  state: isMoving :: Boolean = false
+  // The entries whose files have moved, each `{key, time}`, the first one first,
+  // how many there are, and whether a timer is to drop some.
+  state: moved :: Queue(Tuple) = Queue new
+  state: movedCount :: Integer = 0
+  state: isDropDue :: Boolean = false
+  // When everything in `events/` had been entered here.
+  late state: knowsSince :: Integer
   // Whether the engine is stopping its executions. It then starts no more.
   state: stopping :: Boolean = false
 
@@ -65,12 +87,23 @@ typed Server subclass: ExecutionRegistry
   ///   ExecutionRegistry crashWindow   // => 60000
   class crashWindow -> Integer => 60000
 
+  /// How many executions the mover gets at a time.
+  ///
+  ///   ExecutionRegistry movesAtOnce   // => 16
+  class movesAtOnce -> Integer => 16
+
+  /// How long to wait after a move failed, in milliseconds.
+  ///
+  ///   ExecutionRegistry moveRetryDelay   // => 60000
+  class moveRetryDelay -> Integer => 60000
+
   initialize -> Nil =>
     self continueWith: #recover
     nil
 
-  /// Bring back every execution on disk (SPEC.md §6.2). It runs before the
-  /// first message is handled.
+  /// Bring back every execution in `events/` (SPEC.md §6.2). It runs before the
+  /// first message is handled. One that has closed there was not moved before the
+  /// engine stopped, and is moved now.
   ///
   /// All records are there before the first process starts, because a
   /// child's process reads its parent's record, and a parent's those of its
@@ -84,10 +117,14 @@ typed Server subclass: ExecutionRegistry
     self.store workflowIds do: [:id |
       (self recoverRecord: id) match: [
         nil -> nil;
-        record ->
+        record -> [
           self.entries := self.entries at: (WorkflowId caseKey: id) put: (self entryFor: record)
+          record isClosed ifTrue: [self moveLater: record]
+        ] value
       ]
     ]
+    self.knowsSince := self now
+    self moveNext
     open := self.entries values collect: [:entry | entry record]
       |> select: [:record | record isClosed not and: [record suspended isNil]]
     FileLimit check: open size
@@ -134,20 +171,32 @@ typed Server subclass: ExecutionRegistry
   /// Start an execution, and answer its id once `WorkflowStarted` is on
   /// stable storage.
   ///
-  /// Raises an `EventStoreError` if the id is not allowed or already has an
-  /// execution, running or closed (SPEC.md §4.7, §8), if the node has no room
-  /// for another process, or if the history cannot be written.
+  /// Raises an `EventStoreError` if the id is not allowed or already has an execution, running or
+  /// closed, in memory or in `closed/` (SPEC.md §4.7, §8), if the node has no room for another
+  /// process, or if the history cannot be written.
   ///
   ///   registry start: OrderWorkflow id: "order-123" args: #(order)
   start: workflowClass :: Workflow class id: workflowId :: String args: args :: List -> String =>
+    self start: workflowClass id: workflowId args: args absentAt: nil
+
+  /// Like `start:id:args:`, for a caller that has looked into `closed/` itself
+  /// and did not find the id. `time` is that of the monotonic clock in
+  /// milliseconds before it looked. So this process, which serves all executions,
+  /// does not wait for the disk. It looks itself only if that is too long ago.
+  ///
+  ///   registry start: OrderWorkflow id: "order-123" args: #(order) absentAt: time
+  start: workflowClass :: Workflow class
+      id: workflowId :: String
+      args: args :: List
+      absentAt: time :: Integer | Nil -> String =>
     key := WorkflowId caseKey: (WorkflowId requireCallerId: workflowId)
     self.entries
       at: key
-      ifPresent: [:entry |
-        EventStoreError
-          signal: "Workflow id {workflowId} already has an execution ({entry record workflowId})"
-          reason: {#executionExists, entry record workflowId}
-      ]
+      ifPresent: [:entry | self.store refuseUsed: workflowId for: entry record workflowId]
+    (self isAbsent: workflowId since: time) ifFalse: [
+      id := (self.store closedIdOf: workflowId) ifNil: [workflowId]
+      self.store refuseUsed: workflowId for: id
+    ]
     workflowType := workflowClass name asString
     record := ExecutionRecord new: #{
       #workflowId => workflowId,
@@ -163,16 +212,25 @@ typed Server subclass: ExecutionRegistry
     workflowId
 
   /// Start a child of a running execution, unless its id has an execution
-  /// already (SPEC.md §4.7). Answers the record of the child's execution.
+  /// already (SPEC.md §4.7). Answers the record of the child's execution, or nil
+  /// if it has closed and is no longer in memory. The caller then reads that.
   ///
   /// `record` has the child's id, class, arguments, parent and close policy.
-  /// Every execution on disk was entered here at the start, so one that is
-  /// not entered has neither a history nor a `.cancelled` marker.
+  /// Every execution in `events/` was entered here at the start, and is dropped
+  /// only when its files are in `closed/`. So one that is in neither place has no
+  /// history and no `.cancelled` marker.
   ///
   ///   registry startChild: record
-  startChild: record :: ExecutionRecord -> ExecutionRecord =>
+  startChild: record :: ExecutionRecord -> ExecutionRecord | Nil =>
+    self startChild: record absentAt: nil
+
+  /// Like `startChild:`, with `time` as in `start:id:args:absentAt:`.
+  ///
+  ///   registry startChild: record absentAt: time
+  startChild: record :: ExecutionRecord absentAt: time :: Integer | Nil -> ExecutionRecord | Nil =>
     key := WorkflowId caseKey: record workflowId
     (self.entries includesKey: key) ifFalse: [
+      (self isAbsent: record workflowId since: time) ifFalse: [^nil]
       self.entries := self.entries at: key put: (self entryFor: record)
       self launchOrSuspend: record
     ]
@@ -202,14 +260,15 @@ typed Server subclass: ExecutionRegistry
     ids isEmpty ifTrue: [#begun] ifFalse: [#waiting]
 
   /// Whether the parent run of a child was cancelled, or nil if it has not
-  /// closed (SPEC.md §4.7). It is also nil if there is no such parent.
+  /// closed (SPEC.md §4.7). It is `#unknown` if the parent is not in memory. It has
+  /// closed then, and the caller finds it in `closed/`, or there is none.
   ///
   ///   registry parentCloseOf: childId   // => nil
-  parentCloseOf: childId :: String -> Boolean | Nil =>
+  parentCloseOf: childId :: String -> Boolean | Symbol | Nil =>
     entry := self entryOf: childId
     entry parentCancelled isNil ifFalse: [^entry parentCancelled]
     parentId := entry record parentWorkflowId ifNil: [^nil]
-    parent := (self.entries at: (WorkflowId caseKey: parentId) ifAbsent: [^nil]) record
+    parent := (self.entries at: (WorkflowId caseKey: parentId) ifAbsent: [^#unknown]) record
     // Another token means that the parent run ended in a continue-as-new. A
     // history that cannot be read has none.
     token := parent runToken
@@ -280,7 +339,16 @@ typed Server subclass: ExecutionRegistry
     page := limit isNil ifTrue: [keys sort] ifFalse: [keys sort take: limit]
     page collect: [:key | (self.entries at: key) record]
 
-  /// The record of an execution. Raises an `EventStoreError` if there is
+  /// How each execution in memory stands, by its id in lower case: its status, or
+  /// `#suspended`.
+  ///
+  ///   registry statuses   // => #{"order-1" => #running, "order-2" => #suspended}
+  statuses -> Dictionary(String, Symbol) =>
+    self.entries collect: [:entry :: RegistryEntry |
+      entry record suspended isNil ifTrue: [entry record status] ifFalse: [#suspended]
+    ]
+
+  /// The record of an execution in memory. Raises an `EventStoreError` if there is
   /// none.
   ///
   ///   (registry getExecution: "order-123") status   // => #completed
@@ -348,9 +416,12 @@ typed Server subclass: ExecutionRegistry
       ] value
     ]
 
-  /// The deadline of a waiter has come.
+  /// The deadline of a waiter has come, or the time to try failed moves again or
+  /// to drop closed executions.
   handleInfo: message :: Object -> Nil =>
     message match: [
+      #moveAgain -> self moveAgain;
+      #dropMoved -> self dropMoved;
       {#waiterDue, workflowId, token} -> self waiterDue: token of: workflowId;
       _ -> nil
     ]
@@ -360,6 +431,9 @@ typed Server subclass: ExecutionRegistry
   /// An execution's process asks to run. `#refused` means it must stop, because
   /// it has crashed too often, and its execution is then suspended; or because
   /// it is not the one that runs the execution; or because the engine stops.
+  /// After `#closed` it must not write: its predecessor was killed after it had
+  /// closed the execution, and the files may be moving. It only tells the children
+  /// of that close, in case its predecessor did not get to it.
   ///
   /// The supervisor also starts a process again that was killed after it had
   /// suspended the execution, but before it stopped. The execution stays
@@ -377,6 +451,9 @@ typed Server subclass: ExecutionRegistry
   admit: workflowId :: String process: process :: ExecutionProcess -> Admission =>
     self.stopping ifTrue: [^#refused]
     key := WorkflowId caseKey: workflowId
+    // It was dropped here once its files had moved.
+    ((self.entries includesKey: key) not and: [(self.store closed statusOf: workflowId) notNil])
+      ifTrue: [^#closed]
     entry := self.entries
       at: key
       ifAbsent: [self entryFor: (ExecutionRecord new: #{#workflowId => workflowId})]
@@ -386,6 +463,7 @@ typed Server subclass: ExecutionRegistry
       other -> other =/= process and: [other isAlive]
     ]
     refused ifTrue: [^#refused]
+    entry record isClosed ifTrue: [^#closed]
     now := Time monotonic: #millisecond
     recent := entry crashes select: [:at | now - at < self class crashWindow]
     // `launch:` entered the first process itself.
@@ -429,6 +507,8 @@ typed Server subclass: ExecutionRegistry
   ///   registry update: record!
   update: record :: ExecutionRecord -> Nil =>
     key := WorkflowId caseKey: record workflowId
+    // One that was dropped is entered again if a late process reports its close.
+    isKnown := self.entries includesKey: key
     entry := self.entries at: key ifAbsent: [self entryFor: record]
     starter := entry starter
     starter isNil ifFalse: [starter reply: record workflowId]
@@ -436,7 +516,7 @@ typed Server subclass: ExecutionRegistry
     self.entries := self.entries
       at: key
       put: (record isClosed
-        ifTrue: [updated withEnded: entry process |> withProcess: nil]
+        ifTrue: [updated withEnded: (entry process ifNil: [entry ended]) |> withProcess: nil]
         ifFalse: [updated]
       )
     self childBegun: record
@@ -444,8 +524,41 @@ typed Server subclass: ExecutionRegistry
       self answerWaiters: key
       self answerCanceller: key
       self tellParent: record
+      // A process that only repeats what is known has nothing to move. The move of
+      // one that was dropped does nothing but have it dropped again.
+      (isKnown and: [entry record isClosed]) ifFalse: [
+        self moveLater: record
+        self moveNext
+      ]
     ]
     nil
+
+  // === From the mover ===
+
+  /// The mover is done with these, each `{{workflowId, status}, problem}`, where
+  /// `problem` is nil if the files are in `closed/`. Sent with `!`.
+  ///
+  ///   registry moved: #({{"order-123", #completed}, nil})!
+  moved: outcomes :: List(Tuple) -> Nil =>
+    self.isMoving := false
+    failed := outcomes reject: [:outcome |
+      {_, problem} := outcome
+      problem isNil
+    ]
+    outcomes do: [:outcome |
+      {move :: Tuple, problem} := outcome
+      problem isNil ifTrue: [self hasMoved: move]
+    ]
+    failed isEmpty ifFalse: [self moveFailed: failed]
+    self moveNext
+
+  /// Try the moves again that failed. A timer calls this.
+  ///
+  ///   registry moveAgain!
+  moveAgain -> Nil =>
+    self.movesFailed do: [:move | self.movesDue := self.movesDue enqueue: move]
+    self.movesFailed := #()
+    self moveNext
 
   /// An execution's process stops without having recorded anything, because of
   /// `problem`. The caller of `start:id:args:` gets that, and the id is free. If
@@ -622,7 +735,8 @@ typed Server subclass: ExecutionRegistry
 
   /// Start the child if it has not begun, and answer whether it has.
   hasBegunNow: record :: ExecutionRecord -> Boolean =>
-    known := self startChild: record
+    // One that is nowhere but in `closed/` has begun, and ended.
+    known := (self startChild: record) ifNil: [^true]
     (self hasBegun: known) ifTrue: [^true]
     // Whatever kept its first event from being stored may be over.
     known suspended isNil ifFalse: [
@@ -648,6 +762,93 @@ typed Server subclass: ExecutionRegistry
       ];
       _ -> false
     ]
+
+  moveLater: record :: ExecutionRecord -> Nil =>
+    self.movesDue := self.movesDue enqueue: {record workflowId, record status}
+    nil
+
+  /// Give the mover the next few, unless it still has some. If there is no mover,
+  /// the engine starts again, and this registry with it.
+  moveNext -> Nil =>
+    (self.isMoving or: [self.movesDue isEmpty]) ifTrue: [^nil]
+    mover := (HistoryMover named: self.mover) match: [
+      Result ok: found -> found;
+      Result error: _ -> ^nil
+    ]
+    moves :: List(Tuple) := #()
+    left := self class movesAtOnce
+    [left > 0 and: [self.movesDue isEmpty not]] whileTrue: [
+      {move :: Tuple, rest :: Queue} := self.movesDue dequeue
+      self.movesDue := rest
+      moves := moves addFirst: move
+      left := left - 1
+    ]
+    self.isMoving := true
+    mover move: moves reversed!
+    nil
+
+  /// The files of an execution are in `closed/`, so it need not stay here. The
+  /// ones that moved last do, with their query state.
+  hasMoved: move :: Tuple -> Nil =>
+    {workflowId :: String, _} := move
+    self.moved := self.moved enqueue: {WorkflowId caseKey: workflowId, self now}
+    self.movedCount := self.movedCount + 1
+    self.isDropDue ifFalse: [self dropMoved]
+    nil
+
+  /// Drop the closed executions that are too many. A timer calls this for those
+  /// that must stay a little longer.
+  ///
+  ///   registry dropMoved!
+  dropMoved -> Nil =>
+    self.isDropDue := false
+    [self.isDropDue not and: [self.movedCount > self.keepClosed]] whileTrue: [
+      {next :: Tuple, rest :: Queue} := self.moved dequeue
+      {key :: String, time :: Integer} := next
+      left := time + self.dropDelay - self now
+      left > 0
+        ifTrue: [
+          self.isDropDue := true
+          Timer send: #dropMoved to: self after: left
+        ]
+        ifFalse: [
+          self.moved := rest
+          self.movedCount := self.movedCount - 1
+          self.entries := self.entries removeKey: key
+          self.losses := self.losses removeKey: key
+        ]
+    ]
+    nil
+
+  /// Whether an id that is not known here is not in `closed/` either. `time` is
+  /// when the caller began to look there without finding it, or nil.
+  ///
+  /// If that is less than `dropDelay` ago, nobody has to look again. An execution
+  /// that has moved since would still be known here, unless it was another
+  /// registry that knew it.
+  isAbsent: workflowId :: String since: time :: Integer | Nil -> Boolean =>
+    isRecent := time match: [
+      nil -> false;
+      looked :: Integer -> looked > self.knowsSince and: [self now - looked < self.dropDelay]
+    ]
+    isRecent or: [(self.store closed statusOf: workflowId) isNil]
+
+  now -> Integer => Time monotonic: #millisecond
+
+  /// Keep these for another try, and log one line for all of them.
+  moveFailed: failed :: List(Tuple) -> Nil =>
+    {move :: Tuple, problem} := failed first
+    {workflowId, _} := move
+    Logger
+      warning: "exdura: could not move {failed size} closed workflows out of events/, and will try again: {workflowId}: {problem}"
+      metadata: #{#workflowId => workflowId, #count => failed size}
+    self.movesFailed isEmpty
+      ifTrue: [Timer send: #moveAgain to: self after: self class moveRetryDelay]
+    failed do: [:each |
+      {move :: Tuple, _} := each
+      self.movesFailed := self.movesFailed addFirst: move
+    ]
+    nil
 
   awaitChildren: childIds :: Set(String) of: parentId :: String -> Nil =>
     key := WorkflowId caseKey: parentId
