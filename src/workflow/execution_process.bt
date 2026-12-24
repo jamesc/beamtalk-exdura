@@ -41,7 +41,7 @@
 /// - The execution closes: the closing event is stored, and it stops.
 /// - The execution is suspended, because the code does not match the
 ///   history or a file operation failed (§6.3, §9): it stops the body and
-///   the activity, appends nothing, and stops. A full disk does this to every
+///   the activities, appends nothing, and stops. A full disk does this to every
 ///   execution that writes or starts then, and each needs a `resume:`.
 /// - It crashes, or the body's process dies without a report: the supervisor
 ///   starts it again and it replays.
@@ -53,10 +53,16 @@
 /// A process that starts without them stops at once, so this never counts as a
 /// crash of the execution.
 ///
-/// A run closes only once each child that it recorded has its first event stored
-/// (SPEC.md §4.7). This process doesn't block for that: it keeps the event that is
-/// to close the run (`closing`), and goes on answering. A cancel request or the
-/// close of the parent can still change how the run ends.
+/// The open activities belong to this process, not to the body or its step. They go
+/// on while the body computes, waits for something else, or is replaced. An outcome
+/// is recorded when it arrives, and is an input for the body from then on (SPEC.md
+/// §5.2).
+///
+/// A run closes only once none of its activities is open (SPEC.md §4.2), and each
+/// child that it recorded has its first event stored (§4.7). This process doesn't
+/// block for that: it keeps the event that is to close the run (`closing`), and goes
+/// on answering. A cancel request or the close of the parent can still change how the
+/// run ends.
 ///
 /// A suspended execution can be cancelled without running its body. A process
 /// started with `cancelling` only does that (§6.3).
@@ -72,7 +78,7 @@
 ///   #pool => #exduraCorePool
 /// }
 /// ```
-type WorkflowStep = ActivityStep | TimerStep | WaitStep
+type WorkflowStep = TimerStep | WaitStep | StopStep
 
 /// What happens to a child that still runs when its parent closes (SPEC.md
 /// §4.7).
@@ -97,9 +103,16 @@ typed Server subclass: ExecutionProcess
   // Heartbeat details are written at most once in this many milliseconds
   // while an attempt runs (SPEC.md §4.3).
   state: heartbeatWriteInterval :: Integer = 5000
-  // The details recorded last for each activity step that has no outcome yet,
-  // by its command id.
-  state: heartbeats :: Dictionary(Integer, Object) = #{}
+  // The activities that have no final outcome in the history, and were not
+  // stopped.
+  state: activities :: OpenActivities = OpenActivities new
+  // Whether the replay is over, so that a pending activity is dispatched.
+  state: isLive :: Boolean = false
+  // The final failures that no `result` has asked for, by the command id.
+  state: failures :: Dictionary(Integer, String) = #{}
+  // For the body: each activity that it started, by the command id, with its
+  // outcome once that is delivered.
+  state: outcomes :: Dictionary(Integer, ActivityOutcome | Nil) = #{}
   late state: record :: ExecutionRecord
   // The file of the history, as this process wrote it last.
   state: file :: FileIdentity | Nil = nil
@@ -112,21 +125,11 @@ typed Server subclass: ExecutionProcess
   state: bodyLosses :: ReloadLosses = ReloadLosses new
   // The `LoadedCode versionOf:` the workflow's class when the body was started.
   state: bodyVersion :: Object | Nil = nil
-  // The same three things about the current attempt of an activity.
-  state: activityLosses :: AttemptLosses = AttemptLosses new
   // Whether the body is being killed, to be started again.
   state: renewing :: Boolean = false
   // Whether the body may still come to a recorded event that its code does not
   // match.
   state: replaying :: Boolean = false
-  // The activity that ran when the body was lost, until the new body is in its
-  // step.
-  state: kept :: KeptActivity | Nil = nil
-  // Whether the body enters a step whose recorded events are not all taken yet.
-  // An activity of that step was not dispatched by this process, or is `kept`.
-  state: entering :: Boolean = false
-  // Its reports, once the new body is in its step, until they are acted on.
-  state: postponed :: List(Tuple) = #()
   // The attempts whose process died, until it is known whether their supervisor
   // still runs.
   state: deaths :: List(AttemptDeath) = #()
@@ -146,9 +149,11 @@ typed Server subclass: ExecutionProcess
   state: openChildren :: Dictionary(String, ExduraEvent) = #{}
   // The closing event of each child whose close was delivered.
   state: closedChildren :: Dictionary(String, ExduraEvent) = #{}
-  // The event to close the run with, `{type, payload}`, once the children have
-  // begun. The body has ended then.
+  // The event to close the run with, `{type, payload}`, once no activity is open
+  // and the children have begun. The body has ended then.
   state: closing :: Tuple | Nil = nil
+  // Whether the registry was asked if they have.
+  state: childrenAsked :: Boolean = false
   // Signals that came meanwhile, each `{name, payload, sender}`. They are for
   // the next run, if there is one.
   state: heldSignals :: List(Tuple) = #()
@@ -264,8 +269,8 @@ typed Server subclass: ExecutionProcess
 
   // === From the body ===
 
-  /// Run an activity step. The caller is answered with an `ActivityOutcome`
-  /// when the activity has a final outcome, or never if this process stops
+  /// Start an activity and wait for it. The caller is answered with an
+  /// `ActivityOutcome` when it has a final outcome, or never if this process stops
   /// first, in which case the body is stopped with it.
   ///
   ///   self.execution runActivity: "OrderActivities" selector: #pay: args: #(1) options: #{}
@@ -274,6 +279,44 @@ typed Server subclass: ExecutionProcess
       args: args :: List
       options: options :: Dictionary -> ActivityOutcome =>
     caller := self deferReply
+    self
+      startActivity: activityClass
+      selector: selector
+      args: args
+      options: options
+      caller: caller
+      step: [:event |
+        WaitStep new: #{
+          #kind => #activity,
+          #name => event eventId,
+          #isLast => true,
+          #caller => caller,
+          #token => Reference new
+        }
+      ]
+
+  /// Start an activity, and answer its command id without waiting for it.
+  ///
+  ///   self.execution startActivity: "OrderActivities" selector: #pay: args: #(1) options: #{}
+  startActivity: activityClass :: String
+      selector: selector :: Symbol
+      args: args :: List
+      options: options :: Dictionary -> Integer =>
+    caller := self deferReply
+    self
+      startActivity: activityClass
+      selector: selector
+      args: args
+      options: options
+      caller: caller
+      step: [:event | RecordedAnswer value: event eventId caller: caller]
+
+  startActivity: activityClass :: String
+      selector: selector :: Symbol
+      args: args :: List
+      options: options :: Dictionary
+      caller: caller :: ReplyTo
+      step: step :: Block(ExduraEvent, WorkflowStep | RecordedAnswer) -> Nil =>
     self
       command: #ActivityScheduled
       payload: #{
@@ -285,19 +328,22 @@ typed Server subclass: ExecutionProcess
       agreeing: #(#activityClass, #selector)
       asked: "{activityClass}>>{selector}"
       caller: caller
-      step: [:event |
-        recorded :: Dictionary(Dynamic, Dynamic) := event payload
-        ActivityStep new: #{
-          #commandId => event eventId,
-          #activityClass => activityClass,
-          #selector => selector,
-          #args => (recorded at: #args),
-          #options => (ActivityOptions fromDictionary: (recorded at: #options)),
-          #caller => caller,
-          #attempt => 1,
-          #token => Reference new
-        }
-      ]
+      step: step
+
+  /// Run a wait for the outcome of an activity. The caller is answered with an
+  /// `ActivityOutcome`.
+  ///
+  ///   self.execution waitForActivity: handle commandId timeout: 60000
+  waitForActivity: commandId :: Integer timeout: timeout :: Timeout -> ActivityOutcome =>
+    self
+      wait: (WaitStep new: #{
+        #kind => #activity,
+        #name => commandId,
+        #caller => self deferReply,
+        #token => Reference new
+      }
+      )
+      timeout: timeout
 
   /// Run a timer step. The caller is answered when it fires.
   ///
@@ -386,7 +432,10 @@ typed Server subclass: ExecutionProcess
     later := self.unread drop: inputs size
     later isEmpty ifTrue: [
       marker := self record: #VersionMarker payload: #{#name => name, #version => default}
-      marker isNil ifFalse: [caller reply: default]
+      marker isNil ifFalse: [
+        self goLive
+        caller reply: default
+      ]
       ^nil
     ]
     next := later first
@@ -659,8 +708,7 @@ typed Server subclass: ExecutionProcess
   // === From activity tasks ===
   //
   // Each carries the token of its attempt. One whose attempt is no longer
-  // the current one is discarded. What a kept attempt says of itself is noted at
-  // once, and what became of it is postponed.
+  // the current one of an open activity is discarded.
 
   /// An attempt has its place in the pool, but could not start. The pool tries
   /// again, and nothing is recorded or counted (SPEC.md §4.2). The execution's
@@ -668,39 +716,41 @@ typed Server subclass: ExecutionProcess
   ///
   ///   execution activityDelayed: token reason: "OrderActivities>>pay: waits to start: ..."!
   activityDelayed: token :: Reference reason: reason :: String -> Nil =>
-    (self attempt: token) isNil ifTrue: [^nil]
+    activity := self.activities named: token
+    activity isNil ifTrue: [^nil]
     Logger
       warning: "exdura: an activity of workflow {self.workflowId} is delayed: {reason}"
       metadata: #{#workflowId => self.workflowId}
-    self noteDelay: reason
+    self.activities := self.activities put: (activity withDelayed: reason)
+    self showDelay
 
   /// An attempt began, so its timeouts start now. Sent with `!`.
   ///
   ///   execution activityStarted: token task: self pid!
   activityStarted: token :: Reference task: task :: Pid -> Nil =>
-    (self attempt: token) match: [
-      step :: ActivityStep -> [
-        self noteDelay: nil
-        self putAttempt: (step withTask: task |> withLastBeat: (Time monotonic: #millisecond))
-        timeout := step options startToCloseTimeout
-        timeout isNil ifFalse: [self send: {#attemptTimedOut, token} after: timeout]
-        silence := step options heartbeatTimeout
-        silence isNil ifFalse: [self send: {#heartbeatDue, token} after: silence]
-        nil
-      ] value;
-      _ -> nil
-    ]
+    activity := self.activities named: token
+    activity isNil ifTrue: [^nil]
+    self.activities := self.activities put: (activity withTask: task
+      |> withDelayed: nil
+      |> withLastBeat: (Time monotonic: #millisecond)
+    )
+    self showDelay
+    timeout := activity options startToCloseTimeout
+    timeout isNil ifFalse: [self send: {#attemptTimedOut, token} after: timeout]
+    silence := activity options heartbeatTimeout
+    silence isNil ifFalse: [self send: {#heartbeatDue, token} after: silence]
+    nil
 
   /// An attempt succeeded. Sent with `!`.
   ///
   ///   execution activityCompleted: token result: 42!
   activityCompleted: token :: Reference result: result :: Object -> Nil =>
-    (self postpone: #activityCompleted:result: with: #(token, result)) ifTrue: [^nil]
-    (self currentStep: token) match: [
-      step :: ActivityStep ->
-        self settle: #ActivityCompleted payload: #{#commandId => step commandId, #result => result};
-      _ -> nil
-    ]
+    activity := self.activities named: token
+    activity isNil ifTrue: [^nil]
+    self
+      settle: activity
+      as: #ActivityCompleted
+      payload: #{#commandId => activity commandId, #result => result}
 
   /// An attempt failed. Sent with `!`.
   ///
@@ -708,20 +758,16 @@ typed Server subclass: ExecutionProcess
   activityFailed: token :: Reference
       error: error :: String
       errorClass: errorClass :: String -> Nil =>
-    (self postpone: #activityFailed:error:errorClass: with: #(token, error, errorClass))
-      ifTrue: [^nil]
-    (self currentStep: token) match: [
-      step :: ActivityStep -> [
-        // It may be an attempt that never began.
-        self noteDelay: nil
-        (self retries: step errorClass: errorClass)
-          ifTrue: [self retry: step error: error]
-          ifFalse: [
-            self settle: #ActivityFailed payload: #{#commandId => step commandId, #error => error}
-          ]
-      ] value;
-      _ -> nil
-    ]
+    activity := self.activities named: token
+    activity isNil ifTrue: [^nil]
+    (self retries: activity errorClass: errorClass)
+      ifTrue: [self retry: activity error: error]
+      ifFalse: [
+        self
+          settle: activity
+          as: #ActivityFailed
+          payload: #{#commandId => activity commandId, #error => error}
+      ]
 
   /// An attempt was killed, or failed because a block in it has no code. If a
   /// reload can be the reason, the attempt is lost, as when the node dies: it
@@ -732,23 +778,15 @@ typed Server subclass: ExecutionProcess
   activityLostCode: token :: Reference
       error: error :: String
       errorClass: errorClass :: String -> Nil =>
-    (self postpone: #activityLostCode:error:errorClass: with: #(token, error, errorClass))
-      ifTrue: [^nil]
-    (self currentStep: token) match: [
-      step :: ActivityStep -> [
-        LoadedCode settle: step activityClass since: self.activityLosses version
-        losses := self.activityLosses mayBeReload
-          ifTrue: [self.activityLosses afterLossIn: step activityClass]
-          ifFalse: [nil]
-        losses match: [
-          nil -> self activityFailed: token error: error errorClass: errorClass;
-          known -> [
-            self.activityLosses := known
-            self runAgain
-          ] value
-        ]
-      ] value;
-      _ -> nil
+    activity := self.activities named: token
+    activity isNil ifTrue: [^nil]
+    LoadedCode settle: activity activityClass since: activity losses version
+    losses := activity losses mayBeReload
+      ifTrue: [activity losses afterLossIn: activity activityClass]
+      ifFalse: [nil]
+    losses match: [
+      nil -> self activityFailed: token error: error errorClass: errorClass;
+      known -> self runAgain: activity losses: known
     ]
 
   /// An attempt is alive, so its heartbeat timeout starts again. Sent with
@@ -756,13 +794,11 @@ typed Server subclass: ExecutionProcess
   ///
   ///   execution activityHeartbeat: token!
   activityHeartbeat: token :: Reference -> Nil =>
-    (self attempt: token) match: [
-      // One that was asked to stop gets no more time.
-      step :: ActivityStep ->
-        step cancel isNil
-          ifTrue: [self putAttempt: (step withLastBeat: (Time monotonic: #millisecond))];
-      _ -> nil
-    ]
+    activity := self.activities named: token
+    // One that was asked to stop gets no more time.
+    (activity isNil or: [activity isStopping]) ifTrue: [^nil]
+    beat := activity withLastBeat: (Time monotonic: #millisecond)
+    self.activities := self.activities put: beat
     nil
 
   /// A heartbeat with details to store. Sent with `!`.
@@ -770,15 +806,9 @@ typed Server subclass: ExecutionProcess
   ///   execution activityHeartbeat: token details: 500!
   activityHeartbeat: token :: Reference details: details :: Object -> Nil =>
     self activityHeartbeat: token
-    (self attempt: token) match: [
-      step :: ActivityStep -> [
-        self putAttempt: (step withUnwritten: #(details))
-        // They are written once the new body is in the step.
-        (self postpone: #flushDue: with: #(token)) ifFalse: [self writeHeartbeatWhenDue]
-        nil
-      ] value;
-      _ -> nil
-    ]
+    activity := self.activities named: token
+    activity isNil ifTrue: [^nil]
+    self writeHeartbeatWhenDue: (activity withUnwritten: #(details))
 
   // === Timers and exits ===
   handleInfo: message :: Object -> Nil =>
@@ -808,14 +838,10 @@ typed Server subclass: ExecutionProcess
         ]
       ^nil
     ]
-    (self.kept ifNil: [false] ifNotNil: [:running | running hasEnded]) ifTrue: [^nil]
-    (self.kept ifNil: [self.step] ifNotNil: [:running | running step]) match: [
-      step :: ActivityStep -> (step task notNil and: [step task =:= source]) ifTrue: [
-        death := AttemptDeath of: step token reason: reason under: self.tasks
-        self.deaths := self.deaths add: death
-      ];
-      _ -> nil
-    ]
+    activity := self.activities named: source
+    activity isNil ifTrue: [^nil]
+    death := AttemptDeath of: activity token reason: reason under: self.tasks
+    self.deaths := self.deaths add: death
     nil
 
   /// The supervisor of the tasks has answered, or is dead. In the second case
@@ -885,10 +911,11 @@ typed Server subclass: ExecutionProcess
     last eventType =:= #WorkflowContinuedAsNew ifTrue: [^self startNextRun: last]
     self proceed
 
-  /// The events that a replay hands to the body. Heartbeats are not part of
-  /// what it does, wherever they lie.
+  /// The events that a replay hands to the body. Heartbeats and failed attempts
+  /// are not part of what it does, wherever they lie.
   stepsIn: events :: List(ExduraEvent) -> List(ExduraEvent) =>
-    events rest reject: [:event | event eventType =:= #ActivityHeartbeat]
+    events rest
+      reject: [:event | #(#ActivityHeartbeat, #ActivityAttemptFailed) includes: event eventType]
 
   /// Go on with a run that is open and reported.
   proceed -> Nil =>
@@ -901,8 +928,10 @@ typed Server subclass: ExecutionProcess
 
   /// Close a suspended execution, as if its body had ended after a cancel
   /// request (SPEC.md §6.3). A child that a crash or the suspension kept from
-  /// starting is started first, as a resume would.
-  closeWithoutReplay -> Nil => self closeCancelled
+  /// starting is started first, as a resume would. No activity runs.
+  closeWithoutReplay -> Nil =>
+    self stopWork
+    self closeCancelled
 
   recordCancelled -> Nil =>
     requested := self.cancelRequested
@@ -978,11 +1007,18 @@ typed Server subclass: ExecutionProcess
   /// Keep what an event of the history says about the run.
   note: event :: ExduraEvent -> Nil =>
     event eventType match: [
-      #CancelRequested -> self.cancelRequested := true;
+      #CancelRequested -> [
+        self.cancelRequested := true
+        // It stops them before they are dispatched (SPEC.md §4.8).
+        self.activities all do: [:activity | activity isPending ifTrue: [self forget: activity]]
+      ] value;
+      #ActivityScheduled ->
+        self.activities := self.activities put: (OpenActivity scheduledBy: event);
       #ActivityHeartbeat -> self noteHeartbeat: event;
-      #ActivityCompleted -> self forgetHeartbeat: event;
-      #ActivityFailed -> self forgetHeartbeat: event;
-      #ActivityTimedOut -> self forgetHeartbeat: event;
+      #ActivityAttemptFailed -> self noteFailedAttempt: event;
+      #ActivityCompleted -> self noteOutcome: event;
+      #ActivityFailed -> self noteOutcome: event;
+      #ActivityTimedOut -> self noteOutcome: event;
       #ChildWorkflowStarted ->
         self.openChildren := self.openChildren at: (self childOf: event) put: event;
       #ChildWorkflowCompleted ->
@@ -991,6 +1027,47 @@ typed Server subclass: ExecutionProcess
         self.openChildren := self.openChildren removeKey: (self childOf: event);
       _ -> nil
     ]
+    nil
+
+  /// The open activity that an event is about, or nil if it is not open.
+  openActivityOf: event :: ExduraEvent -> OpenActivity | Nil =>
+    self.activities at: (self commandIdOf: event)
+
+  commandIdOf: event :: ExduraEvent -> Integer =>
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    commandId :: Integer := payload at: #commandId
+    commandId
+
+  noteHeartbeat: event :: ExduraEvent -> Nil =>
+    activity := self openActivityOf: event
+    activity isNil ifTrue: [^nil]
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    self.activities := self.activities
+      put: (activity withDetails: (payload at: #details) |> withUnwritten: nil)
+    nil
+
+  noteFailedAttempt: event :: ExduraEvent -> Nil =>
+    activity := self openActivityOf: event
+    activity isNil ifTrue: [^nil]
+    self.activities := self.activities put: (activity forAttempt: activity attempt + 1)
+    nil
+
+  /// The activity is not open any more. If it was stopped before, it is not in the
+  /// table, or has `isStopping`, and its outcome is nobody's failure.
+  noteOutcome: event :: ExduraEvent -> Nil =>
+    activity := self openActivityOf: event
+    activity isNil ifTrue: [^nil]
+    self forget: activity
+    (activity isStopping or: [event eventType =:= #ActivityCompleted]) ifFalse: [
+      problem := (ActivityOutcome recordedBy: event) problem
+      self.failures := self.failures
+        at: activity commandId
+        put: "{activity name} (event {activity commandId}): {problem}"
+    ]
+    nil
+
+  forget: activity :: OpenActivity -> Nil =>
+    self.activities := self.activities remove: activity
     nil
 
   startBody -> Nil =>
@@ -1025,24 +1102,29 @@ typed Server subclass: ExecutionProcess
     // Inputs that no step delivered are never acted on (SPEC.md §5.2).
     self.unread do: [:event | (self isInput: event) ifFalse: [^self mismatch: event asked: asked]]
     self noteReplayed
+    // What a body leaves open runs on, unless it failed (SPEC.md §4.2).
+    type =:= #WorkflowFailed ifTrue: [self stopActivities] ifFalse: [self goLive]
+    self.ended ifTrue: [^nil]
     self.cancelRequested ifTrue: [self closeCancelled] ifFalse: [self close: type payload: payload]
 
   closeCancelled -> Nil =>
     self close: #WorkflowCancelled payload: #{#workflowId => self.workflowId}
 
   close: type :: Symbol payload: payload :: Dictionary -> Nil =>
-    // Nothing that this run started may go on after its closing event.
-    self stopActivity
-    self stopKept
     self.step := nil
-    isWaiting := self.closing notNil
     self.closing := {type, payload}
-    // The answer to the first request is still to come.
-    isWaiting ifTrue: [^nil]
     // The state is final, so no query needs to wait any more.
     held := self.heldQueries ifNil: [#()]
     self.heldQueries := nil
     held do: [:query | self answerQuery: query]
+    self closeWhenDone
+
+  /// Close the run if that is due, and nothing holds it up any more: no activity is
+  /// open, and the children have begun.
+  closeWhenDone -> Nil =>
+    (self.closing isNil or: [self.childrenAsked]) ifTrue: [^nil]
+    (self.ended or: [self.activities isEmpty not]) ifTrue: [^nil]
+    self.childrenAsked := true
     self beginChildren match: [
       #waiting -> nil;
       {#notBegun, childId :: String, reason :: String} ->
@@ -1066,6 +1148,11 @@ typed Server subclass: ExecutionProcess
     {type :: Symbol, payload :: Dictionary} := self.closing
     self.closing := nil
     self.cancelling isNil ifFalse: [^self recordCancelled]
+    self.failures values do: [:failure |
+      Logger
+        warning: "exdura: an activity failed, and workflow {self.workflowId} did not ask for its result: {failure}"
+        metadata: #{#workflowId => self.workflowId}
+    ]
     self.cancelRequested
       ifTrue: [self record: #WorkflowCancelled closing: #{#workflowId => self.workflowId}]
       ifFalse: [self record: type closing: payload]
@@ -1113,6 +1200,10 @@ typed Server subclass: ExecutionProcess
     self.heldQueries := self.heldQueries ifNil: [#()]
     self.queryProgress := QueryProgress new
     self forgetBody
+    self.openChildren := #{}
+    self.cancelRequested := false
+    self.childrenAsked := false
+    self.failures := #{}
     self report
     held := self.heldSignals
     self.heldSignals := #()
@@ -1122,46 +1213,38 @@ typed Server subclass: ExecutionProcess
       self giveSignal: name payload: content from: sender
     ]
 
-  /// Forget what is known from running the body, or from the history.
+  /// Forget what is known from running the body.
   forgetBody -> Nil =>
     self.step := nil
-    self.heartbeats := #{}
     self.inbox := SignalInbox new
     self.queries := QueryState new
-    self.openChildren := #{}
     self.closedChildren := #{}
-    self.cancelRequested := false
+    self.outcomes := #{}
     nil
 
   /// Close without letting the body clean up, because the parent closed
   /// (SPEC.md §4.7).
   stopForParent: cancelled :: Boolean -> Nil =>
-    self writeHeartbeat
+    self writeHeartbeatsOf: self.activities all
     self.ended ifTrue: [^nil]
     self stopWork
     (cancelled or: [self.cancelRequested])
       ifTrue: [self closeCancelled]
       ifFalse: [self close: #WorkflowFailed payload: #{#error => "Parent workflow closed"}]
 
-  /// Stop the body, and the activity it waits for.
+  /// Stop the body, and kill every attempt.
   stopWork -> Nil =>
     self.body isNil ifFalse: [self.body kill]
     self.body := nil
-    self stopActivity
     self.step := nil
-    self stopKept
+    self kill: self.activities all
+    self.failures := #{}
     self.unread := #()
-    nil
-
-  /// The body will not be in the step of the kept activity again.
-  stopKept -> Nil =>
-    self.kept ifNotNil: [:running | self stopAttempt: running step]
-    self.kept := nil
     nil
 
   // --- Private: replacing a body that lost its code ---
   //
-  // This process, its history and a running activity stay. Only the body
+  // This process, its history and the open activities stay. Only the body
   // starts again, from the top, and nothing is appended for that. Inputs that
   // come meanwhile are recorded as ever, and wait in `unread` for the new body.
   //
@@ -1186,19 +1269,12 @@ typed Server subclass: ExecutionProcess
     self.body isNil ifFalse: [self.body kill]
     nil
 
-  /// Leave the step of a lost body, but keep its activity running. Whatever
-  /// else it waited for is started again from the history. Suspends the
-  /// execution and answers false if a body was lost too often.
+  /// Leave the step of a lost body. What it waited for is started again from the
+  /// history. Suspends the execution and answers false if a body was lost too often.
   setAside -> Boolean =>
     parked := self.step notNil
     self.queryProgress := self.queryProgress restarted
     self.heldQueries := self.heldQueries ifNil: [#()]
-    self.step match: [
-      // If the body only enters the step, a running activity is `kept` still.
-      running :: ActivityStep ->
-        self.entering ifFalse: [self.kept := KeptActivity step: running reports: #()];
-      _ -> nil
-    ]
     self.step := nil
     parked ifTrue: [^true]
     self.bodyLosses isSpent ifTrue: [
@@ -1221,48 +1297,10 @@ typed Server subclass: ExecutionProcess
         self forgetBody
         self.unread := self stepsIn: events
         self.replaying := true
-        events do: [:event | self note: event]
         self startBody
       ] value;
       Result error: e -> self suspend: (self whyStorageFailed: e)
     ]
-
-  /// Keep a report about the kept activity for when the new body is in its
-  /// step. Answers false if it is about another attempt.
-  postpone: selector :: Symbol with: args :: List -> Boolean =>
-    kept := self.kept
-    (kept isNil or: [(kept isAbout: args first) not]) ifTrue: [^false]
-    self.kept := kept report: selector with: args
-    true
-
-  /// Go on with the kept activity if the body is in its step again. Answers
-  /// false if there is none for this step.
-  adopt: step :: ActivityStep -> Boolean =>
-    kept := self.kept
-    (kept isNil or: [kept step commandId =/= step commandId]) ifTrue: [^false]
-    self.step := kept step withCaller: step caller
-    self.postponed := kept reports
-    self.kept := nil
-    true
-
-  /// Go on with the kept activity if it is that of the step the body enters, so
-  /// that whatever stops the step stops it too.
-  adoptKept -> Nil =>
-    self.step match: [
-      activity :: ActivityStep -> self adopt: activity;
-      _ -> nil
-    ]
-    nil
-
-  /// Act on what was reported about the adopted activity.
-  handlePostponed -> Nil =>
-    reports := self.postponed
-    self.postponed := #()
-    reports do: [:report |
-      {selector :: Symbol, args :: List} := report
-      self perform: selector withArguments: args
-    ]
-    nil
 
   /// Stop for good without closing the execution. Appends nothing.
   suspend: reason :: String -> Nil =>
@@ -1504,7 +1542,11 @@ typed Server subclass: ExecutionProcess
     ((self isFree: caller) and: [self deliverWaitingInputs: caller]) ifFalse: [^nil]
     self.unread isEmpty ifTrue: [
       recorded := self record: type payload: payload
-      recorded isNil ifFalse: [self begin: (step value: recorded) from: recorded asked: asked]
+      recorded isNil ifFalse: [
+        self goLive
+        self dispatchPending: recorded
+        self begin: (step value: recorded) from: recorded asked: asked
+      ]
       ^nil
     ]
     event := self nextEvent
@@ -1516,6 +1558,9 @@ typed Server subclass: ExecutionProcess
   begin: step :: WorkflowStep | RecordedAnswer | Nil
       from: event :: ExduraEvent
       asked: asked :: String -> Nil =>
+    // From here on the body can ask for its outcome.
+    (step notNil and: [event eventType =:= #ActivityScheduled])
+      ifTrue: [self.outcomes := self.outcomes at: event eventId put: nil]
     step match: [
       nil -> self mismatch: event asked: asked;
       answer :: RecordedAnswer -> [
@@ -1578,10 +1623,11 @@ typed Server subclass: ExecutionProcess
   /// false if one of them ended the step.
   deliverWaitingInputs: caller :: ReplyTo -> Boolean =>
     [self.unread isEmpty not and: [self isInput: self.unread first]] whileTrue: [
-      problem := self deliver: self nextEvent
+      event := self nextEvent
+      problem := self deliver: event
       self.renewing ifTrue: [^false]
       problem isNil ifFalse: [
-        caller replyError: problem
+        self raise: problem of: event to: caller
         ^false
       ]
     ]
@@ -1591,18 +1637,9 @@ typed Server subclass: ExecutionProcess
   /// and if they do not end it, starts what it waits for (SPEC.md §6.2).
   park: step :: WorkflowStep -> Nil =>
     self.step := step
-    self.entering := true
     self checkWait
     self catchUp
-    self.entering := false
     self.step match: [
-      // One that is asked to stop was adopted for that.
-      activity :: ActivityStep -> (activity cancel notNil or: [self adopt: activity])
-        ifTrue: [nil]
-        ifFalse: [
-          self.activityLosses := AttemptLosses new
-          self dispatch: activity
-        ];
       timer :: TimerStep -> self arm: timer token at: timer fireAt;
       wait :: WaitStep -> wait deadline match: [
         deadline :: Integer -> self arm: wait token at: deadline;
@@ -1611,13 +1648,15 @@ typed Server subclass: ExecutionProcess
       _ -> nil
     ]
     self noteReplayed
-    self handlePostponed
-    // The replaced body was not beyond a step that is still open.
-    (self.step notNil and: [self.unread isEmpty])
-      ifTrue: [self.queryProgress := self.queryProgress caughtUp]
+    // The body waits for something that the history does not have. A replaced body
+    // was not beyond that.
+    (self.step notNil and: [self.unread isEmpty]) ifTrue: [
+      self goLive
+      self.queryProgress := self.queryProgress caughtUp
+    ]
     self releaseQueries
 
-  // A step that waits for its activity to stop takes nothing more. What
+  // A step that waits for activities to stop takes nothing more. What
   // comes meanwhile is delivered by the next step, as on a replay.
   catchUp -> Nil =>
     [self isTaking and: [self.unread isEmpty not]] whileTrue: [self take: self nextEvent]
@@ -1626,7 +1665,7 @@ typed Server subclass: ExecutionProcess
   isTaking -> Boolean =>
     self.step match: [
       nil -> false;
-      activity :: ActivityStep -> activity cancel isNil;
+      _ :: StopStep -> false;
       _ -> true
     ]
 
@@ -1635,34 +1674,26 @@ typed Server subclass: ExecutionProcess
     self.unread := self.unread rest
     event
 
-  /// Record what became of the step, and act on it. A step whose attempt was
-  /// asked to stop raises the cancellation, whatever became of the attempt.
+  /// Record what became of the step, and act on it.
   settle: type :: Symbol payload: payload :: Dictionary -> Nil =>
-    closing := ExduraEvent new: #{#eventType => type, #payload => payload}
-    event := self recordAll: (self unwrittenHeartbeat add: closing)
-    event isNil ifTrue: [^nil]
-    self stoppingWith match: [
-      nil -> self take: event;
-      problem -> self failStep: problem
-    ]
+    event := self record: type payload: payload
+    event isNil ifFalse: [self take: event]
+    nil
 
   /// Act on an event that was recorded while the body was parked.
   take: event :: ExduraEvent -> Nil =>
     self.step match: [
-      nil -> nil;
-      step -> self take: event in: step
+      timer :: TimerStep -> self take: event in: timer;
+      wait :: WaitStep -> self take: event in: wait;
+      _ -> nil
     ]
 
-  take: event :: ExduraEvent in: step :: WorkflowStep -> Nil =>
+  take: event :: ExduraEvent in: step :: TimerStep | WaitStep -> Nil =>
     (self isInput: event) ifTrue: [
       problem := self deliver: event
-      problem match: [
-        nil -> self checkWait;
-        error ->
-          event eventType =:= #CancelRequested
-            ifTrue: [self deliverCancel: error]
-            ifFalse: [self interruptStep: error]
-      ]
+      problem isNil
+        ifTrue: [self checkWait]
+        ifFalse: [self raise: problem of: event to: step caller]
       ^nil
     ]
     payload :: Dictionary(Dynamic, Dynamic) := event payload
@@ -1670,21 +1701,36 @@ typed Server subclass: ExecutionProcess
       and: [(payload at: #commandId) =:= step commandId]
     belongs ifFalse: [^self mismatch: event asked: step awaited]
     event eventType match: [
-      #ActivityAttemptFailed -> self nextAttempt: step;
-      #ActivityCompleted -> self endStep: (ActivityOutcome completed: (payload at: #result));
-      #ActivityFailed -> self endStep: (ActivityOutcome failed: (payload at: #error));
-      #ActivityTimedOut ->
-        self endStep: ((payload at: #reason) =:= #heartbeatTimeout
-          ifTrue: [ActivityOutcome heartbeatTimedOut]
-          ifFalse: [ActivityOutcome timedOut]
-        );
       #TimerFired -> self endStep: nil;
       #WaitTimedOut ->
-        self interruptStep: (self
+        self failStep: (self
           errorOf: [WaitTimeoutError signal: "Timed out waiting for {step awaited}"]
         );
       _ -> nil
     ]
+
+  /// Raise what the delivery of `event` raises, from the step that the body is in or
+  /// enters. A cancellation waits there until every activity that was asked to stop
+  /// has ended (SPEC.md §4.8).
+  raise: problem :: Error of: event :: ExduraEvent to: caller :: ReplyTo -> Nil =>
+    self.step := nil
+    event eventType =:= #CancelRequested ifFalse: [
+      caller replyError: problem
+      ^nil
+    ]
+    self.step := StopStep caller: caller problem: problem
+    self raiseWhenStopped
+
+  raiseWhenStopped -> Nil =>
+    self.step match: [
+      stop :: StopStep -> (self.activities all anySatisfy: [:activity | activity isStopping])
+        ifFalse: [
+          self.step := nil
+          stop caller replyError: stop problem
+        ];
+      _ -> nil
+    ]
+    nil
 
   /// Answer the parked step.
   endStep: value :: Object -> Nil =>
@@ -1697,14 +1743,7 @@ typed Server subclass: ExecutionProcess
       ] value
     ]
 
-  /// Raise an error from the parked step. What it waited for is given up.
-  interruptStep: problem :: Error -> Nil =>
-    self adoptKept
-    self writeHeartbeat
-    self stopActivity
-    self failStep: problem
-
-  /// Answer the parked step with an error.
+  /// Answer the parked step with an error. The open activities go on.
   failStep: problem :: Error -> Nil =>
     self.step match: [
       nil -> nil;
@@ -1723,6 +1762,14 @@ typed Server subclass: ExecutionProcess
           settle: #TimerFired
           payload: #{#commandId => timer commandId, #duration => timer duration};
       wait :: WaitStep -> self settle: #WaitTimedOut payload: #{#commandId => wait commandId};
+      _ -> nil
+    ]
+
+  /// The timer or the wait that the body is parked in, if `token` is its token.
+  currentStep: token :: Reference -> TimerStep | WaitStep | Nil =>
+    self.step match: [
+      timer :: TimerStep -> timer token =:= token ifTrue: [timer] ifFalse: [nil];
+      wait :: WaitStep -> wait token =:= token ifTrue: [wait] ifFalse: [nil];
       _ -> nil
     ]
 
@@ -1771,26 +1818,53 @@ typed Server subclass: ExecutionProcess
     ]
 
   /// Act on a recorded input if the body is parked. Otherwise the body's next
-  /// step does (SPEC.md §5.2).
+  /// step does (SPEC.md §5.2). A cancel request stops the activities in any case.
   arrived: event :: ExduraEvent -> Nil =>
+    event eventType =:= #CancelRequested ifTrue: [self stopActivities]
+    self.ended ifTrue: [^nil]
     self.unread := self.unread add: event
     self catchUp
+    self closeWhenDone
 
   isInput: event :: ExduraEvent -> Boolean =>
-    #(#SignalReceived, #CancelRequested, #ChildWorkflowCompleted, #ChildWorkflowFailed)
-      includes: event eventType
+    (self isOutcome: event) or: [
+      #(#SignalReceived, #CancelRequested, #ChildWorkflowCompleted, #ChildWorkflowFailed)
+        includes: event eventType
+    ]
+
+  /// Whether an event is the final outcome of an activity.
+  isOutcome: event :: ExduraEvent -> Boolean =>
+    #(#ActivityCompleted, #ActivityFailed, #ActivityTimedOut) includes: event eventType
 
   /// Act on a recorded input. Answers the error that it raises in the step
   /// where it is delivered, or nil.
   deliver: event :: ExduraEvent -> Error | Nil =>
+    (self isOutcome: event) ifTrue: [^self deliverOutcome: event]
     event eventType match: [
-      #CancelRequested -> self errorOf: [CancellationError signal: "Workflow cancelled"];
+      #CancelRequested -> self deliverCancel;
       #SignalReceived -> self deliverSignal: event;
       _ -> [
         self.closedChildren := self.closedChildren at: (self childOf: event) put: event
         nil
       ] value
     ]
+
+  /// The request has stopped every activity of the body that has no outcome before
+  /// it, whatever is recorded for one later (SPEC.md §4.8).
+  deliverCancel -> Error =>
+    self.outcomes := self.outcomes
+      collect: [:outcome | outcome isNil ifTrue: [ActivityOutcome cancelled] ifFalse: [outcome]]
+    self errorOf: [CancellationError signal: "Workflow cancelled"]
+
+  /// Keep an outcome until the body asks for it.
+  deliverOutcome: event :: ExduraEvent -> Nil =>
+    commandId := self commandIdOf: event
+    awaited := (self.outcomes includesKey: commandId)
+      and: [(self.outcomes at: commandId ifAbsent: [nil]) isNil]
+    awaited ifTrue: [
+      self.outcomes := self.outcomes at: commandId put: (ActivityOutcome recordedBy: event)
+    ]
+    nil
 
   deliverSignal: event :: ExduraEvent -> Error | Nil =>
     payload :: Dictionary(Dynamic, Dynamic) := event payload
@@ -1808,8 +1882,18 @@ typed Server subclass: ExecutionProcess
   checkWait -> Nil =>
     self.step match: [
       wait :: WaitStep -> wait kind matchExhaustive: [
-        #signal -> wait name ifNotNil: [:name | self checkSignal: name];
-        #child -> wait name ifNotNil: [:childId | self checkChild: childId];
+        #signal -> wait name match: [
+          name :: String -> self checkSignal: name;
+          _ -> nil
+        ];
+        #child -> wait name match: [
+          childId :: String -> self checkChild: childId;
+          _ -> nil
+        ];
+        #activity -> wait name match: [
+          commandId :: Integer -> self checkActivity: commandId isLast: wait isLast;
+          _ -> nil
+        ];
         #condition -> wait condition ifNotNil: [:condition | self checkCondition: condition]
       ];
       _ -> nil
@@ -1824,6 +1908,13 @@ typed Server subclass: ExecutionProcess
       _ -> nil
     ]
 
+  checkActivity: commandId :: Integer isLast: isLast :: Boolean -> Nil =>
+    outcome := self.outcomes at: commandId ifAbsent: [nil]
+    outcome isNil ifTrue: [^nil]
+    self.failures := self.failures removeKey: commandId
+    isLast ifTrue: [self.outcomes := self.outcomes removeKey: commandId]
+    self endStep: outcome
+
   checkChild: childId :: String -> Nil =>
     (self.closedChildren at: childId ifAbsent: [nil]) match: [
       nil -> nil;
@@ -1832,7 +1923,7 @@ typed Server subclass: ExecutionProcess
         closing eventType =:= #ChildWorkflowCompleted
           ifTrue: [self endStep: (payload at: #result)]
           ifFalse: [
-            self interruptStep: (self
+            self failStep: (self
               errorOf: [Error signal: "Child workflow failed: {payload at: #error}"]
             )
           ]
@@ -1843,7 +1934,7 @@ typed Server subclass: ExecutionProcess
     (Result tryDo: [condition value: self.inbox variables]) match: [
       Result ok: holds -> holds =:= true ifTrue: [self endStep: nil] ifFalse: [nil];
       Result error: e ->
-        (self renewsFor: e) ifTrue: [nil] ifFalse: [self interruptStep: (self asError: e)]
+        (self renewsFor: e) ifTrue: [nil] ifFalse: [self failStep: (self asError: e)]
     ]
 
   /// The error that `block` raises, for a caller that is answered later.
@@ -1908,60 +1999,68 @@ typed Server subclass: ExecutionProcess
 
   // --- Private: activities ---
 
-  /// Show in the record why the current activity cannot start, or no longer. A
-  /// closed execution is reported by whatever closed it.
-  noteDelay: reason :: String | Nil -> Nil =>
+  /// Show in the record why the oldest activity that cannot start is delayed, or
+  /// that none is. A closed execution is reported by whatever closed it.
+  showDelay -> Nil =>
+    delayed := self.activities all detect: [:activity | activity delayed notNil] ifNone: [nil]
+    reason := delayed isNil ifTrue: [nil] ifFalse: [delayed delayed]
     self.record delayed =:= reason ifTrue: [^nil]
     self.record := self.record withDelayed: reason
     self.record isClosed ifFalse: [self report]
     nil
 
-  dispatch: step :: ActivityStep -> Nil =>
-    self.step := step
-    self.activityLosses := self.activityLosses startedIn: step activityClass
+  /// The replay is over, so dispatch the activities that it left open (SPEC.md
+  /// §6.2). Not earlier: a body that does not match its history, or that only fails
+  /// again, has started nothing.
+  goLive -> Nil =>
+    self.isLive ifTrue: [^nil]
+    self.isLive := true
+    self.activities all do: [:activity | activity isPending ifTrue: [self dispatch: activity]]
+    nil
+
+  /// Dispatch the activity that `event` has scheduled, if it is one.
+  dispatchPending: event :: ExduraEvent -> Nil =>
+    event eventType =:= #ActivityScheduled ifFalse: [^nil]
+    activity := self.activities at: event eventId
+    (activity notNil and: [activity isPending]) ifTrue: [self dispatch: activity]
+    nil
+
+  dispatch: activity :: OpenActivity -> Nil =>
+    losses := activity losses startedIn: activity activityClass
+    self.activities := self.activities put: (activity withIsPending: false |> withLosses: losses)
     pool := (ActivityPool named: self.pool) unwrap
     pool dispatch: (ActivityDispatch
-      token: step token
+      token: activity token
       owner: self
-      activityClass: step activityClass
-      selector: step selector
-      args: step args
-      lastDetails: (self.heartbeats at: step commandId ifAbsent: [nil])
+      activityClass: activity activityClass
+      selector: activity selector
+      args: activity args
+      lastDetails: activity details
     )!
     nil
 
-  /// The step, if `token` is its current one.
-  currentStep: token :: Reference -> WorkflowStep | Nil =>
-    self.step match: [
-      nil -> nil;
-      step -> step token =:= token ifTrue: [step] ifFalse: [nil]
-    ]
+  /// Record the final outcome of an activity, which is an input for the body.
+  settle: activity :: OpenActivity as: type :: Symbol payload: payload :: Dictionary -> Nil =>
+    outcome := ExduraEvent new: #{#eventType => type, #payload => payload}
+    event := self recordAll: ((self unwrittenOf: #(activity)) add: outcome)
+    event isNil ifTrue: [^nil]
+    self arrived: event
+    self activityEnded
 
-  /// The attempt that `token` names, if it is the current one or is kept.
-  attempt: token :: Reference -> WorkflowStep | Nil =>
-    self.kept match: [
-      nil -> self currentStep: token;
-      kept -> (kept isAbout: token) ifTrue: [kept step] ifFalse: [self currentStep: token]
-    ]
-
-  /// Take the changes of the step that `attempt:` answered.
-  putAttempt: step :: ActivityStep -> Nil =>
-    (self.kept ifNil: [false] ifNotNil: [:running | running isAbout: step token])
-      ifTrue: [self.kept := self.kept ifNotNil: [:running | running withStep: step]]
-      ifFalse: [self.step := step]
-    nil
+  /// An activity is not open any more. Go on with what waited for that.
+  activityEnded -> Nil =>
+    self.record delayed isNil ifFalse: [self showDelay]
+    self raiseWhenStopped
+    self closeWhenDone
 
   attemptTimedOut: token :: Reference -> Nil =>
     (self isDead: token) ifTrue: [^nil]
-    (self postpone: #attemptTimedOut: with: #(token)) ifTrue: [^nil]
-    (self currentStep: token) match: [
-      step :: ActivityStep ->
-        self
-          timeOut: step
-          reason: #timeout
-          error: "Timed out after {step options startToCloseTimeout} ms";
-      _ -> nil
-    ]
+    activity := self.activities named: token
+    activity isNil ifTrue: [^nil]
+    self
+      timeOut: activity
+      reason: #timeout
+      error: "Timed out after {activity options startToCloseTimeout} ms"
 
   /// The heartbeat timeout may have passed. A heartbeat since it was set
   /// puts it off. So does one that waits in the mailbox, because this process
@@ -1973,256 +2072,174 @@ typed Server subclass: ExecutionProcess
   heartbeatMissed: token :: Reference -> Nil =>
     silent := self silentAttempt: token
     silent isNil ifTrue: [^nil]
-    (self postpone: #heartbeatDue: with: #(token)) ifTrue: [^nil]
     self
       timeOut: silent
       reason: #heartbeatTimeout
       error: "No heartbeat for {silent options heartbeatTimeout} ms"
 
-  /// The attempt if its heartbeat timeout has passed. If it has not, answers nil,
-  /// and `heartbeatDue:` comes again when it will have, unless the attempt's
-  /// process is dead.
-  silentAttempt: token :: Reference -> ActivityStep | Nil =>
+  /// The activity if the heartbeat timeout of its attempt has passed. If it has
+  /// not, answers nil, and `heartbeatDue:` comes again when it will have, unless the
+  /// attempt's process is dead.
+  silentAttempt: token :: Reference -> OpenActivity | Nil =>
     (self isDead: token) ifTrue: [^nil]
-    (self attempt: token) match: [
-      step :: ActivityStep -> [
-        limit := step options heartbeatTimeout ifNil: [^nil]
-        left := step lastBeat + limit - (Time monotonic: #millisecond)
-        left > 0 ifTrue: [
-          self send: {#heartbeatDue, token} after: left
-          ^nil
-        ]
-        step
-      ] value;
-      _ -> nil
+    activity := self.activities named: token
+    activity isNil ifTrue: [^nil]
+    limit := activity options heartbeatTimeout ifNil: [^nil]
+    left := activity lastBeat + limit - (Time monotonic: #millisecond)
+    left > 0 ifTrue: [
+      self send: {#heartbeatDue, token} after: left
+      ^nil
     ]
+    activity
 
-  /// Kill an attempt that ran out of time, and retry it or end its step.
-  timeOut: step :: ActivityStep reason: reason :: Symbol error: error :: String -> Nil =>
-    self stopActivity
-    (self retries: step errorClass: nil)
-      ifTrue: [self retry: step error: error]
+  /// Kill an attempt that ran out of time, and retry it or end the activity.
+  timeOut: activity :: OpenActivity reason: reason :: Symbol error: error :: String -> Nil =>
+    self withdraw: #(activity)
+    (self retries: activity errorClass: nil)
+      ifTrue: [self retry: activity error: error]
       ifFalse: [
-        self settle: #ActivityTimedOut payload: #{#commandId => step commandId, #reason => reason}
+        self
+          settle: activity
+          as: #ActivityTimedOut
+          payload: #{#commandId => activity commandId, #reason => reason}
       ]
 
-  // --- Private: heartbeats and cancellation ---
+  /// Whether another attempt follows. None does once the activity is to stop.
+  retries: activity :: OpenActivity errorClass: errorClass :: String | Nil -> Boolean =>
+    activity isStopping not
+      and: [activity options retriesAfter: activity attempt errorClass: errorClass]
 
-  // What a cancel request does to a running activity is decided here: in
-  // `deliverCancel:`, and in `retries:errorClass:` and `settle:payload:`,
-  // which act on how an attempt that was asked to stop ended.
+  /// Record a failed attempt, and wait for the next.
+  retry: activity :: OpenActivity error: error :: String -> Nil =>
+    failed := ExduraEvent new: #{
+      #eventType => #ActivityAttemptFailed,
+      #payload => #{#commandId => activity commandId, #attempt => activity attempt, #error => error}
+    }
+    (self recordAll: ((self unwrittenOf: #(activity)) add: failed)) isNil ifTrue: [^nil]
+    next := self.activities at: activity commandId
+    next isNil ifTrue: [^nil]
+    self.record delayed isNil ifFalse: [self showDelay]
+    self send: {#backoffOver, next token} after: (activity options backoffAfter: activity attempt)
 
-  /// Deliver a cancel request to the parked step.
-  ///
-  /// A running attempt with a heartbeat timeout is asked to stop: its next
-  /// heartbeat raises, and the step raises once the attempt has ended, so
-  /// that cleanup never runs beside it. The timeouts still apply. Any other
-  /// step raises at once, and its attempt is killed.
-  ///
-  /// On a replay no attempt is running, so the step raises at once. An outcome
-  /// recorded after the request is that of an attempt that was asked to stop,
-  /// and it is consumed with the step. A crash while the attempt was stopping
-  /// left none. The attempt died with the process, and is not run again.
-  ///
-  /// A kept attempt is running, so it is stopped as it would have been.
-  deliverCancel: problem :: Error -> Nil =>
-    self adoptKept
-    self.step match: [
-      nil -> nil;
-      activity :: ActivityStep -> (self canStopGently: activity)
-        ifTrue: [self askToStop: activity with: problem]
-        ifFalse: [
-          self.unread := self.unread reject: [:event | self isOutcome: event of: activity]
-          self interruptStep: problem
-        ];
-      _ -> self interruptStep: problem
-    ]
-
-  canStopGently: step :: ActivityStep -> Boolean =>
-    step task notNil and: [step options heartbeatTimeout notNil]
-
-  askToStop: step :: ActivityStep with: problem :: Error -> Nil =>
-    self.step := step withCancel: problem
-    (ActivityPool named: self.pool) unwrap cancel: step token!
+  backoffOver: token :: Reference -> Nil =>
+    activity := self.activities named: token
+    activity isNil ifFalse: [self dispatch: activity]
     nil
 
-  isOutcome: event :: ExduraEvent of: step :: ActivityStep -> Boolean =>
-    (#(#ActivityCompleted, #ActivityFailed, #ActivityTimedOut) includes: event eventType)
-      and: [(event payload at: #commandId ifAbsent: [nil]) =:= step commandId]
-
-  /// The error that the parked step raises once its attempt has ended, if the
-  /// attempt was asked to stop.
-  stoppingWith -> Error | Nil =>
-    self.step match: [
-      nil -> nil;
-      step :: ActivityStep -> step cancel;
-      _ -> nil
+  /// Make an attempt again, because it was lost to a reload. One that was asked to
+  /// stop is not made again: the activity has ended with it, as after a crash.
+  runAgain: activity :: OpenActivity losses: losses :: AttemptLosses -> Nil =>
+    self writeHeartbeatsOf: #(activity)
+    known := self.activities at: activity commandId
+    known isNil ifTrue: [^nil]
+    known isStopping ifTrue: [
+      self forget: known
+      ^self activityEnded
     ]
+    Logger
+      warning: "exdura: a reload took the code of {known name} in workflow {self.workflowId}; attempt {known attempt} runs again"
+      metadata: #{#workflowId => self.workflowId}
+    again := known forAttempt: known attempt |> withLosses: losses
+    self.activities := self.activities put: again
+    delay := losses delay
+    delay =:= 0
+      ifTrue: [self dispatch: again]
+      ifFalse: [self send: {#backoffOver, again token} after: delay]
 
-  /// Whether another attempt follows. None follows a cancel request.
-  retries: step :: ActivityStep errorClass: errorClass :: String | Nil -> Boolean =>
-    step cancel isNil and: [step options retriesAfter: step attempt errorClass: errorClass]
+  // --- Private: stopping activities ---
 
-  /// Write the details that are not written yet, or set a time to, so that
-  /// no more than one is written per interval.
-  writeHeartbeatWhenDue -> Nil =>
-    self.step match: [
-      nil -> nil;
-      step :: ActivityStep -> [
-        written := step writtenAt
-        left := written isNil
-          ifTrue: [0]
-          ifFalse: [written + self.heartbeatWriteInterval - (Time monotonic: #millisecond)]
-        left <= 0
-          ifTrue: [self writeHeartbeat]
-          ifFalse: [
-            step flushDue ifFalse: [
-              self.step := step withFlushDue: true
-              self send: {#flushDue, step token} after: left
-            ]
-          ]
-        nil
-      ] value;
-      _ -> nil
+  /// Stop every open activity, for a cancel request or because the body failed
+  /// (SPEC.md §4.2, §4.8).
+  ///
+  /// A running attempt with a heartbeat timeout is asked to stop: its next
+  /// heartbeat raises. The timeouts still apply, and nothing is retried. The
+  /// activity stays open until the attempt has ended. Any other attempt is killed at
+  /// once.
+  stopActivities -> Nil =>
+    going := self.activities all reject: [:activity | activity isStopping]
+    killed := going reject: [:activity | activity canStopGently]
+    self writeHeartbeatsOf: killed
+    self.ended ifTrue: [^nil]
+    self kill: killed
+    (going select: [:activity | activity canStopGently]) do: [:activity |
+      self.activities := self.activities put: (activity withIsStopping: true)
+      (ActivityPool named: self.pool) unwrap cancel: activity token!
     ]
+    nil
+
+  /// Kill attempts, and close their activities without an outcome.
+  kill: activities :: List(OpenActivity) -> Nil =>
+    self withdraw: activities
+    activities do: [:activity | self forget: activity]
+    self.record delayed isNil ifFalse: [self showDelay]
+    nil
+
+  // The pool may have started an attempt without this process knowing it yet. So
+  // the pool is asked in any case, and answers once the attempts are dead or can no
+  // longer start. It never waits for an execution, so this cannot deadlock. If it
+  // has died, an attempt may still run, and nothing may be recorded. The engine
+  // starts again then, and this execution replays.
+  withdraw: activities :: List(OpenActivity) -> Nil =>
+    tokens := activities reject: [:activity | activity isPending]
+      |> collect: [:activity | activity token]
+    tokens isEmpty ifTrue: [^nil]
+    [
+      (ActivityPool named: self.pool) unwrap
+        perform: #withdrawAll:
+        withArguments: #(tokens)
+        timeout: #infinity
+    ] on: Exception do: [:e | self crash: e]
+    nil
+
+  // --- Private: heartbeats ---
+
+  /// Take an activity with details that are not written yet. Write them, or set a
+  /// time to, so that no more than one is written per interval.
+  writeHeartbeatWhenDue: activity :: OpenActivity -> Nil =>
+    self.activities := self.activities put: activity
+    written := activity writtenAt
+    left := written isNil
+      ifTrue: [0]
+      ifFalse: [written + self.heartbeatWriteInterval - (Time monotonic: #millisecond)]
+    left <= 0 ifTrue: [^self writeHeartbeatsOf: #(activity)]
+    activity flushDue ifFalse: [
+      self.activities := self.activities put: (activity withFlushDue: true)
+      self send: {#flushDue, activity token} after: left
+    ]
+    nil
 
   flushDue: token :: Reference -> Nil =>
-    (self postpone: #flushDue: with: #(token)) ifTrue: [^nil]
-    (self currentStep: token) match: [
-      step :: ActivityStep -> [
-        self.step := step withFlushDue: false
-        step unwritten isNil ifFalse: [self writeHeartbeatWhenDue]
-        nil
-      ] value;
-      _ -> nil
-    ]
+    activity := self.activities named: token
+    activity isNil ifTrue: [^nil]
+    waiting := activity withFlushDue: false
+    activity unwritten isNil
+      ifTrue: [self.activities := self.activities put: waiting]
+      ifFalse: [self writeHeartbeatWhenDue: waiting]
+    nil
 
   /// Write the details that are not written yet, if there are any. The interval
   /// to the next write begins once they are on disk.
-  writeHeartbeat -> Nil =>
-    events := self unwrittenHeartbeat
+  writeHeartbeatsOf: activities :: List(OpenActivity) -> Nil =>
+    events := self unwrittenOf: activities
     events isEmpty ifTrue: [^nil]
-    self recordAll: events
-    self.step match: [
-      step :: ActivityStep -> [
-        self.step := step withWrittenAt: (Time monotonic: #millisecond)
-        nil
-      ] value;
-      _ -> nil
+    (self recordAll: events) isNil ifTrue: [^nil]
+    now := Time monotonic: #millisecond
+    events do: [:event |
+      written := self openActivityOf: event
+      written isNil ifFalse: [self.activities := self.activities put: (written withWrittenAt: now)]
     ]
-
-  /// The event for the details of the parked step that are not written yet,
-  /// if there are any. The caller records it.
-  unwrittenHeartbeat -> List(ExduraEvent) =>
-    self.step match: [
-      nil -> #();
-      step :: ActivityStep -> [
-        step unwritten match: [
-          nil -> #();
-          held -> [
-            self.step := step withUnwritten: nil
-            #(
-              (ExduraEvent new: #{
-                #eventType => #ActivityHeartbeat,
-                #payload => #{#commandId => step commandId, #details => held first}
-              }
-              )
-            )
-          ] value
-        ]
-      ] value;
-      _ -> #()
-    ]
-
-  /// A step with an outcome is not run again, so its details are not read.
-  forgetHeartbeat: event :: ExduraEvent -> Nil =>
-    payload :: Dictionary(Dynamic, Dynamic) := event payload
-    commandId :: Integer := payload at: #commandId
-    self.heartbeats := self.heartbeats removeKey: commandId
     nil
 
-  noteHeartbeat: event :: ExduraEvent -> Nil =>
-    payload :: Dictionary(Dynamic, Dynamic) := event payload
-    commandId :: Integer := payload at: #commandId
-    self.heartbeats := self.heartbeats at: commandId put: (payload at: #details)
-    nil
-
-  /// Record a failed attempt, and wait for the next.
-  retry: step :: ActivityStep error: error :: String -> Nil =>
-    self
-      settle: #ActivityAttemptFailed
-      payload: #{#commandId => step commandId, #attempt => step attempt, #error => error}
-    self.step match: [
-      next :: ActivityStep ->
-        self send: {#backoffOver, next token} after: (step options backoffAfter: step attempt);
-      _ -> nil
-    ]
-
-  /// Make the parked step's attempt again, because it was lost to a reload.
-  /// One that was asked to stop is not made again: the step raises, as on a
-  /// replay after a crash.
-  runAgain -> Nil =>
-    self writeHeartbeat
-    self.step match: [
-      nil -> nil;
-      step :: ActivityStep -> step cancel match: [
-        nil -> [
-          Logger
-            warning: "exdura: a reload took the code of {step activityClass}>>{step selector} in workflow {self.workflowId}; attempt {step attempt} runs again"
-            metadata: #{#workflowId => self.workflowId}
-          again := step forAttempt: step attempt
-          delay := self.activityLosses delay
-          delay =:= 0
-            ifTrue: [self dispatch: again]
-            ifFalse: [
-              self.step := again
-              self send: {#backoffOver, again token} after: delay
-            ]
-        ] value;
-        problem -> self failStep: problem
-      ];
-      _ -> nil
-    ]
-
-  nextAttempt: step :: WorkflowStep -> Nil =>
-    step match: [
-      activity :: ActivityStep -> [
-        self.step := activity forAttempt: activity attempt + 1
-        // On a replay, they may be those of the kept attempt.
-        self.entering ifFalse: [self.activityLosses := AttemptLosses new]
-        nil
-      ] value;
-      _ -> nil
-    ]
-
-  backoffOver: token :: Reference -> Nil =>
-    (self postpone: #backoffOver: with: #(token)) ifTrue: [^nil]
-    (self currentStep: token) match: [
-      step :: ActivityStep -> self dispatch: step;
-      _ -> nil
-    ]
-
-  /// Kill the running attempt, or take it out of the pool's queue. When this
-  /// answers, the attempt can do nothing more.
-  stopActivity -> Nil =>
-    self.step match: [
-      step :: ActivityStep -> self stopAttempt: step;
-      _ -> nil
-    ]
-
-  // The pool may have started the attempt without this process knowing it yet. So
-  // the pool is asked in any case, and answers once the attempt is dead or can no
-  // longer start. It never waits for an execution, so this cannot deadlock. If it
-  // has died, the attempt may still run, and nothing may be recorded. The engine
-  // starts again then, and this execution replays.
-  stopAttempt: step :: ActivityStep -> Nil =>
-    [
-      (ActivityPool named: self.pool) unwrap
-        perform: #withdraw:
-        withArguments: #(step token)
-        timeout: #infinity
-    ] on: Exception do: [:e | self crash: e]
-    self noteDelay: nil
+  /// The events for the details that are not written yet. The caller records them.
+  unwrittenOf: activities :: List(OpenActivity) -> List(ExduraEvent) =>
+    activities reject: [:activity | activity unwritten isNil]
+      |> collect: [:activity |
+        details := activity unwritten ifNil: [#()] ifNotNil: [:held | held first]
+        ExduraEvent new: #{
+          #eventType => #ActivityHeartbeat,
+          #payload => #{#commandId => activity commandId, #details => details}
+        }
+      ]
 
   /// Deliver `message` to `handleInfo:` after `delay` milliseconds, as
   /// `{#later, 0, message}`. One timer holds at most 2^32 - 1 ms, so a longer

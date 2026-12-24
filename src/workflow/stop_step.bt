@@ -1,0 +1,14 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The step in which a cancel request was delivered, while attempts that were
+/// asked to stop still run. It raises `problem` once they have ended, so that
+/// cleanup never runs beside an activity that it undoes (SPEC.md §4.8).
+///
+/// ## Examples
+/// ```beamtalk
+/// StopStep caller: caller problem: aCancellationError
+/// ```
+typed Value subclass: StopStep
+  field: caller :: ReplyTo
+  field: problem :: Error

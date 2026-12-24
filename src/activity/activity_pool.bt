@@ -74,13 +74,20 @@ typed Server subclass: ActivityPool
   /// process is dead.
   ///
   ///   pool withdraw: aDispatch token
-  withdraw: token :: Reference -> Nil =>
-    self.waiting := Queue withAll: (self.waiting asList reject: [:job | job token =:= token])
-    self.delayed := self.delayed reject: [:job | job token =:= token]
+  withdraw: token :: Reference -> Nil => self withdrawAll: #(token)
+
+  /// Give up several attempts, as `withdraw:` does one. It answers once none of
+  /// them can do anything more.
+  ///
+  ///   pool withdrawAll: #(aDispatch token)
+  withdrawAll: tokens :: List(Reference) -> Nil =>
+    given := Set withAll: tokens
+    self.waiting := Queue withAll: (self.waiting asList reject: [:job | given includes: job token])
+    self.delayed := self.delayed reject: [:job | given includes: job token]
     self.delayed isEmpty ifTrue: [self stopTimer]
     self.running values do: [:entry |
-      {started, _, task} := entry
-      started =:= token ifTrue: [self kill: task]
+      {started :: Reference, _, task} := entry
+      (given includes: started) ifTrue: [self kill: task]
     ]
     // An error in a call would not end the pool, as `start:` needs it to.
     self continueWith: #admit
