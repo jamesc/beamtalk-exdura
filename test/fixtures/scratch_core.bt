@@ -34,9 +34,22 @@ typed Object subclass: ScratchCore
       limit: limit :: Integer
       dataDir: dataDir :: String
       keepClosed: count :: Integer -> ExduraCore =>
+    // Short, so that a caller's look into `closed/` is sometimes too old.
+    self restart: name limit: limit dataDir: dataDir keepClosed: count for: 20
+
+  /// Like `restart:limit:dataDir:keepClosed:`. The engine keeps each of them at
+  /// least `delay` milliseconds after its move.
+  ///
+  ///   ScratchCore restart: "my-test" limit: 10 dataDir: dir keepClosed: 0 for: 60000
+  class restart: name :: String
+      limit: limit :: Integer
+      dataDir: dataDir :: String
+      keepClosed: count :: Integer
+      for: delay :: Integer -> ExduraCore =>
     self
       open: #{#dataDir => dataDir, #name => name asAtom, #maxConcurrentActivities => limit}
       keepClosed: count
+      for: delay
 
   /// Start an engine on a new data directory that writes heartbeat details at
   /// most once per `interval` milliseconds.
@@ -52,16 +65,19 @@ typed Object subclass: ScratchCore
   /// Start an engine, and wait until it has read the histories on disk. Its
   /// store is a `BlockableStore`.
   class open: options :: CoreOptions -> ExduraCore =>
-    self open: options keepClosed: 1000
+    self open: options keepClosed: 1000 for: 20
 
-  class open: options :: CoreOptions keepClosed: count :: Integer -> ExduraCore =>
+  class open: options :: CoreOptions
+      keepClosed: count :: Integer
+      for: delay :: Integer -> ExduraCore =>
     HistoryStore openAt: (options at: #dataDir)
     core := ExduraCore spawnWith: #{
       #store => (BlockableStore new: #{#dataDir => (options at: #dataDir)}),
       #limit => (options at: #maxConcurrentActivities ifAbsent: [10]),
       #heartbeatWriteInterval => (options at: #heartbeatWriteInterval ifAbsent: [5000]),
       #name => (options at: #name ifAbsent: [#exduraCore]),
-      #keepClosed => count
+      #keepClosed => count,
+      #dropDelay => delay
     }
     // The registry does so before it answers its first call.
     ScratchStore reasonFrom: [core getExecution: "none"]

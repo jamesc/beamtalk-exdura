@@ -124,6 +124,7 @@ typed Supervisor subclass: ExduraCore
         #executions => (self nameOf: "Executions"),
         #mover => (self nameOf: "Mover"),
         #keepClosed => (self args at: #keepClosed ifAbsent: [1000]),
+        #dropDelay => (self args at: #dropDelay ifAbsent: [2000]),
         #heartbeatWriteInterval => (self args at: #heartbeatWriteInterval)
       }
     mover := HistoryMover supervisionSpec
@@ -153,7 +154,14 @@ typed Supervisor subclass: ExduraCore
   ///
   ///   core start: OrderWorkflow id: "order-123" args: #(order)   // => "order-123"
   start: workflowClass :: Workflow class id: workflowId :: String args: args :: List -> String =>
-    self change: #start:id:args: withArguments: #(workflowClass, workflowId, args) of: workflowId
+    WorkflowId requireCallerId: workflowId
+    // Here, so that the registry does not wait for the disk while others wait for it.
+    time := Time monotonic: #millisecond
+    (self store closedIdOf: workflowId) ifNotNil: [:id | self store refuseUsed: workflowId for: id]
+    self
+      change: #start:id:args:absentAt:
+      withArguments: #(workflowClass, workflowId, args, time)
+      of: workflowId
 
   /// The record of an execution. Raises an `EventStoreError` if there is
   /// none, or with reason `{#damaged, workflowId, offset}` if it has closed and its

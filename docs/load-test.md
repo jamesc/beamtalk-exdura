@@ -177,22 +177,31 @@ What asks for finished workflows now reads their folder and their histories:
 | 10000 | 23.73 | 72.75 | 63.41 |
 | 50000 | 136.55 | 302.15 | 303.37 |
 
-**A close costs more.** Its files are linked into `closed/`, that folder is fsynced, and the old names
-are deleted, about 0.3 ms in all. The workflow doesn't wait for it, and the moves kept up with the
-closes at full speed. But with one activity for each workflow and the CPU as the limit, this shows:
+**Short workflows are a little slower.** When one closes, its files are linked into `closed/`, that
+folder is fsynced, and the old names are deleted. The workflow doesn't wait for it, and the moves
+keep up with the closes at full speed. When one starts, `closed/` is searched for its id, which takes
+four file information calls. Both take CPU time, which is the limit here:
 
-| activities | at once | workflows/s before | after |
-|---|---|---|---|
-| 1 | 1 | 301 | 194 |
-| 1 | 10 | 1156 | 859 |
-| 1 | 100 | 1378 | 1063 |
-| 1 | 1000 | 1274 | 1103 |
-| 5 | 1 | 106 | 114 |
-| 5 | 10 | 502 | 501 |
-| 5 | 100 | 573 | 569 |
-| 5 | 1000 | 590 | 537 |
+| activities | at once | workflows/s before | after | |
+|---|---|---|---|---|
+| 1 | 1 | 214 | 212 | −1 % |
+| 1 | 10 | 1007 | 874 | −13 % |
+| 1 | 100 | 1210 | 1162 | −4 % |
+| 1 | 1000 | 1272 | 1166 | −8 % |
+| 5 | 1 | 109 | 101 | −7 % |
+| 5 | 10 | 491 | 463 | −6 % |
+| 5 | 100 | 601 | 566 | −6 % |
+| 5 | 1000 | 584 | 552 | −5 % |
 
-One run each. The other numbers in this document are from before the change.
+These are means of three runs for each version, which took turns. Runs of the same version differ by
+up to 47 %. Two things that were tried:
+
+- **The registry searched `closed/` itself** at first. Every start goes through that one process, and
+  with 100 and more at once the loss was 15 % with one activity.
+- **Moving up to 200 workflows together,** with one fsync for each folder, made no difference, as the
+  CPU is the limit and not the disk.
+
+The tables above are from one run each. The other numbers in this document are from before the change.
 
 ## One long history
 

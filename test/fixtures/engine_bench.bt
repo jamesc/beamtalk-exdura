@@ -69,12 +69,20 @@ typed Value subclass: EngineBench
   ///
   ///   bench restartKeeping: 0
   restartKeeping: count :: Integer -> ExduraCore =>
+    self restartKeeping: count for: 20
+
+  /// Like `restartKeeping:`. The new engine keeps each closed execution at least
+  /// `delay` milliseconds after its move.
+  ///
+  ///   bench restartKeeping: 0 for: 60000
+  restartKeeping: count :: Integer for: delay :: Integer -> ExduraCore =>
     self core stop
     core := ScratchCore
       restart: self.name
       limit: 10
       dataDir: (ScratchCore storeOf: self.name) dataDir
       keepClosed: count
+      for: delay
     (Ets named: self.table) at: #core put: core
     core
 
@@ -251,6 +259,16 @@ typed Value subclass: EngineBench
         known :: Dictionary := self core registry statuses
         (known includesKey: (WorkflowId caseKey: id)) not
       ]
+    true
+
+  /// Wait until the files of an execution are in `closed/`, and only there.
+  ///
+  ///   bench awaitMoved: "wf-1"
+  awaitMoved: id :: String -> Boolean =>
+    store := self core store
+    ScratchCore
+      waitFor: "{id} to move"
+      until: [(store closed statusOf: id) notNil and: [(store workflowIds includes: id) not]]
     true
 
   /// Give `id` a history that begins with the start of a `ScriptedWorkflow`,
