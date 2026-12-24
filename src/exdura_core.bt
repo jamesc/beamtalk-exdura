@@ -179,7 +179,8 @@ typed Supervisor subclass: ExduraCore
   /// recorded, whether or not the workflow has acted on it yet.
   ///
   /// Raises an `EventStoreError` with reason `{#notRunning, workflowId}` if
-  /// the execution is closed or suspended, `{#outcomeUnknown, workflowId}` if
+  /// the execution is closed or suspended, or its workflow has returned and only
+  /// waits for its activities or children, `{#outcomeUnknown, workflowId}` if
   /// the signal may or may not have been recorded, or
   /// `{#unknownExecution, workflowId}` (SPEC.md §4.5).
   ///

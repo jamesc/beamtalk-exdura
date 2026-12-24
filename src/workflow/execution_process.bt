@@ -758,7 +758,7 @@ typed Server subclass: ExecutionProcess
       |> withDelayed: nil
       |> withLastBeat: (Time monotonic: #millisecond)
     )
-    self showDelay
+    self.record delayed isNil ifFalse: [self showDelay]
     timeout := activity options startToCloseTimeout
     timeout isNil ifFalse: [self send: {#attemptTimedOut, token} after: timeout]
     silence := activity options heartbeatTimeout

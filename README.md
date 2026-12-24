@@ -306,7 +306,7 @@ oldest one, and takes the code of its blocks. The engine notices that and goes o
   signal that comes meanwhile is recorded as ever, and a query waits until the replay is as far
   as the workflow was. If the new code does not fit the history, the execution is suspended, as
   after a restart.
-- **The activity that a workflow waits for** goes on running when only the workflow is reloaded.
+- **The open activities of a workflow** go on running when only the workflow is reloaded.
 - **A running activity** goes on through the first reload of its class, or of a helper that it is
   in. The second one kills it. The attempt is then lost, as when the node dies, and has not
   failed: it runs again from the start with the new code, under the same number, and uses no
