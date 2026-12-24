@@ -20,7 +20,7 @@
 /// losses counted isSpent   // => false
 /// ```
 typed Value subclass: ReloadLosses
-  field: code :: Integer | Nil = nil
+  field: code :: CodeMark | Nil = nil
   field: times :: List(Integer) = #()
 
   /// The losses within `window` that are put down to reloads.

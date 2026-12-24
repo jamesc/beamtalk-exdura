@@ -1,8 +1,8 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// `LoadedCode` depends on a function that is internal to the runtime. This
-/// fails if that goes away, or no longer moves with each load of a class.
+/// `LoadedCode` depends on when the runtime moves its mark in a load, and on a
+/// request that is internal to Erlang/OTP. This fails if either changes.
 typed TestCase subclass: LoadedCodeTest
 
   // Classes are loaded here, which the tests of other classes could notice.

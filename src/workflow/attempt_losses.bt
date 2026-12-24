@@ -23,7 +23,7 @@
 /// losses mayBeReload       // => false
 /// ```
 typed Value subclass: AttemptLosses
-  field: code :: Integer | Nil = nil
+  field: code :: CodeMark | Nil = nil
   field: version :: Object | Nil = nil
   field: counted :: Integer = 0
   field: owned :: Integer = 0
