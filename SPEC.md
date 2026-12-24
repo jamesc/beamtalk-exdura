@@ -1,8 +1,7 @@
 # Exdura — Durable Workflow Engine Specification
 
 Status: the contract of the engine. §12 lists what is deliberately not built. §13 records the
-decisions taken while this was written. Several activities at once (§4.2) are decided, but come
-after 0.3.0. Notes that begin with **After 0.3.0** say what holds until then.
+decisions taken while this was written.
 
 The word **must** is a requirement on the engine.
 
@@ -176,15 +175,7 @@ execution that has an activity waiting, and to the oldest one of that execution.
 that starts a thousand activities does not make the others wait for all of them. A workflow has no
 limit of its own.
 
-> **After 0.3.0:** taking turns. Until then the activity that has waited longest goes first,
-> whichever execution it belongs to. An execution has one activity in the queue at most.
-
 #### Several at once
-
-> **After 0.3.0:** all of this section. In 0.3.0 there is no `startActivity:` and no
-> `ActivityHandle`. The only way to run an activity is `runActivity:`, which waits for the outcome,
-> so an execution has at most one open activity, and none when its body ends. What other sections
-> say about several open activities then holds for that one.
 
 `ctx startActivity: aClass method: aSelector with: args` and `…options:` start an activity and
 answer an `ActivityHandle` without waiting. The options are those of `runActivity:`.
@@ -203,9 +194,16 @@ answer an `ActivityHandle` without waiting. The options are those of `runActivit
 - A handle belongs to the body that got it. It must not be put in a history.
 
 An activity is **open** from its `ActivityScheduled` until its final outcome is recorded, or until
-it is stopped and its attempt has ended. A final failure is raised only by `result`. It does not touch the other open
-activities: they go on, and the body can still ask for their results. If the body lets the error
-out, it ends, and they are stopped.
+it is stopped and its attempt has ended. A final failure is raised only by `result`. It does not
+touch the other open activities: they go on, and the body can still ask for their results. If the
+body lets the error out, it ends, and they are stopped.
+
+Any other error that a step raises touches no activity either, such as a `WaitTimeoutError`, or the
+error of a signal handler (§7) that reaches the body in `result` or `runActivity:`. A body that
+catches it cannot stop the activity yet: there is no message for that. The activity runs on, and the
+run waits for it. What bounds it is its own `#startToCloseTimeout` and `#maximumAttempts`. Only a
+cancel request (§4.8), a body that fails, the close of the parent (§4.7) and a suspension (§6.3) stop
+an activity.
 
 **A run closes only once none of its activities is open.** What happens to those that are open when
 the body ends depends on how it ends. The same holds for the activities that a cleanup started
@@ -214,11 +212,12 @@ after a cancel request; the request itself has stopped the earlier ones (§4.8).
 | The body | Its open activities |
 |---|---|
 | returns, or answers `continueAsNew:` | run on to their final outcome, with their retries. The run closes after the last one. |
-| fails | are stopped, and have no outcome |
+| fails | are stopped. One that was asked to stop may still record an outcome, so that the history shows what it did. The others have none. |
 
 Stopping kills an attempt at once, or asks it to stop if it has a `#heartbeatTimeout`, as in §4.8.
 The run closes only when the attempts that were asked to stop have ended, so no outcome comes after
 the closing event.
+
 A failure that no `result` asked for does not change how the run closes. It is in the history and
 is logged. While a run waits for its activities it is `#running`, as while it waits for its
 children to begin (§4.7), and a first cancel request still stops them and closes it `cancelled`. An
@@ -290,7 +289,11 @@ Rules:
    until the run closes.
 3. A signal sent before the body waits is not lost: it is delivered at the body's next step.
 4. A signal for an execution that is closed or suspended raises `{#notRunning, workflowId}` to
-   the sender.
+   the sender. So does one for a run whose body has ended, while it waits for its activities (§4.2)
+   or for its children to begin (§4.7), because nothing can take the signal any more. If a
+   continue-as-new follows, the signal is for the next run: the sender waits until that has recorded
+   it. If a cancel request or the close of the parent then ends the execution instead, the sender
+   gets the error at once.
 5. `signal:` answers as soon as `SignalReceived` is appended, which is when the signal
    arrives. A body that computes for a long time between steps does not hold the sender.
 
@@ -377,8 +380,8 @@ its class cannot be found, has begun and holds up nothing. The parent waits for 
 own children's first events, never for their work.
 
 Until then the execution is `#running`. It answers queries, and a cancel request is recorded, or
-a close of its own parent acted on, and can still change how the run closes. The body has ended,
-so signals wait: the next run gets them, or their senders the error of §4.5 rule 4. If a child's
+a close of its own parent acted on, and can still change how the run closes. The body has ended, so
+§4.5 rule 4 holds for signals. If a child's
 first event cannot be stored, for example because the disk is full, nothing is closed. The parent
 is suspended with that reason (§6.3), and `resume:` goes on from there.
 
@@ -455,10 +458,6 @@ raises `CancellationError`, also in the cleanup, whatever outcome is recorded la
 of an activity that was finished before still answers. Activities that the cleanup starts are not
 stopped.
 
-> **After 0.3.0:** more than one activity to stop, and a body that computes or waits for something
-> else meanwhile. Until then the only activity that can be open is the one that the body waits for
-> in `runActivity:`. It is stopped as described, and that step raises.
-
 ```beamtalk
     [ctx runActivity: OrderActivities method: #chargePayment: with: #(order)]
       on: CancellationError
@@ -486,7 +485,7 @@ handled under their `#parentClosePolicy` exactly as at any other close (§4.7). 
 child fails with "Parent workflow closed". An `#abandon`ed child keeps running, and the new run
 gets no result from it. The old run closes, and its history is swapped, only once they have all
 begun (§4.7), and once the old run's open activities have ended (§4.2). The new run has no handle
-to them. (**After 0.3.0:** until then no activity is open when the body ends.)
+to them.
 
 ### 4.10 Versioning
 
@@ -558,16 +557,13 @@ these types:
 | `VersionMarker` | `name`, `version` | a version point records (§4.10) |
 | `ValueRecorded` | `kind` (`#now` or `#random`), `value` | `ctx now`, `ctx random` |
 
-> **After 0.3.0:** `startActivity:…`, and the `kind` `#activity` of `WaitStarted`. Until then
-> `ActivityScheduled` comes from `runActivity:…` only, and no `WaitStarted` is for an activity.
-
 `commandId` is the `eventId` of the event that started the step or the activity. It ties a result
 to its command when other events lie between them. The events of activities that run at once lie
 between each other, in the order in which the execution's process recorded them.
 
 A history ends with exactly one closing event: `WorkflowCompleted`, `WorkflowFailed`,
 `WorkflowCancelled` or `WorkflowContinuedAsNew`. It is appended only once every child in the history
-has begun (§4.7) and no activity is open (§4.2; in 0.3.0 none can be by then). Nothing is appended
+has begun (§4.7) and no activity is open (§4.2). Nothing is appended
 after it, and an event that follows it is damage (§9). An input that reaches an execution's process
 after the closing event is not recorded, unless that event is a `WorkflowContinuedAsNew`, whose next
 run gets it (§4.9):
@@ -600,9 +596,6 @@ Three steps differ. A version point delivers nothing (§4.10). A wait with no de
 one at a time, and only until it is satisfied. A step that waits for activities to stop (§4.8)
 delivers nothing more.
 What they leave is delivered by the next step.
-
-> **After 0.3.0:** the outcome of an activity as an input, and `handle result`. Until then the
-> outcome answers the `runActivity:` step that waits for it, and is not delivered to any other step.
 
 Inputs are recorded and delivered in arrival order. An input recorded while the body is
 computing therefore always lies before the event of the body's next step. That is exactly
@@ -693,9 +686,6 @@ over, because the body waits for something that the history does not have, takes
 or returns. Not earlier, so that a body which does not match its history (§6.3), or which only
 fails again, has started nothing. One that a `CancelRequested` in the history stopped is not
 dispatched.
-
-> **After 0.3.0:** more than one activity to dispatch. Until then only the step in flight can have
-> an open activity. It is dispatched again as described when the replay reaches that step.
 
 Children are reconciled apart from the step in flight. `startChildWorkflow:` does not wait, so
 a body can have several children outstanding and be parked on something else. On every resume,
@@ -889,7 +879,7 @@ A reload is not a crash. The runtime keeps two versions of a class, so a body an
 go on with the code they started with through one reload. The second reload kills the body, and
 takes the code of its signal handlers, wait conditions and query handlers. The execution
 process then stays, and replays the history in place with the current code, which also
-registers the handlers again. The activity that the body waits for goes on, and inputs are
+registers the handlers again. The open activities go on, and inputs, their outcomes among them, are
 recorded meanwhile. A body that is lost while it waits in a step is replaced however often that
 happens. One that is lost while it computes is replaced at most 20 times within a minute, and
 then the execution is suspended. If the current code does not match the history, the execution
@@ -1215,7 +1205,7 @@ Errors that cross the client API are structured errors, never `nil`. The `reason
 | `{#processLimit, limit}` | by `start:`, when the node has as many processes as it may have (`limit`, set by `erl +P`), so the execution's process could not start. Nothing was recorded, and the id is free |
 | `{#fileLimit, limit}` | by `start:`, when the node could open no file for 30 seconds, because it has as many open as it may have (`limit`, set by `ulimit -n`), or the system has (§9). Nothing was recorded, and the id is free |
 | `{#unknownExecution, workflowId}` | by any request for an id that has no execution |
-| `{#notRunning, workflowId}` | by `signal:` and `cancel:` on a closed execution, and by `signal:` and `query:` on a suspended one. The request did nothing |
+| `{#notRunning, workflowId}` | by `signal:` and `cancel:` on a closed execution, by `signal:` and `query:` on a suspended one, and by `signal:` once the body has ended and no next run follows (§4.5). The request did nothing |
 | `{#notSuspended, workflowId}` | by `resume:` on an execution that is running or closed |
 | `{#invalidWorkflowId, id}` | by `start:`, for an id outside the allowed set (§4.7), and by `list:`, for an `#after` that is neither such an id nor that of a child |
 | `{#invalidLimit, limit}` | by `list:`, for a `#limit` that is not an integer of 1 or more |
@@ -1249,6 +1239,8 @@ Named so that nothing here is assumed to exist.
 - **`Saga` helper.** Built and removed as unused. Compensation is written with `on:do:`.
 - **`ExduraTestEnv`** and activity mocking. Tests run real workflows against a temporary
   data directory.
+- **Stopping one activity** (`handle cancel`), and **waiting for the first of several**
+  (`ctx firstOf:`). They belong together: whoever takes the first result wants to stop the others.
 - **`ActivityError`, `WorkflowError`, `NonRetryableError` classes.** Failures are `Error`
   with the reason in the message; `#nonRetryableErrors` matches class names.
 - **Workflow execution and run timeouts**, `WorkflowTimedOut`, the `timed_out` status.
@@ -1323,12 +1315,12 @@ of the document states it. They are listed here with the alternative that was tu
     every start would still list all names, and there would be twice as many. And reading
     everything, but faster, which only moves the limit.
 
-17. **Several activities at once** (§4.2). Comes after 0.3.0. `startActivity:` answers a handle, and
+17. **Several activities at once** (§4.2). `startActivity:` answers a handle, and
     an outcome is an input like a child's closing. Turned down: a general future or task, whose
     completion is not in the history, so that a replay could answer otherwise. Also turned down: a
     step that takes a list of activities and answers all results, which cannot do other steps
     meanwhile, and would be a second way beside the child handles.
-18. **Activities that are open when the body returns** (§4.2). Comes after 0.3.0. The run waits for
+18. **Activities that are open when the body returns** (§4.2). The run waits for
     them. Turned down: stopping them, because one that nobody asks for would then be cut off or not,
     depending on timing, and the history would not say that. And closing beside them, because an
     activity must not outlive its run.

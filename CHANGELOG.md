@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Several activities at once.** `ctx startActivity:method:with:` answers a handle without waiting,
+  and `handle result` waits for the outcome. A workflow that returns while activities are open closes
+  once they have ended. If it fails, or is cancelled, they are stopped.
+- **Workflows take turns** when activities wait for a free place, so one that starts many does not
+  hold up the others.
+- **An error that a signal handler raises** no longer stops the activity that the workflow waits for
+  in `runActivity:`. The activity runs on.
+- **`client signal:`** raises `{#notRunning, workflowId}` at once if the workflow has returned and only
+  waits for its activities, or for its children to start.
+
 ## 0.3.0
 
 The engine is new. It does not read data of 0.2.0, and code for 0.2.0 may need changes.

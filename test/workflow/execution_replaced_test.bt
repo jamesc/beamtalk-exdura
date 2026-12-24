@@ -108,6 +108,32 @@ typed TestCase subclass: ExecutionReplacedTest
     self assert: (self count: {#holding, "wf-1"}) equals: 1
     self assertClean: "wf-1"
 
+  // One ends while there is no body that could ask for it.
+  testAllOpenActivitiesOutliveTheBody -> Nil =>
+    self start: "wf-1" mode: #several
+    keys := #("wf-1 one", "wf-1 two")
+    keys do: [:key | self engine awaitEntry: {#holding, key}]
+    self loseBodyAndHoldTheNext
+    self engine release: "wf-1 two"
+    self awaitOutcome
+    self letTheNextGo
+    self engine release: "wf-1 one"
+    self assert: (self resultOf: "wf-1") equals: {0, #(#worked, #worked)}
+    keys do: [:key | self assert: (self count: {#holding, key}) equals: 1]
+    self assertClean: "wf-1"
+
+  testEachAttemptThatIsLostRunsAgain -> Nil =>
+    self start: "wf-1" mode: #several
+    keys := #("wf-1 one", "wf-1 two")
+    keys do: [:key | self engine awaitEntry: {#holding, key}]
+    self reload: ReloadedActivity
+    keys do: [:key |
+      ScratchCore waitFor: "{key} to run again" until: [(self count: {#holding, key}) =:= 2]
+      self engine release: key
+    ]
+    self assert: (self resultOf: "wf-1") equals: {0, #(#worked, #worked)}
+    self assertClean: "wf-1"
+
   testAnAttemptThatIsLostRunsAgainWithoutUsingARetry -> Nil =>
     self start: "wf-1" mode: {#activity, #work:, #{}}
     self reload: ReloadedActivity
