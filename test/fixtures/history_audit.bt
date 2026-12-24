@@ -136,7 +136,7 @@ typed Actor subclass: HistoryAudit
     self.open := self.open removeKey: id
     (kind =:= #beating and: [event eventType =:= #ActivityFailed]) ifTrue: [
       self
-        require: (event payload at: #error) =:= "Workflow cancelled"
+        require: (event payload at: #error) =:= "The activity was asked to stop"
         or: "{key} failed: {event payload}"
       self.givenUp := self.givenUp add: event
       ^nil

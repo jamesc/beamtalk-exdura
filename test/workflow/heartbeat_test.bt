@@ -399,7 +399,7 @@ typed TestCase subclass: HeartbeatTest
     self tell: "a" attempt: 1 to: #untilCancelled
     self cancel
     self engine awaitActivity: "cleanup"
-    self assert: (self table at: {#cancelled, "a", 1}) equals: "Workflow cancelled"
+    self assert: (self table at: {#cancelled, "a", 1}) equals: "The activity was asked to stop"
     self engine open
     self cancelled: #(
       #ActivityScheduled, #ActivityHeartbeat, #CancelRequested, #ActivityFailed, #ActivityScheduled,
@@ -438,7 +438,7 @@ typed TestCase subclass: HeartbeatTest
     self tell: "a" attempt: 1 to: #ignoreCancel
     self cancel
     self cancelled: #(#ActivityScheduled, #CancelRequested, #ActivityTimedOut)
-    self assert: (self table at: {#cancelled, "a", 1}) equals: "Workflow cancelled"
+    self assert: (self table at: {#cancelled, "a", 1}) equals: "The activity was asked to stop"
     self assert: (self engine attemptsOf: "a") equals: 1
 
   testACancelledAttemptThatFailsIsNotRetried -> Nil =>

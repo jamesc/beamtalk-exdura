@@ -288,6 +288,23 @@ typed TestCase subclass: ParallelActivitiesTest
     self engine core cancel: "wf-1"
     self cancelled: #(#ActivityScheduled, #CancelRequested)
 
+  // The run was not cancelled, so the error does not say so.
+  testTheErrorOfAStoppedActivityIsTrueForAFailedRun -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #((self begin: "a" options: self gentle), {#hold, "h"}, {#fail, "boom"})
+    self awaitAttempts: #("a")
+    self tell: "a" attempt: 1 to: #untilCancelled
+    self engine release: "h"
+    self assert: (self engine await: "wf-1") error equals: "boom"
+    events := self engine history: "wf-1"
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ActivityScheduled, #ActivityFailed, #WorkflowFailed)
+    self
+      assert: ((events at: 3) payload at: #error)
+      equals: "The activity was asked to stop"
+
   // One that was asked to stop ends first, and what it did is recorded.
   testABodyThatFailsStopsItsActivities -> Nil =>
     self engine

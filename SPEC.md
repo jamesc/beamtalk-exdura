@@ -191,7 +191,9 @@ answer an `ActivityHandle` without waiting. The options are those of `runActivit
   same with a deadline, under the rules of §4.5. The activity runs on when the deadline passes.
 - `ctx runActivity:…` is `startActivity:…` followed at once by `result`. It writes the same events.
 - Each activity has its own attempts, retries, timeouts and heartbeats.
-- A handle belongs to the body that got it. It must not be put in a history.
+- A handle belongs to the body that got it. It must not be put in a history. If this run has not
+  started the activity, `result` raises an `Error`, "This run has not started an activity", with the
+  command id, because no outcome could ever come. It records nothing.
 
 An activity is **open** from its `ActivityScheduled` until its final outcome is recorded, or until
 it is stopped and its attempt has ended. A final failure is raised only by `result`. It does not
@@ -239,7 +241,8 @@ Each raises an `ActivityContextError` in any process but the one that runs the a
 counts as timed out. The last details are recorded (`ActivityHeartbeat`), so they survive a
 restart. An `ActivityHeartbeat` is not a step, and a replay reads only its details. If the
 workflow was cancelled, the next heartbeat raises `CancellationError` in the activity, and the
-step raises only once every activity that was stopped has ended (§4.8).
+step raises only once every activity that was stopped has ended (§4.8). The same error comes if the
+body has failed (§4.2). Its message, "The activity was asked to stop", holds for both.
 
 Every heartbeat resets the timeout, but not every one is written to the history. One without
 details never is. While an attempt runs, `ActivityHeartbeat` is recorded at most once every 5
