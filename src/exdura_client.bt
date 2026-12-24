@@ -110,8 +110,8 @@ typed Value subclass: ExduraClient
   /// How many executions there are of each status, without reading a history. See
   /// `ExduraCore statusCounts`.
   ///
-  ///   client count at: #failed   // => 2
-  count -> Dictionary(Symbol, Integer) => self engine statusCounts
+  ///   client statusCounts at: #failed   // => 2
+  statusCounts -> Dictionary(Symbol, Integer) => self engine statusCounts
 
   /// The record of an execution. Raises an `EventStoreError` with reason
   /// `{#unknownExecution, workflowId}` if there is none.

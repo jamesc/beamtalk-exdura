@@ -146,7 +146,7 @@ each step slower.
   `closed/` in the data directory. Memory and the time of a start don't grow with them.
 - **A list takes longer the more finished workflows there are,** unless it asks for `#running`
   ones. In the load test a page of 100 took 0.3 seconds with 50,000 finished workflows, and so did
-  `client count`. A page of a rare `#workflowType` may have to read many histories.
+  `client statusCounts`. A page of a rare `#workflowType` may have to read many histories.
 - **One node.** A data directory belongs to one engine at a time.
 
 ## Backups

@@ -115,7 +115,7 @@ typed Object subclass: LoadTest
     1
       to: windows
       do: [:window |
-        known := client count at: #completed
+        known := client statusCounts at: #completed
         times := self
           loadFrom: client
           clients: 10
@@ -342,7 +342,7 @@ typed Object subclass: LoadTest
         self now - began
       ]
       asked := self now
-      counted := client count at: #completed
+      counted := client statusCounts at: #completed
       counting := self now - asked
       cpu := NodeFigures cpuMs
       times := #(1, 2, 3) collect: [:_ | self restartOf: client]
@@ -355,7 +355,7 @@ typed Object subclass: LoadTest
         LoadFigures ms: (LoadFigures percentile: 50 of: page),
         LoadFigures ms: counting
       )
-      left := client count at: #completed
+      left := client statusCounts at: #completed
       (counted =:= count and: [left =:= count])
         ifFalse: [self error: "{counted} of {count} are known, and {left} after a restart"]
     ]

@@ -826,7 +826,7 @@ client query: "order-123" name: "getStatus"
 client cancel: "order-123"
 client resume: "order-123"     // replay a suspended execution (§6.3)
 client list: #{#status => #running, #workflowType => "OrderWorkflow"}
-client count                   // => #{#running => 3, #suspended => 1, #completed => 120, ...}
+client statusCounts            // => #{#running => 3, #suspended => 1, #completed => 120, ...}
 client getExecution: "order-123"
 client destroy
 ```
@@ -855,7 +855,7 @@ client destroy
   reads closed histories in the order of their ids until it has `#limit` records. With
   `#workflowType`, it also reads those of other types on the way, so a page of a rare type can
   read every closed history.
-- `count` answers a dictionary with the number of executions that are `#running`, `#suspended`
+- `statusCounts` answers a dictionary with the number of executions that are `#running`, `#suspended`
   (which are also counted as `#running`), `#completed`, `#failed` and `#cancelled`. It counts
   each id once. The registry answers the open executions, and the closed ones that have not
   moved yet. The caller's process then lists the names in `closed/`, takes all files of one

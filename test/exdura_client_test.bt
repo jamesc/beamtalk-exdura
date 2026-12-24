@@ -195,6 +195,13 @@ typed TestCase subclass: ExduraClientTest
     self assert: (completed collect: [:e | e workflowId]) equals: #("client-filter-1")
     self assert: completed first status equals: #completed
 
+  testStatusCounts -> Nil =>
+    (self start: PassthroughWorkflow id: "client-count-1" args: #("x")) result
+    self run: "client-count-2" steps: #({#signal, "go", #infinity})
+    self
+      assert: self connected statusCounts
+      equals: #{#running => 1, #suspended => 0, #completed => 1, #failed => 0, #cancelled => 0}
+
   testListFiltersByWorkflowType -> Nil =>
     (self start: PassthroughWorkflow id: "client-type-1" args: #("x")) result
     (self start: TwoActivityWorkflow id: "client-type-2" args: #(1)) result
