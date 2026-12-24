@@ -167,6 +167,37 @@ typed TestCase subclass: ActivityPoolTest
     )!
     token
 
+  // The first workflow has queued three attempts before the second comes with two.
+  testTheWorkflowsTakeTurnsInTheQueue -> Nil =>
+    #("wf-1", "wf-2") do: [:id |
+      self.core
+        start: ScriptedWorkflow
+        id: id
+        args: #(#{#table => self.table, #steps => #({#hold, id})})
+    ]
+    held := self dispatchFor: "wf-1" key: "held"
+    self dispatchFor: "wf-1" key: "too"
+    #("held", "too") do: [:key | self waitForAttempt: 1 of: key]
+    queued := #({"wf-1", "a1"}, {"wf-1", "a2"}, {"wf-1", "a3"}, {"wf-2", "b1"}, {"wf-2", "b2"})
+    tokens := #{}
+    queued do: [:entry :: Tuple |
+      {id :: String, key :: String} := entry
+      tokens := tokens at: key put: (self dispatchFor: id key: key)
+    ]
+    // One that is given up in the queue takes no turn.
+    self pool withdraw: (tokens at: "b1")
+    token := held
+    started := #("a1", "b2", "a2", "a3") collect: [:key |
+      self pool withdraw: token
+      self waitForAttempt: 1 of: key
+      token := tokens at: key
+      #("a1", "a2", "a3", "b1", "b2") select: [:each | (self attemptsOf: each) =:= 1]
+    ]
+    self
+      assert: started
+      equals: #(#("a1"), #("a1", "b2"), #("a1", "a2", "b2"), #("a1", "a2", "a3", "b2"))
+    #("wf-1", "wf-2") do: [:id | (Ets named: self.table) at: {#released, id} put: true]
+
   testWithdrawAnswersOnceARunningAttemptIsDead -> Nil =>
     self run: "wf-1" activity: GateActivity method: #pass: with: #(self.table, "a") options: #{}
     self waitForAttempt: 1 of: "a"

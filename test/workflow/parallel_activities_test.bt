@@ -54,7 +54,7 @@ typed TestCase subclass: ParallelActivitiesTest
   taskOf: key :: String -> Pid =>
     open :: OpenActivities := (self engine processOf: "wf-1") fieldAt: #activities
     activity := open all detect: [:each | each args last =:= key]
-    activity task ifNil: [self fail: "{key} has no process"]
+    activity task ifNil: [self error: "{key} has no process"]
 
   attemptsOf: key :: String -> Integer => self engine attemptsOf: key
 
@@ -325,7 +325,7 @@ typed TestCase subclass: ParallelActivitiesTest
     self tell: "b" attempt: 1 to: {#finish, "paid"}
     self engine awaitHold: "h"
     process := self engine processOf: "wf-1"
-    outcomes :: Dictionary := process fieldAt: #outcomes
+    outcomes :: Dictionary(Integer, ActivityOutcome) := process fieldAt: #outcomes
     self
       assert: (#(2, 3, 4) collect: [:id | (outcomes at: id) isCancelled])
       equals: #(true, true, false)
