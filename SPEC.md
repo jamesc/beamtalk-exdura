@@ -771,9 +771,11 @@ workers for a sign of life before it records anything. One that shuts down gives
 long its last activity takes to stop. The execution does not wait for the answer. It goes on
 answering queries and recording inputs, and the dead attempt can no longer time out.
 
-If the supervisor of the activity workers is killed itself, it cannot stop a worker that traps
-exits. The pool kills those before the engine starts again. If the pool is killed at almost the
-same moment, nobody does, and such an activity may run at the same time as its next attempt.
+When the engine stops, the pool stops the supervisor of the activity workers and waits for it. A
+worker that traps exits has 5 seconds, and is killed then. If that supervisor is killed itself, at
+any time, it cannot stop such a worker, and the pool kills it before the engine starts again. If
+the pool is killed at almost the same moment, nobody does, and such an activity may run at the same
+time as its next attempt.
 
 If the supervisor of the whole tree is killed, its parts live on for a moment. A new engine
 with the same name waits up to 10 seconds for them to end. If a living engine has the name, the
