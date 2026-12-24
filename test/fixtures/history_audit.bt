@@ -8,9 +8,10 @@
 /// The history alone must explain the result: each step has its command, with
 /// the arguments of the script, and one outcome. Signals reach handlers and
 /// waits in the order of their events. The closing event has the answers that
-/// follow from all that. With the notes of `RandomActivity` it checks that no
-/// attempt began after its step had an outcome, and that every recorded attempt
-/// was made.
+/// follow from all that. The events of the activities are read a second time by
+/// themselves, whatever the body did meanwhile. With the notes of `RandomActivity`
+/// that checks that no attempt began after its activity had an outcome, and that
+/// every recorded attempt was made.
 ///
 /// Its answer is `#whole` if the body ran to its end and closed the execution, or
 /// `#cut` if something else closed it: its parent, or a cancel while it was
@@ -30,6 +31,14 @@ typed Actor subclass: HistoryAudit
   state: handlers :: Dictionary(String, Symbol) = #{}
   // The delivered signals that no wait has taken, each `{name, payload}`.
   state: signals :: List(Tuple) = #()
+  // The command id of the activity in each variable, and what each activity of the
+  // body answers, `{answer}`, or nil until its outcome is delivered.
+  state: handles :: Dictionary(Symbol, Integer) = #{}
+  state: results :: Dictionary(Integer, Tuple | Nil) = #{}
+  // The activities without an outcome so far, each `{kind, key, failures}`, and those
+  // that a cancel request has stopped.
+  state: open :: Dictionary(Integer, Tuple) = #{}
+  state: stopped :: Dictionary(Integer, Tuple) = #{}
   state: children :: Dictionary(Symbol, String) = #{}
   state: closedChildren :: Dictionary(String, ExduraEvent) = #{}
   // Whether the history ends inside the current step.
@@ -52,11 +61,77 @@ typed Actor subclass: HistoryAudit
     args :: List := self.startPayload at: #args
     script :: Dictionary := args first
     self.table := script at: #table
-    self.unread := (events drop: 1) take: events size - 2
-      |> reject: [:event | event eventType =:= #ActivityHeartbeat]
+    inner := (events drop: 1) take: events size - 2
+    inner do: [:event | self readActivity: event]
+    self.unread := inner
+      reject: [:event | #(#ActivityHeartbeat, #ActivityAttemptFailed) includes: event eventType]
     wasCancelled := self.unread anySatisfy: [:event | event eventType =:= #CancelRequested]
     ending := self endOf: script
     self checkClosing: events last ending: ending wasCancelled: wasCancelled
+
+  // --- The activities ---
+
+  /// Check what an event says of an activity, by those before it.
+  readActivity: event :: ExduraEvent -> Nil =>
+    event eventType match: [
+      #ActivityScheduled -> [
+        args :: List := event payload at: #args
+        #[_, key, kind :: Symbol, _] := args asArray
+        self.open := self.open at: event eventId put: {kind, key, 0}
+        nil
+      ] value;
+      #CancelRequested -> [
+        self.open values do: [:activity | self checkStopped: activity by: event]
+        self.stopped := self.stopped merge: self.open
+        self.open := #{}
+        nil
+      ] value;
+      #ActivityHeartbeat -> [
+        id := self commandIdOf: event
+        self
+          require: ((self.open includesKey: id) or: [self.stopped includesKey: id])
+          or: "{event} is of no open activity"
+      ] value;
+      #ActivityAttemptFailed -> self readFailedAttempt: event;
+      #ActivityCompleted -> self readOutcome: event;
+      #ActivityFailed -> self readOutcome: event;
+      #ActivityTimedOut -> self readOutcome: event;
+      _ -> nil
+    ]
+
+  commandIdOf: event :: ExduraEvent -> Integer =>
+    id :: Integer := event payload at: #commandId
+    id
+
+  /// An attempt that is on its way when the request is recorded can note its start a
+  /// moment later, before it is killed. None follows it.
+  checkStopped: activity :: Tuple by: event :: ExduraEvent -> Nil =>
+    {_, key, _} := activity
+    late := (self runsOf: key) select: [:at :: Integer | at > event timestamp]
+    self require: late size <= 1 or: "{key} ran again after {event}: its runs began at {late}"
+
+  readFailedAttempt: event :: ExduraEvent -> Nil =>
+    id := self commandIdOf: event
+    self require: (self.open includesKey: id) or: "{event} is of no open activity"
+    {kind, key, failures :: Integer} := self.open at: id
+    self
+      require: (event payload at: #attempt) =:= (failures + 1)
+      or: "{event} has attempt {event payload at: #attempt}, not {failures + 1}"
+    self.open := self.open at: id put: {kind, key, failures + 1}
+    nil
+
+  readOutcome: event :: ExduraEvent -> Nil =>
+    id := self commandIdOf: event
+    (self.stopped includesKey: id) ifTrue: [
+      {kind, _, _} := self.stopped at: id
+      self require: kind =:= #beating or: "{event} is of an activity that was killed"
+      self.stopped := self.stopped removeKey: id
+      ^nil
+    ]
+    self require: (self.open includesKey: id) or: "{event} is of no open activity"
+    {kind :: Symbol, key, failures :: Integer} := self.open at: id
+    self.open := self.open removeKey: id
+    self checkOutcome: event of: kind key: key failures: failures
 
   // --- The body ---
 
@@ -83,6 +158,8 @@ typed Actor subclass: HistoryAudit
   take: step :: Tuple in: script :: Dictionary -> Object =>
     step match: [
       {#work, kind :: Symbol, ms} -> self work: kind for: ms in: script;
+      {#start, var :: Symbol, kind :: Symbol, ms} -> self start: var kind: kind for: ms in: script;
+      {#result, var :: Symbol, timeout} -> self resultOf: var timeout: timeout;
       {#sleep, ms} -> self sleep: ms;
       {#now} -> self recorded: #ValueRecorded with: #{#kind => #now} answer: #value;
       {#random} -> self recorded: #ValueRecorded with: #{#kind => #random} answer: #value;
@@ -107,53 +184,50 @@ typed Actor subclass: HistoryAudit
     ]
 
   work: kind :: Symbol for: ms :: Object in: script :: Dictionary -> Object =>
-    key := script at: #name
-    options := RandomWorkflow optionsOf: kind
+    (self begin: kind for: ms in: script) match: [
+      command :: ExduraEvent -> self outcomeOf: command eventId timeout: #infinity;
+      problem -> problem
+    ]
+
+  start: var :: Symbol kind: kind :: Symbol for: ms :: Object in: script :: Dictionary -> Object =>
+    (self begin: kind for: ms in: script) match: [
+      command :: ExduraEvent -> [
+        self.handles := self.handles at: var put: command eventId
+        command eventId
+      ] value;
+      problem -> problem
+    ]
+
+  /// The `ActivityScheduled` of the step, or what the step raises instead.
+  begin: kind :: Symbol for: ms :: Object in: script :: Dictionary -> Object =>
     started := self
       command: #ActivityScheduled
       with: #{
         #activityClass => "RandomActivity",
         #selector => #work:,
-        #args => #(self.table, key, kind, ms),
-        #options => options
+        #args => #(self.table, script at: #name, kind, ms),
+        #options => (RandomWorkflow optionsOf: kind)
       }
-    id := started match: [
-      command :: ExduraEvent -> command eventId;
-      problem -> ^problem
+    started match: [
+      command :: ExduraEvent -> [
+        self.results := self.results at: command eventId put: nil
+        command
+      ] value;
+      problem -> problem
     ]
-    failures := 0
-    [self.unread isEmpty] whileFalse: [
-      event := self next
-      (self isInput: event)
-        ifTrue: [
-          problem := self deliver: event
-          problem isNil ifFalse: [
-            kind =:= #beating ifTrue: [self passOver: id]
-            ^problem
-          ]
-        ]
-        ifFalse: [
-          self
-            require: (event payload at: #commandId ifAbsent: [nil]) =:= id
-            or: "{event} is not of step {id}"
-          event eventType match: [
-            #ActivityAttemptFailed -> [
-              failures := failures + 1
-              self
-                require: (event payload at: #attempt) =:= failures
-                or: "{event} has attempt {event payload at: #attempt}, not {failures}"
-            ] value;
-            _ -> ^self outcome: event of: kind key: key failures: failures
-          ]
-        ]
-    ]
-    self cut
 
-  /// What a step answers whose activity has this outcome.
-  outcome: event :: ExduraEvent
+  resultOf: var :: Symbol timeout: timeout :: Object -> Object =>
+    id := self.handles at: var ifAbsent: [^#noActivity]
+    self outcomeOf: id timeout: timeout
+
+  outcomeOf: id :: Integer timeout: timeout :: Object -> Object =>
+    self wait: #activity name: id timeout: timeout until: [self.results at: id]
+
+  /// Check the outcome of an activity that no cancel request has stopped.
+  checkOutcome: event :: ExduraEvent
       of: kind :: Symbol
       key: key :: Object
-      failures: failures :: Integer -> Object =>
+      failures: failures :: Integer -> Nil =>
     runs := self runsOf: key
     self
       require: runs size > failures
@@ -170,7 +244,6 @@ typed Actor subclass: HistoryAudit
         self
           require: ((1 to: runs size) asList anySatisfy: [:run | result =:= {key, run}])
           or: "{key} answered {result}"
-        result
       ] value;
       #ActivityFailed -> [
         // An attempt is lost with its process, and fails only by itself.
@@ -180,7 +253,6 @@ typed Actor subclass: HistoryAudit
         self
           require: failures =:= 2
           or: "{key} failed for good after {failures + 1} attempts, not 3"
-        {#raised, #Error, "Activity failed: doomed"}
       ] value;
       _ -> self wrong: "{event} ends {key}"
     ]
@@ -190,18 +262,6 @@ typed Actor subclass: HistoryAudit
     count :: Integer := notes at: {#runs, key} ifAbsent: [0]
     // An attempt may have been killed between its two notes.
     (1 to: count) asList collect: [:run | notes at: {#start, key, run} ifAbsent: [0]]
-
-  /// An activity that was asked to stop has an outcome after the request, which
-  /// belongs to no step any more.
-  passOver: commandId :: Integer -> Nil =>
-    late := self.unread
-      detect: [:event |
-        (self isInput: event) not
-          and: [(event payload at: #commandId ifAbsent: [nil]) =:= commandId]
-      ]
-      ifNone: [nil]
-    late isNil ifFalse: [self.unread := self.unread reject: [:event | event =:= late]]
-    nil
 
   sleep: ms :: Object -> Object =>
     (self command: #TimerStarted with: #{#duration => ms}) match: [
@@ -356,13 +416,25 @@ typed Actor subclass: HistoryAudit
     {payload}
 
   isInput: event :: ExduraEvent -> Boolean =>
-    #(#SignalReceived, #CancelRequested, #ChildWorkflowCompleted, #ChildWorkflowFailed)
-      includes: event eventType
+    #(
+      #SignalReceived, #CancelRequested, #ChildWorkflowCompleted, #ChildWorkflowFailed,
+      #ActivityCompleted, #ActivityFailed, #ActivityTimedOut
+    ) includes: event eventType
 
   /// Act on an input, and answer what it raises in the body, or nil.
   deliver: event :: ExduraEvent -> Tuple | Nil =>
+    cancelled := {#raised, #CancellationError, "Workflow cancelled"}
     event eventType match: [
-      #CancelRequested -> {#raised, #CancellationError, "Workflow cancelled"};
+      #CancelRequested -> [
+        // Whatever has no outcome before the request was stopped by it.
+        self.results := self.results
+          collect: [:result | result isNil ifTrue: [{cancelled}] ifFalse: [result]]
+        cancelled
+      ] value;
+      #ActivityCompleted -> self keep: (event payload at: #result) of: event;
+      #ActivityFailed ->
+        self keep: {#raised, #Error, "Activity failed: {event payload at: #error}"} of: event;
+      #ActivityTimedOut -> self keep: #timedOut of: event;
       #SignalReceived -> [
         name :: String := event payload at: #signalName
         payload := event payload at: #payload
@@ -380,6 +452,13 @@ typed Actor subclass: HistoryAudit
         nil
       ] value
     ]
+
+  /// Keep what an activity answers, unless the body knows it as cancelled.
+  keep: answer :: Object of: event :: ExduraEvent -> Nil =>
+    id := self commandIdOf: event
+    known := self.results at: id
+    known isNil ifTrue: [self.results := self.results at: id put: {answer}]
+    nil
 
   next -> ExduraEvent =>
     event := self.unread first
@@ -410,7 +489,13 @@ typed Actor subclass: HistoryAudit
     self
       require: (self.unread allSatisfy: [:event | self isInput: event])
       or: "the body ends before {self.unread}"
+    failed := ending =:= {#failed}
+    // It was closed while it still waited for the activities of its cleanup.
+    (wasCancelled and: [failed not and: [self.open isEmpty not]]) ifTrue: [^#cut]
     wasCancelled ifTrue: [^#whole]
+    self
+      require: (failed or: [self.open isEmpty])
+      or: "it closes with {closing}, and {self.open} are open"
     ending match: [
       {#answers, answers :: List} -> [
         self check: closing is: #WorkflowCompleted with: #{}

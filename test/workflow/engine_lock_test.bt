@@ -139,8 +139,8 @@ typed TestCase subclass: EngineLockTest
     table := Ets named: self.table
     ScratchCore waitFor: "the activity" until: [table includesKey: {#started, "a"}]
     process :: ExecutionProcess := first registry processOf: "wf-1"
-    step :: ActivityStep := process fieldAt: #step
-    task :: Pid := step task
+    open :: OpenActivities := process fieldAt: #activities
+    task :: Pid := open all first task
     (self parentOf: #engineLockTestALock) kill
     ScratchCore waitFor: "the execution to end" until: [process isAlive not]
     refusal := self refusalOf: #engineLockTestB in: self.dir

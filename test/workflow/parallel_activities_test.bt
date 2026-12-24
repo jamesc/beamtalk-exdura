@@ -1,0 +1,431 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// Several activities of one workflow at once (SPEC.md §4.2). Each is a
+/// `HeartbeatActivity drive:`, so a test decides when and how it ends.
+typed TestCase subclass: ParallelActivitiesTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "parallelActivitiesTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  table -> Ets => Ets named: self engine table
+
+  // === Helpers ===
+
+  /// A step that starts an activity, with its handle in the variable `key`.
+  begin: key :: String options: options :: Dictionary -> Tuple =>
+    {#startDrive, key asAtom, key, options}
+
+  begin: key :: String -> Tuple => self begin: key options: #{}
+
+  gentle -> Dictionary => #{#heartbeatTimeout => 60000}
+
+  /// Wait until attempt `attempt` of `key` runs.
+  awaitAttempt: attempt :: Integer of: key :: String -> Boolean =>
+    self engine awaitEntry: {#attempt, key, attempt}
+
+  awaitAttempts: keys :: List(String) -> Nil =>
+    keys do: [:key | self awaitAttempt: 1 of: key]
+    nil
+
+  tell: key :: String attempt: attempt :: Integer to: command :: Object -> Object =>
+    self table at: {#command, key, attempt, 1} put: command
+
+  /// Let the first attempt of `key` answer `result`, and wait until that is recorded.
+  finish: key :: String with: result :: Object -> Nil =>
+    before := (self outcomes) size
+    self tell: key attempt: 1 to: {#finish, result}
+    ScratchCore waitFor: "the outcome of {key}" until: [self outcomes size > before]
+
+  outcomes -> List(Symbol) =>
+    (self engine typesOf: "wf-1")
+      select: [:type | #(#ActivityCompleted, #ActivityFailed, #ActivityTimedOut) includes: type]
+
+  taskOf: key :: String -> Pid =>
+    open :: OpenActivities := (self engine processOf: "wf-1") fieldAt: #activities
+    activity := open all detect: [:each | each args last =:= key]
+    activity task ifNil: [self fail: "{key} has no process"]
+
+  attemptsOf: key :: String -> Integer => self engine attemptsOf: key
+
+  /// Wait for "wf-1" to complete, check that a replay ends the same way, and answer
+  /// what its steps answered.
+  answers -> Object =>
+    record := self engine await: "wf-1"
+    self assert: record suspended equals: nil
+    self assert: record status equals: #completed
+    self assertReplay
+    record result
+
+  assertReplay -> Nil =>
+    self assert: (self engine replayedOutcomeOf: "wf-1") equals: (self engine outcomeOf: "wf-1")
+
+  /// Check that "wf-1" closes cancelled, with these events after its start, and that a
+  /// replay does so too.
+  cancelled: types :: List(Symbol) -> Nil =>
+    self assert: (self engine await: "wf-1") status equals: #cancelled
+    all := (types addFirst: #WorkflowStarted) add: #WorkflowCancelled
+    self assert: (self engine typesOf: "wf-1") equals: all
+    self assertReplay
+
+  signalReason -> Object | Nil =>
+    ScratchStore reasonFrom: [self engine core signal: "wf-1" name: "go" payload: 7]
+
+  // === Results ===
+  testTheyRunAtTheSameTime -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        (self begin: "a"),
+        (self begin: "b"),
+        {#result, #a, #infinity},
+        {#result, #b, #infinity}
+      )
+    self awaitAttempts: #("a", "b")
+    self finish: "b" with: "second"
+    self finish: "a" with: "first"
+    self
+      assert: self answers
+      equals: #(2, 3, "first", "second")
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #ActivityScheduled, #ActivityCompleted,
+        #ActivityCompleted, #WorkflowCompleted
+      )
+
+  testAResultCanBeAskedForAgain -> Nil =>
+    ask := {#result, #a, #infinity}
+    failing := {#result, #b, #infinity}
+    self engine
+      run: "wf-1"
+      steps: #((self begin: "a"), (self begin: "b"), ask, ask, failing, failing)
+    self awaitAttempts: #("a", "b")
+    self tell: "b" attempt: 1 to: {#fail, "boom"}
+    self tell: "a" attempt: 1 to: {#finish, 1}
+    failure := {#raised, #Error, "Activity failed: boom"}
+    self assert: self answers equals: #(2, 3, 1, 1, failure, failure)
+
+  // No body can see which one ended first, but the activity that failed raises only
+  // where it is asked for.
+  testAFailureDoesNotTouchTheOthers -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        (self begin: "a"),
+        (self begin: "b"),
+        {#signal, "go", #infinity},
+        {#result, #a, #infinity},
+        {#result, #b, #infinity}
+      )
+    self awaitAttempts: #("a", "b")
+    self tell: "a" attempt: 1 to: {#fail, "boom"}
+    self engine await: "wf-1" event: #ActivityFailed
+    self assert: self signalReason equals: nil
+    self finish: "b" with: 5
+    failure := {#raised, #Error, "Activity failed: boom"}
+    self assert: self answers equals: #(2, 3, 7, failure, 5)
+
+  testADeadlineLeavesTheActivityRunning -> Nil =>
+    self engine run: "wf-1" steps: #((self begin: "a"), {#result, #a, 20}, {#result, #a, #infinity})
+    self engine await: "wf-1" event: #WaitTimedOut
+    self awaitAttempts: #("a")
+    self finish: "a" with: 5
+    timeout := {#raised, #WaitTimeoutError, "Timed out waiting for the outcome of activity 2"}
+    self assert: self answers equals: #(2, timeout, 5)
+    payload := (self engine history: "wf-1") at: 3
+    self assert: payload eventType equals: #WaitStarted
+    self assert: (payload payload at: #kind) equals: #activity
+    self assert: (payload payload at: #name) equals: 2
+    self assert: (self attemptsOf: "a") equals: 1
+
+  testEachHasItsOwnRetries -> Nil =>
+    retry := #{#retryPolicy => #{#initialInterval => 1, #maximumAttempts => 2}}
+    self engine
+      run: "wf-1"
+      steps: #(
+        (self begin: "a" options: retry),
+        (self begin: "b" options: retry),
+        {#result, #a, #infinity},
+        {#result, #b, #infinity}
+      )
+    self awaitAttempts: #("a", "b")
+    self tell: "a" attempt: 1 to: {#fail, "once"}
+    self awaitAttempt: 2 of: "a"
+    self tell: "b" attempt: 1 to: {#finish, 1}
+    self tell: "a" attempt: 2 to: {#finish, 2}
+    self assert: self answers equals: #(2, 3, 2, 1)
+    self assert: (self attemptsOf: "b") equals: 1
+
+  // A handle that came with the arguments, for example. Nothing would answer it.
+  testAnActivityThatThisRunDidNotStartRaises -> Nil =>
+    self engine run: "wf-1" steps: #({#hold, "h"})
+    self engine awaitHold: "h"
+    process := self engine processOf: "wf-1"
+    self should: [process waitForActivity: 2 timeout: #infinity] raise: #user_error
+    self engine release: "h"
+    self assert: self answers equals: #(#held)
+
+  // === The end of the body ===
+  testARunThatReturnsWaitsForItsActivities -> Nil =>
+    retry := #{#retryPolicy => #{#initialInterval => 1, #maximumAttempts => 2}}
+    self engine run: "wf-1" steps: #((self begin: "a" options: retry), (self begin: "b"), {#now})
+    self awaitAttempts: #("a", "b")
+    self engine await: "wf-1" event: #ValueRecorded
+    // The failure of `b`, which nobody asks for, changes nothing.
+    self tell: "b" attempt: 1 to: {#fail, "boom"}
+    self engine await: "wf-1" event: #ActivityFailed
+    self assert: (self engine core getExecution: "wf-1") status equals: #running
+    self tell: "a" attempt: 1 to: {#fail, "once"}
+    self awaitAttempt: 2 of: "a"
+    self assert: (self engine core getExecution: "wf-1") status equals: #running
+    self tell: "a" attempt: 2 to: {#finish, 1}
+    self answers
+    self
+      assert: ((self engine typesOf: "wf-1") drop: 4)
+      equals: #(#ActivityFailed, #ActivityAttemptFailed, #ActivityCompleted, #WorkflowCompleted)
+
+  // Nothing can take it any more, so its sender does not wait for the activity.
+  testASignalIsRefusedAtOnceOnceTheBodyHasReturned -> Nil =>
+    self engine run: "wf-1" steps: #((self begin: "a"))
+    self awaitAttempts: #("a")
+    self awaitEndOfBody
+    self assert: self signalReason equals: {#notRunning, "wf-1"}
+    self assert: (self engine core query: "wf-1" name: "status") equals: "new"
+    self finish: "a" with: 1
+    self assert: self answers equals: #(2)
+
+  awaitEndOfBody -> Nil =>
+    process := self engine processOf: "wf-1"
+    ScratchCore waitFor: "the body to end" until: [(process fieldAt: #closing) notNil]
+
+  testTheNextRunStartsOnceTheActivitiesHaveEnded -> Nil =>
+    self engine run: "wf-1" steps: #((self begin: "a"), {#again, #({#signal, "go", #infinity})})
+    self awaitAttempts: #("a")
+    self awaitEndOfBody
+    sender := self sendInBackground
+    self tell: "a" attempt: 1 to: {#finish, 1}
+    self assert: (self engine await: "wf-1") result equals: #(7)
+    ScratchCore waitFor: "the answer" until: [self table includesKey: #sent]
+    self assert: (self table at: #sent) equals: #ok
+    self deny: sender isAlive
+
+  // The signal is for a next run, which does not come then.
+  testACancelRefusesTheSignalsForTheNextRun -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #((self begin: "a" options: self gentle), {#again, #({#signal, "go", #infinity})})
+    self awaitAttempts: #("a")
+    self awaitEndOfBody
+    self sendInBackground
+    self engine core cancel: "wf-1"
+    ScratchCore waitFor: "the refusal" until: [self table includesKey: #sent]
+    self assert: (self table at: #sent) equals: {#notRunning, "wf-1"}
+    self assert: self signalReason equals: {#notRunning, "wf-1"}
+    self tell: "a" attempt: 1 to: #untilCancelled
+    self cancelled: #(#ActivityScheduled, #CancelRequested, #ActivityFailed)
+
+  /// Send a signal that waits, and keep `#ok` or the reason of its error under
+  /// `#sent`.
+  sendInBackground -> Pid =>
+    core := self engine core
+    table := self table
+    sender := (Erlang erlang) spawn: [
+      reason := ScratchStore reasonFrom: [core signal: "wf-1" name: "go" payload: 7]
+      table at: #sent put: (reason isNil ifTrue: [#ok] ifFalse: [reason])
+    ]
+    ScratchCore waitFor: "the signal" until: [self engine isInCall: sender]
+    sender
+
+  testACancelEndsTheWaitForTheActivities -> Nil =>
+    self engine run: "wf-1" steps: #((self begin: "a"))
+    self awaitAttempts: #("a")
+    self awaitEndOfBody
+    self engine core cancel: "wf-1"
+    self cancelled: #(#ActivityScheduled, #CancelRequested)
+
+  // One that was asked to stop ends first, and what it did is recorded.
+  testABodyThatFailsStopsItsActivities -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        (self begin: "a"),
+        (self begin: "b" options: self gentle),
+        {#hold, "h"},
+        {#fail, "boom"}
+      )
+    self awaitAttempts: #("a", "b")
+    killed := self taskOf: "a"
+    asked := self taskOf: "b"
+    self engine release: "h"
+    ScratchCore waitFor: "a to be dead" until: [killed isAlive not]
+    self assert: asked isAlive
+    self assert: (self engine core getExecution: "wf-1") status equals: #running
+    self tell: "b" attempt: 1 to: {#finish, "paid"}
+    record := self engine await: "wf-1"
+    self
+      assert: record status
+      equals: #failed
+    self
+      assert: record error
+      equals: "boom"
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(
+        #WorkflowStarted, #ActivityScheduled, #ActivityScheduled, #ActivityCompleted,
+        #WorkflowFailed
+      )
+    self assertReplay
+    self assert: (self attemptsOf: "a") equals: 1
+
+  testAParentThatTerminatesKillsThemAll -> Nil =>
+    steps := #((self begin: "a"), (self begin: "b" options: self gentle), {#sleep, 60000})
+    self engine run: "wf-1" steps: #({#child, #c, steps, #{}}, {#hold, "h"})
+    self awaitAttempts: #("a", "b")
+    childId := (self engine awaitChildren: 1 of: "wf-1") first
+    self engine release: "h"
+    self assert: (self engine await: childId) error equals: "Parent workflow closed"
+    tasks := (ActivityTaskSupervisor named: #parallelActivitiesTestTasks) unwrap
+    ScratchCore waitFor: "the tasks to be gone" until: [tasks count =:= 0]
+
+  // === Cancelling ===
+
+  // The step is no activity, and still waits for the one that was asked to stop.
+  testACancelStopsThemAllBeforeTheStepRaises -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        (self begin: "a"),
+        (self begin: "b" options: self gentle),
+        (self begin: "c"),
+        {#result, #c, #infinity},
+        {#sleep, 60000},
+        {#result, #a, #infinity},
+        {#result, #b, #infinity},
+        {#result, #c, #infinity},
+        {#hold, "h"}
+      )
+    self awaitAttempts: #("a", "b", "c")
+    self finish: "c" with: 3
+    self engine await: "wf-1" event: #TimerStarted
+    killed := self taskOf: "a"
+    self engine core cancel: "wf-1"
+    ScratchCore waitFor: "a to be dead" until: [killed isAlive not]
+    self deny: (self table includesKey: {#holding, "h"})
+    self tell: "b" attempt: 1 to: {#finish, "paid"}
+    self engine awaitHold: "h"
+    process := self engine processOf: "wf-1"
+    outcomes :: Dictionary := process fieldAt: #outcomes
+    self
+      assert: (#(2, 3, 4) collect: [:id | (outcomes at: id) isCancelled])
+      equals: #(true, true, false)
+    self engine release: "h"
+    self cancelled: #(
+      #ActivityScheduled, #ActivityScheduled, #ActivityScheduled, #ActivityCompleted, #TimerStarted,
+      #CancelRequested, #ActivityCompleted
+    )
+
+  testACancelStopsAnActivityWhileTheBodyComputes -> Nil =>
+    self engine run: "wf-1" steps: #((self begin: "a"), {#hold, "h"}, {#uncaught, {#sleep, 1}})
+    self awaitAttempts: #("a")
+    self engine awaitHold: "h"
+    task := self taskOf: "a"
+    self engine core cancel: "wf-1"
+    ScratchCore waitFor: "a to be dead" until: [task isAlive not]
+    self engine release: "h"
+    self cancelled: #(#ActivityScheduled, #CancelRequested)
+
+  // Its cleanup starts one, and does not wait for it.
+  testACancelDoesNotStopWhatTheCleanupStarts -> Nil =>
+    self engine run: "wf-1" steps: #({#sleep, 60000}, (self begin: "a"))
+    self engine await: "wf-1" event: #TimerStarted
+    self engine core cancel: "wf-1"
+    self awaitAttempts: #("a")
+    self awaitEndOfBody
+    self engine core cancel: "wf-1"
+    self assert: (self engine core getExecution: "wf-1") status equals: #running
+    self tell: "a" attempt: 1 to: {#finish, 1}
+    self cancelled: #(#TimerStarted, #CancelRequested, #ActivityScheduled, #ActivityCompleted)
+
+  // === Resuming ===
+  testEachOpenActivityIsResumedOnItsOwn -> Nil =>
+    results := #("a", "b", "c") collect: [:key | {#result, key asAtom, #infinity}]
+    begins := #("a", "b", "c") collect: [:key | self begin: key]
+    self engine run: "wf-1" steps: begins ++ results
+    self awaitAttempts: #("a", "b", "c")
+    self finish: "b" with: "b"
+    self engine restart
+    self awaitAttempt: 2 of: "a"
+    self awaitAttempt: 2 of: "c"
+    self tell: "c" attempt: 2 to: {#finish, "c"}
+    self tell: "a" attempt: 2 to: {#finish, "a"}
+    self assert: self answers equals: #(2, 3, 4, "a", "b", "c")
+    self assert: (#("a", "b", "c") collect: [:key | self attemptsOf: key]) equals: #(2, 1, 2)
+
+  testARunThatWaitsForItsActivitiesGoesOnAfterARestart -> Nil =>
+    self engine run: "wf-1" steps: #((self begin: "a"))
+    self awaitAttempts: #("a")
+    self awaitEndOfBody
+    self engine restart
+    self awaitAttempt: 2 of: "a"
+    self tell: "a" attempt: 2 to: {#finish, 1}
+    self assert: self answers equals: #(2)
+
+  scheduled: key :: String -> ExduraEvent =>
+    ScratchStore
+      event: #ActivityScheduled
+      payload: #{
+        #activityClass => "HeartbeatActivity",
+        #selector => #drive:,
+        #args => #(self engine table, key),
+        #options => #{}
+      }
+
+  failed: commandId :: Integer -> ExduraEvent =>
+    ScratchStore event: #ActivityFailed payload: #{#commandId => commandId, #error => "boom"}
+
+  // The first activity is open when the body asks for something else.
+  testABodyThatDoesNotMatchHasStartedNothing -> Nil =>
+    record := self engine
+      resume: "wf-1"
+      steps: #((self begin: "a"), {#sleep, 1})
+      after: #((self scheduled: "a"), (self scheduled: "b"))
+    self deny: record suspended isNil
+    self assert: (self attemptsOf: "a") equals: 0
+
+  testABodyThatOnlyFailsAgainHasStartedNothing -> Nil =>
+    record := self engine
+      resume: "wf-1"
+      steps: #((self begin: "a"), (self begin: "b"), {#uncaught, {#result, #a, #infinity}})
+      after: #((self scheduled: "a"), (self scheduled: "b"), (self failed: 2))
+    self assert: record status equals: #failed
+    self assert: (self attemptsOf: "b") equals: 0
+
+  testAnActivityThatWasCancelledIsNotResumed -> Nil =>
+    requested := ScratchStore event: #CancelRequested payload: #{}
+    record := self engine
+      resume: "wf-1"
+      steps: #((self begin: "a"), {#sleep, 1}, {#result, #a, #infinity})
+      after: #((self scheduled: "a"), requested)
+    self assert: record status equals: #cancelled
+    self assert: (self attemptsOf: "a") equals: 0
+
+  // The recorded code went on where this code waits.
+  testACommandThatLiesInAWaitSuspends -> Nil =>
+    record := self engine
+      resume: "wf-1"
+      steps: #((self begin: "a"), {#result, #a, #infinity}, (self begin: "b"))
+      after: #((self scheduled: "a"), (self scheduled: "b"))
+    self assert: record status equals: #running
+    self assert: (record suspended includesSubstring: "the outcome of activity 2")
+    self assert: (self attemptsOf: "a") equals: 0

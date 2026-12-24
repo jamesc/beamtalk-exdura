@@ -152,15 +152,15 @@ typed TestCase subclass: ExecutionReplacedTest
     self table at: {#gate, "wf-1"} put: true
     Reloader load: versions every: 0
     ScratchCore waitFor: "the new body" until: [(self count: {#runs, "wf-1"}) =:= 2]
-    self awaitReport
+    // It is made while the body is not in its step yet.
+    ScratchCore waitFor: "the retry" until: [(self engine attemptsOf: "wf-1") =:= 2]
     self letTheNextGo
     self assert: (self resultOf: "wf-1") equals: {0, #worked}
     self assert: (self engine attemptsOf: "wf-1") equals: 2
 
   testAnActivityThatIsKilledWithoutAReloadHasFailed -> Nil =>
     self start: "wf-1" mode: {#activity, #work:, #{}}
-    step :: ActivityStep := self process fieldAt: #step
-    task := step task ifNil: [self fail: "The activity has no process"]
+    task := self engine taskOf: self process
     task kill
     record := self engine await: "wf-1"
     self assert: record status equals: #failed
@@ -170,7 +170,7 @@ typed TestCase subclass: ExecutionReplacedTest
     self start: "wf-1" mode: {#activity, #work:, #{}}
     self loseBodyAndHoldTheNext
     self engine release: "wf-1"
-    self awaitReport
+    self awaitOutcome
     self letTheNextGo
     self assert: (self resultOf: "wf-1") equals: {0, #worked}
     self assert: (self count: {#holding, "wf-1"}) equals: 1
@@ -179,11 +179,10 @@ typed TestCase subclass: ExecutionReplacedTest
   // Its process ends after the report, which is no second failure.
   testAFailureThatComesWhileTheBodyIsReplacedKeepsItsError -> Nil =>
     self start: "wf-1" mode: {#activity, #refuse:, #{}}
-    step :: ActivityStep := self process fieldAt: #step
-    task := step task ifNil: [self fail: "The activity has no process"]
+    task := self engine taskOf: self process
     self loseBodyAndHoldTheNext
     self engine release: "wf-1"
-    self awaitReport
+    self awaitOutcome
     ScratchCore waitFor: "the activity to end" until: [task isAlive not]
     self letTheNextGo
     record := self engine await: "wf-1"
@@ -193,20 +192,21 @@ typed TestCase subclass: ExecutionReplacedTest
   testATimeoutThatComesWhileTheBodyIsReplacedIsNotLost -> Nil =>
     self start: "wf-1" mode: {#activity, #work:, #{#startToCloseTimeout => 1500}}
     self loseBodyAndHoldTheNext
-    self awaitReport
+    self awaitOutcome
     self letTheNextGo
     self assert: (self engine await: "wf-1") status equals: #failed
     types := self engine typesOf: "wf-1"
     self assert: (types select: [:type | type =:= #ActivityTimedOut]) size equals: 1
     self assert: (self engine replayedOutcomeOf: "wf-1") equals: (self engine outcomeOf: "wf-1")
 
-  awaitReport -> Nil =>
-    process := self process
+  /// Wait until the second activity has its outcome.
+  awaitOutcome -> Nil =>
     ScratchCore
-      waitFor: "a report about the activity"
+      waitFor: "the outcome of the activity"
       until: [
-        kept :: KeptActivity | Nil := process fieldAt: #kept
-        kept notNil and: [kept reports isEmpty not]
+        outcomes := (self engine typesOf: "wf-1")
+          select: [:type | #(#ActivityCompleted, #ActivityFailed, #ActivityTimedOut) includes: type]
+        outcomes size =:= 2
       ]
 
   testAnActivityOfALostBodyCanBeCancelled -> Nil =>
@@ -337,8 +337,7 @@ typed TestCase subclass: ExecutionReplacedTest
   // === Changed code that does not fit the history ===
   testABodyThatNoLongerFitsItsHistoryIsSuspended -> Nil =>
     self start: "wf-1" mode: {#activity, #work:, #{}}
-    step :: ActivityStep := self process fieldAt: #step
-    task := step task ifNil: [self fail: "The activity has no process"]
+    task := self engine taskOf: self process
     self table at: {#gate, "wf-1"} put: true
     core := self engine core
     [
@@ -361,31 +360,29 @@ typed TestCase subclass: ExecutionReplacedTest
     self assert: (self resultOf: "wf-1") equals: {0, #worked}
     self assertClean: "wf-1"
 
-  // === An activity that must not outlive its step ===
-  taskOf: process :: ExecutionProcess -> Pid =>
-    step :: ActivityStep := process fieldAt: #step
-    step task match: [
-      task :: Pid -> task;
-      _ -> self error: "The activity has no process"
-    ]
-
-  testAnErrorInAHandlerStopsTheActivityOfTheLostBody -> Nil =>
+  // === An activity whose step has raised ===
+  // SPEC.md §4.2: only `result` raises then, and the run waits for the activity.
+  testAnErrorInAHandlerLeavesTheActivityOfTheLostBodyRunning -> Nil =>
     self start: "wf-1" mode: #caught
     self engine awaitEntry: {#holding, "wf-1"}
-    task := self taskOf: self process
+    task := self engine taskOf: self process
     self reload: ReloadedParts
     self signal: "wf-1" name: "refuse"
+    self engine await: "wf-1" event: #ActivityFailed
+    self assert: task isAlive
+    self engine release: "wf-1"
     {_, second :: String} := self resultOf: "wf-1"
     self assert: (second includesSubstring: "died: #killed")
-    self deny: task isAlive
     self assert: (self count: {#holding, "wf-1"}) equals: 1
 
   testTheNextRunDoesNotTakeOverAnActivityOfTheLastOne -> Nil =>
     self start: "wf-1" mode: #again
     self engine awaitEntry: {#holding, "wf-1"}
-    task := self taskOf: self process
+    task := self engine taskOf: self process
     self reload: ReloadedParts
     self signal: "wf-1" name: "refuse"
+    self assert: task isAlive
+    self engine release: "wf-1"
     // It has the same command id in the next run.
     self engine awaitEntry: {#holding, "wf-1 next"}
     self deny: task isAlive
@@ -446,9 +443,9 @@ typed TestCase subclass: ExecutionReplacedTest
     Reloader load: versions every: 0
     ScratchCore waitFor: "the new body" until: [(self count: {#runs, "wf-1"}) =:= 2]
     // The timeout is looked at before the first beat that the new body misses.
-    step := (process fieldAt: #kept) step
-    Timer send: {#later, 0, {#heartbeatDue, step token}} to: process after: 0
-    process fieldAt: #kept
+    activity := (self engine activityOf: process) ifNil: [self fail: "No activity is open"]
+    Timer send: {#later, 0, {#heartbeatDue, activity token}} to: process after: 0
+    process fieldAt: #activities
     self table at: {#quiet, "wf-1"} put: false
     beats := self count: {#slowBeats, "wf-1"}
     // Longer than the timeout.
@@ -461,7 +458,7 @@ typed TestCase subclass: ExecutionReplacedTest
   testASilentActivityTimesOutWhileTheBodyIsReplaced -> Nil =>
     self start: "wf-1" mode: {#activity, #work:, #{#heartbeatTimeout => 1000}}
     self loseBodyAndHoldTheNext
-    self awaitReport
+    self awaitOutcome
     self letTheNextGo
     self assert: (self engine await: "wf-1") status equals: #failed
     self assert: ((self engine typesOf: "wf-1") includes: #ActivityTimedOut)
@@ -556,13 +553,12 @@ typed TestCase subclass: ExecutionReplacedTest
     (body isNil or: [body isAlive not]) ifTrue: [^false]
     (process fieldAt: #step) match: [
       nil -> false;
-      step :: ActivityStep -> step task
-        ifNil: [false]
-        ifNotNil: [:task |
-          worker := self table at: {#worker, "wf-1"} ifAbsent: [nil]
-          task isAlive and: [task =:= worker]
-        ];
-      _ -> true
+      _ -> [
+        activity := self engine activityOf: process
+        activity isNil ifTrue: [^true]
+        task := activity task ifNil: [^false]
+        task isAlive and: [task =:= (self table at: {#worker, "wf-1"} ifAbsent: [nil])]
+      ] value
     ]
 
   /// Load versions of a class, each once all has settled after the last.
@@ -618,7 +614,7 @@ typed TestCase subclass: ExecutionReplacedTest
     process := self process
     runs := 2 * (AttemptLosses limit + 1)
     self
-      kill: [self taskOf: process]
+      kill: [self engine taskOf: process]
       times: runs
       until: [:index :_killed |
         (self count: {#holding, "wf-1"}) =:= (index + 1) and: [self isSettled: process]
@@ -639,8 +635,8 @@ typed TestCase subclass: ExecutionReplacedTest
     ScratchCore
       waitFor: "the wait"
       until: [
-        step :: ActivityStep := process fieldAt: #step
-        step task isNil
+        activity := self engine activityOf: process
+        activity notNil and: [activity task isNil]
       ]
     self assert: (self count: {#holding, "wf-1"}) equals: 2
     self engine core cancel: "wf-1"

@@ -335,6 +335,9 @@ typed Server subclass: ExecutionProcess
   ///
   ///   self.execution waitForActivity: handle commandId timeout: 60000
   waitForActivity: commandId :: Integer timeout: timeout :: Timeout -> ActivityOutcome =>
+    // Nothing would ever answer that. A body that is being replaced has no outcomes.
+    (self.renewing or: [self.outcomes includesKey: commandId])
+      ifFalse: [self error: "This run has not started an activity {commandId}"]
     self
       wait: (WaitStep new: #{
         #kind => #activity,
@@ -586,14 +589,15 @@ typed Server subclass: ExecutionProcess
   /// body is parked. Raises an `EventStoreError` with reason
   /// `{#outcomeUnknown, workflowId}` if it could not be recorded for certain.
   ///
-  /// While the run waits to close, the body takes no signal any more. If there is
-  /// a next run, the signal is for that. Otherwise the sender learns that the
-  /// execution is not running, once this process has ended.
+  /// While the run waits to close, the body takes no signal any more. If a next
+  /// run follows, the signal is for that, and its sender waits. Otherwise the
+  /// sender learns at once that the execution is not running (SPEC.md §4.5).
   ///
   ///   execution signal: "approve" payload: 42
   signal: name :: String payload: payload :: Object -> Nil =>
     self requireNotCancelling
     self.closing isNil ifFalse: [
+      self isNextRunDue ifFalse: [self notRunning]
       self.heldSignals := self.heldSignals add: {name, payload, self deferReply}
       ^nil
     ]
@@ -635,10 +639,30 @@ typed Server subclass: ExecutionProcess
   /// A suspended execution takes no signals or queries, and one that is being
   /// cancelled is still suspended for its clients.
   requireNotCancelling -> Nil =>
-    self.cancelling isNil ifFalse: [
-      EventStoreError
-        signal: "Workflow {self.workflowId} is not running"
-        reason: {#notRunning, self.workflowId}
+    self.cancelling isNil ifFalse: [self notRunning]
+    nil
+
+  notRunning -> Never =>
+    EventStoreError
+      signal: "Workflow {self.workflowId} is not running"
+      reason: {#notRunning, self.workflowId}
+
+  /// Whether the run that waits to close is to be followed by another.
+  isNextRunDue -> Boolean =>
+    self.cancelRequested ifTrue: [^false]
+    self.closing match: [
+      {#WorkflowContinuedAsNew, _} -> true;
+      _ -> false
+    ]
+
+  /// Refuse the signals that were held for a next run, if none follows now.
+  refuseHeldSignals -> Nil =>
+    (self.heldSignals isEmpty or: [self isNextRunDue]) ifTrue: [^nil]
+    refused := self.heldSignals
+    self.heldSignals := #()
+    refused do: [:signal |
+      {_, _, sender :: ReplyTo} := signal
+      sender replyError: (self errorOf: [self notRunning])
     ]
     nil
 
@@ -1117,6 +1141,7 @@ typed Server subclass: ExecutionProcess
     held := self.heldQueries ifNil: [#()]
     self.heldQueries := nil
     held do: [:query | self answerQuery: query]
+    self refuseHeldSignals
     self closeWhenDone
 
   /// Close the run if that is due, and nothing holds it up any more: no activity is
@@ -1820,7 +1845,10 @@ typed Server subclass: ExecutionProcess
   /// Act on a recorded input if the body is parked. Otherwise the body's next
   /// step does (SPEC.md §5.2). A cancel request stops the activities in any case.
   arrived: event :: ExduraEvent -> Nil =>
-    event eventType =:= #CancelRequested ifTrue: [self stopActivities]
+    event eventType =:= #CancelRequested ifTrue: [
+      self refuseHeldSignals
+      self stopActivities
+    ]
     self.ended ifTrue: [^nil]
     self.unread := self.unread add: event
     self catchUp
@@ -2169,6 +2197,7 @@ typed Server subclass: ExecutionProcess
 
   /// Kill attempts, and close their activities without an outcome.
   kill: activities :: List(OpenActivity) -> Nil =>
+    activities isEmpty ifTrue: [^nil]
     self withdraw: activities
     activities do: [:activity | self forget: activity]
     self.record delayed isNil ifFalse: [self showDelay]

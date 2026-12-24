@@ -122,21 +122,19 @@ typed TestCase subclass: ActivityPoolTest
       do: [:n | self run: "wf-{n}" activity: GateActivity method: #die: with: #() options: #{}]
     (1 to: 5) do: [:n | self assert: (self await: "wf-{n}") status equals: #failed]
 
-  // The third activity has no place when its step is interrupted.
+  // The third activity has no place when its workflow is cancelled.
   testAQueuedActivityThatIsGivenUpNeverRuns -> Nil =>
     self occupy
     self.core
       start: ScriptedWorkflow
       id: "wf-3"
-      args: #(
-        #{#table => self.table, #steps => #({#on, "go", #x}, {#activity, "c"}, {#hold, "after"})}
-      )
+      args: #(#{#table => self.table, #steps => #({#activity, "c"}, {#hold, "after"})})
     ScratchCore
       waitFor: "the activity to be scheduled"
       until: [(self typesOf: "wf-3") includes: #ActivityScheduled]
     // The body goes on, so the pool can't skip the activity for a dead owner.
-    self.core signal: "wf-3" name: "go" payload: #bad
-    // The signal is answered before it is acted on. Wait for the body to go
+    self.core cancel: "wf-3"
+    // The request is answered before it is acted on. Wait for the body to go
     // on, or the activity could still get a place that is free.
     table := Ets named: self.table
     ScratchCore waitFor: "the next step" until: [table includesKey: {#holding, "after"}]
@@ -145,7 +143,7 @@ typed TestCase subclass: ActivityPoolTest
     self run: "wf-4" activity: TestActivities method: #doubleIt: with: #(4) options: #{}
     self assert: (self await: "wf-4") result equals: 8
     table at: {#released, "after"} put: true
-    self assert: (self await: "wf-3") result equals: #(nil, {#raised, #Error, "bad payload"}, #held)
+    self assert: (self await: "wf-3") status equals: #cancelled
     self assert: (self attemptsOf: "c") equals: 0
 
   // === Giving an attempt up ===
