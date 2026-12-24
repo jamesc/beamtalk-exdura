@@ -310,6 +310,23 @@ typed TestCase subclass: ExecutionChildBeginTest
     self held open
     self assert: (self engine await: "wf-1") result equals: #(7)
 
+  // No run follows, so nothing could ever take the signal (SPEC.md §4.5).
+  testASignalIsRefusedIfNoRunFollows -> Nil =>
+    self hold: (self childOf: "wf-1")
+    self runAll: #({"wf-1", #((self child: "a"))})
+    self awaitHeld: 1
+    self awaitEndOf: "wf-1"
+    self
+      assert: (self reasonOf: [self engine core signal: "wf-1" name: "go" payload: 7])
+      equals: {#notRunning, "wf-1"}
+    self held open
+    self
+      assert: (self engine await: "wf-1") status
+      equals: #completed
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ChildWorkflowStarted, #WorkflowCompleted)
+
   testAParentIsSuspendedIfItsChildCannotStart -> Nil =>
     child := self childOf: "wf-1"
     BlockableStore fill: (self path: child)

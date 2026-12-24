@@ -167,6 +167,40 @@ typed TestCase subclass: ParallelActivitiesTest
     self assert: self answers equals: #(2, 3, 2, 1)
     self assert: (self attemptsOf: "b") equals: 1
 
+  // Each next attempt reads what its own activity stored last.
+  testEachHasItsOwnHeartbeatDetails -> Nil =>
+    options := #{#retryPolicy => #{#initialInterval => 1, #maximumAttempts => 2}}
+    keys := #("a", "b")
+    self engine
+      run: "wf-1"
+      steps: (keys collect: [:key | self begin: key options: options])
+        ++ #({#result, #a, #infinity}, {#result, #b, #infinity})
+    self awaitAttempts: keys
+    keys do: [:key |
+      self table at: {#command, key, 1, 1} put: {#beat, "{key} half"}
+      self table at: {#command, key, 1, 2} put: {#fail, "once"}
+      self awaitAttempt: 2 of: key
+      self tell: key attempt: 2 to: {#finish, key}
+    ]
+    self assert: self answers equals: #(2, 3, "a", "b")
+    keys do: [:key | self assert: (self table at: {#saw, key, 2}) equals: "{key} half"]
+
+  // Only the silent one runs out of time.
+  testEachHasItsOwnHeartbeatTimeout -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #(
+        (self begin: "a" options: #{#heartbeatTimeout => 50}),
+        (self begin: "b" options: self gentle),
+        {#result, #a, #infinity},
+        {#result, #b, #infinity}
+      )
+    self awaitAttempts: #("a", "b")
+    self engine await: "wf-1" event: #ActivityTimedOut
+    self finish: "b" with: 1
+    timeout := {#raised, #Error, "Activity timed out: no heartbeat"}
+    self assert: self answers equals: #(2, 3, timeout, 1)
+
   // A handle that came with the arguments, for example. Nothing would answer it.
   testAnActivityThatThisRunDidNotStartRaises -> Nil =>
     self engine run: "wf-1" steps: #({#hold, "h"})
