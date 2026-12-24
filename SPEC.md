@@ -203,7 +203,7 @@ answer an `ActivityHandle` without waiting. The options are those of `runActivit
 - A handle belongs to the body that got it. It must not be put in a history.
 
 An activity is **open** from its `ActivityScheduled` until its final outcome is recorded, or until
-it is stopped. A final failure is raised only by `result`. It does not touch the other open
+it is stopped and its attempt has ended. A final failure is raised only by `result`. It does not touch the other open
 activities: they go on, and the body can still ask for their results. If the body lets the error
 out, it ends, and they are stopped.
 
@@ -217,10 +217,14 @@ after a cancel request; the request itself has stopped the earlier ones (§4.8).
 | fails | are stopped, and have no outcome |
 
 Stopping kills an attempt at once, or asks it to stop if it has a `#heartbeatTimeout`, as in §4.8.
+The run closes only when the attempts that were asked to stop have ended, so no outcome comes after
+the closing event.
 A failure that no `result` asked for does not change how the run closes. It is in the history and
 is logged. While a run waits for its activities it is `#running`, as while it waits for its
-children to begin (§4.7), and a cancel request still stops them and closes it `cancelled`. An
-activity that is retried without limit can therefore keep a run open for good.
+children to begin (§4.7), and a first cancel request still stops them and closes it `cancelled`. An
+activity that is retried without limit can therefore keep a run open until it is cancelled. If a
+cleanup started it, no cancel request ends it, because a second one is ignored (§4.8). The same
+holds for a cleanup that waits for such an activity in `runActivity:`.
 
 ### 4.3 Heartbeats
 
@@ -435,14 +439,14 @@ steps as cleanup; those are not cancelled. When the body ends, the execution clo
 body returned before it was delivered. A second cancel request is ignored.
 
 How an activity is stopped depends on its options. Without `#heartbeatTimeout`, the attempt is
-killed at once. With it, a running attempt is asked to stop. Its next
-heartbeat raises `CancellationError` in the activity, and no longer resets the timeout, so the
-attempt ends by itself or is killed within that time. The step raises once every attempt has
-ended, so cleanup never runs beside an activity it undoes. The outcome of an attempt that was asked
-to stop is recorded after `CancelRequested`, but nothing is retried.
-Inputs that arrive meanwhile are recorded, and wait for the next step. If the execution's
-process dies meanwhile, the activities are not run again. A `#terminate` from a parent (§4.7)
-kills all attempts at once in either case.
+killed at once. With it, a running attempt is asked to stop. Its next heartbeat raises
+`CancellationError` in the activity, and no longer resets the timeout, so the attempt ends by itself
+or is killed within that time. The step raises once every attempt has ended, also if it is a
+`sleep:` or waits for something else than an activity, so cleanup never runs beside an activity it
+undoes. The outcome of an attempt that was asked to stop is recorded after `CancelRequested`, but
+nothing is retried. Inputs that arrive meanwhile are recorded, and wait for the next step. If the
+execution's process dies meanwhile, the activities are not run again. A `#terminate` from a parent
+(§4.7) kills all attempts at once in either case.
 
 The activities are stopped when the request is recorded, even if the body is computing and gets it
 only at its next step. The place of `CancelRequested` in the history therefore decides: an activity
