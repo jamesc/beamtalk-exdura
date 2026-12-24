@@ -171,7 +171,7 @@ engine keeps the last 1,000 finished ones in memory, so the memory for each gets
 
 What asks for finished workflows now reads their folder and their histories:
 
-| finished workflows | page of 100 ms, before | after | `count` ms |
+| finished workflows | page of 100 ms, before | after | `statusCounts` ms |
 |---|---|---|---|
 | 1000 | 0.78 | 11.74 | 39.49 |
 | 10000 | 23.73 | 72.75 | 63.41 |
