@@ -132,7 +132,8 @@ typed Supervisor subclass: ExduraCore
       withRestart: #permanent
       withArgs: #{#store => store, #registry => (self nameOf: "Registry")}
     tasks := ActivityTaskSupervisor supervisionSpec withName: (self nameOf: "Tasks")
-    pool := ActivityPool supervisionSpec
+    // It waits for the tasks to stop, which have a time limit of their own.
+    pool := (ActivityPool supervisionSpec withShutdown: #infinity)
       withName: (self nameOf: "Pool")
       withRestart: #permanent
       withArgs: #{#limit => (self args at: #limit), #tasks => (self nameOf: "Tasks")}

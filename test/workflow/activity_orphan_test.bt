@@ -85,3 +85,27 @@ typed TestCase subclass: ActivityOrphanTest
     self deny: first isAlive
     self engine open
     self assert: (self engine await: "wf-1") result equals: #(2)
+
+  // The engine stops because of another part, and waits for the attempt to end.
+  // If the tasks' supervisor is killed then, the pool must still be there.
+  testNoAttemptOutlivesASupervisorKilledWhileTheEngineStops -> Nil =>
+    self engine run: "wf-1" steps: #({#stay, "a"})
+    self awaitAttempt: 1
+    first := self engine onlyTask
+    supervisor :: Pid := (Erlang erlang) whereis: #activityOrphanTestTasks
+    executions :: Pid := (Erlang erlang) whereis: #activityOrphanTestExecutions
+    executions kill
+    ScratchCore waitFor: "the supervisor to wait for its tasks" until: [self isStopping: supervisor]
+    supervisor kill
+    self awaitAttempt: 2
+    self deny: first isAlive
+    self engine open
+    self assert: (self engine await: "wf-1") result equals: #(2)
+
+  /// Whether a supervisor waits for its children to end, and not for messages.
+  isStopping: supervisor :: Pid -> Boolean =>
+    info :: Object := (Erlang erlang) process_info: supervisor with: #current_function
+    info match: [
+      {_, {#supervisor, _, _}} -> true;
+      _ -> false
+    ]

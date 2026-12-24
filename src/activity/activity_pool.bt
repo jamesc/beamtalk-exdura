@@ -97,19 +97,18 @@ typed Server subclass: ActivityPool
     ]
     nil
 
-  /// The engine stops, or the pool crashes. The supervisor of the tasks stops
-  /// after the pool, and stops them then. If it was killed itself, it can't, and
-  /// one that traps exits would run beside its next attempt. So they are killed
-  /// here.
+  /// The engine stops, or the pool crashes. This stops the supervisor of the
+  /// tasks, and with it every task. One that traps exits has the usual 5 seconds,
+  /// and is killed then.
   ///
-  /// Nothing does this if the pool is killed at almost the same moment as that
-  /// supervisor.
+  /// The engine would stop that supervisor next. But if it was killed itself, or is
+  /// killed while it waits for a task, a task that traps exits would live on and run
+  /// beside its next attempt. So the pool is there until then, and kills what is
+  /// left.
+  ///
+  /// Nothing does this if the pool is killed too.
   terminate: _reason :: Object -> Nil =>
-    supervised := (ActivityTaskSupervisor named: self.tasks) match: [
-      Result ok: supervisor -> supervisor isAlive;
-      Result error: _ -> false
-    ]
-    supervised ifTrue: [^nil]
+    Result tryDo: [(ActivityTaskSupervisor named: self.tasks) unwrap stop]
     self.running values do: [:entry |
       {_, _, task} := entry
       self kill: task
