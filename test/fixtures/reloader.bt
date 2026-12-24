@@ -95,7 +95,7 @@ Object subclass: Reloader
   ///
   ///   Reloader holdLoadOf: GatedBlocks
   class holdLoadOf: aClass :: Class -> Nil =>
-    module := self moduleOf: aClass
+    module := aClass beamModuleName
     // hold() -> register(exdura_held_load, self()), receive Answer -> Answer end.
     register := {
       #call,
@@ -188,14 +188,14 @@ Object subclass: Reloader
     self awaitCaches
 
   class built: aClass =>
-    module := self moduleOf: aClass
+    module := aClass beamModuleName
     {_module, binary, _file} := (Erlang code) get_object_code: module
     {module, binary, aClass name}
 
   class version: aClass from: change -> Tuple =>
     (Erlang application) ensure_all_started: #beamtalk_compiler
     path := aClass sourceFile ifNil: [self error: "{aClass name} has no source file"]
-    module := self moduleOf: aClass
+    module := aClass beamModuleName
     // Characters, not bytes, and the name as a Binary: the compiler takes
     // anything else without an error, and names the module after the class.
     result := (Erlang beamtalk_repl_compiler)
@@ -228,10 +228,12 @@ Object subclass: Reloader
       ifFalse: [self error: "{name} was not reloaded: {loaded}"]
 
   // The runtime caches nothing while a class is loaded, and begins again a
-  // moment after the new version is current. Until then `LoadedCode` has no
-  // mark, so a test would take any loss for one to a reload.
+  // moment after the new version is current. Until then every mark counts as
+  // moved, so a test would take any loss for one to a reload.
   class awaitCaches =>
-    ScratchCore waitFor: "the runtime to cache again" until: [LoadedCode mark notNil]
+    ScratchCore
+      waitFor: "the runtime to cache again"
+      until: [(LoadedCode movedSince: LoadedCode mark) not]
 
   // As `beamtalk_repl_loader_activate:trigger_hot_reload/2`.
   class migrate: name of: module =>
@@ -247,7 +249,3 @@ Object subclass: Reloader
         with: #{#module => module, #skip_stray_warning => true}
         with: #{#change_wait_ms => 50}
     ]
-
-  class moduleOf: aClass =>
-    modules := (Erlang beamtalk_class_registry) module_to_class_map
-    modules keys detect: [:module | (modules at: module) =:= aClass name]

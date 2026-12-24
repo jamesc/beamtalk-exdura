@@ -16,7 +16,7 @@
 /// for one, if a class happened to be loaded meanwhile. What is then run again
 /// starts with a new mark, so that happens at most once per move of the mark.
 ///
-/// Native Erlang modules do not move the mark.
+/// A native Erlang module moves the mark only if `Workspace` loads or removes it.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -25,33 +25,21 @@
 /// ```
 typed Object subclass: LoadedCode
 
-  /// A value that changes with every load of a class, or nil while one is under
-  /// way.
+  /// A mark of the code that is loaded now, for `movedSince:`.
   ///
-  /// The standard library has nothing for this. A `ClassLoaded` announcement
-  /// is delivered asynchronously, so it could come after the kill. This is the
-  /// generation with which the runtime tags what it derives from the loaded
-  /// classes. It has none from the time a class registers until its new version
-  /// is current, and a new one then. The function is internal to the runtime;
-  /// `LoadedCodeTest` fails if it goes away or stops behaving so.
+  /// A `ClassLoaded` announcement would not do: it is delivered asynchronously,
+  /// so it could come after the kill.
   ///
-  ///   LoadedCode mark   // => -1099512479744
-  class mark -> Integer | Nil =>
-    // The runtime's own modules have no types here. A public method of the
-    // standard library would (BT-6755).
-    @expect type
-    generation :: Integer | Symbol := (Erlang beamtalk_class_derived_cache) generation
-    generation match: [
-      n :: Integer -> n;
-      _ -> nil
-    ]
+  ///   LoadedCode mark
+  class mark -> CodeMark => Beamtalk codeMark
 
   /// Whether a class was loaded since `mark` was taken. One taken in the middle
-  /// of a load says nothing, so the answer to that is yes.
+  /// of a load says nothing, so the answer to that is yes. So it is to nil, for
+  /// a mark that is not known.
   ///
   ///   LoadedCode movedSince: mark
-  class movedSince: mark :: Integer | Nil -> Boolean =>
-    mark isNil or: [mark =/= self mark]
+  class movedSince: mark :: CodeMark | Nil -> Boolean =>
+    mark isNil or: [Beamtalk codeChangedSince: mark]
 
   /// Something in the class `className`, started when `versionOf:` it was
   /// `version`, was lost. If the class is just being loaded, wait until the new
@@ -125,12 +113,10 @@ typed Object subclass: LoadedCode
     module isNil ifTrue: [^nil]
     (Erlang erlang) get_module_info: module with: #md5
 
-  // The standard library does not tell the module of a class.
   class moduleOf: className :: String | Nil -> Symbol | Nil =>
     className isNil ifTrue: [^nil]
     aClass := (Beamtalk classNamed: className) ifNil: [^nil]
-    @expect type
-    (Erlang beamtalk_class_registry) backing_module: aClass name
+    aClass beamModuleName
 
   /// Whether `problem` was raised because the code of a block is gone.
   ///
