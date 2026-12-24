@@ -39,6 +39,9 @@ typed Actor subclass: HistoryAudit
   // that a cancel request has stopped.
   state: open :: Dictionary(Integer, Tuple) = #{}
   state: stopped :: Dictionary(Integer, Tuple) = #{}
+  // The outcomes of activities that stopped because they were asked to, with no
+  // cancel request. Only a body that has failed asks that.
+  state: givenUp :: List(ExduraEvent) = #()
   state: children :: Dictionary(Symbol, String) = #{}
   state: closedChildren :: Dictionary(String, ExduraEvent) = #{}
   // Whether the history ends inside the current step.
@@ -131,6 +134,13 @@ typed Actor subclass: HistoryAudit
     self require: (self.open includesKey: id) or: "{event} is of no open activity"
     {kind :: Symbol, key, failures :: Integer} := self.open at: id
     self.open := self.open removeKey: id
+    (kind =:= #beating and: [event eventType =:= #ActivityFailed]) ifTrue: [
+      self
+        require: (event payload at: #error) =:= "Workflow cancelled"
+        or: "{key} failed: {event payload}"
+      self.givenUp := self.givenUp add: event
+      ^nil
+    ]
     self checkOutcome: event of: kind key: key failures: failures
 
   // --- The body ---
@@ -475,6 +485,11 @@ typed Actor subclass: HistoryAudit
       ending: ending :: Tuple | Nil
       wasCancelled: wasCancelled :: Boolean -> Symbol =>
     type := closing eventType
+    self.givenUp do: [:event |
+      self
+        require: (ending =:= {#failed} and: [self.unread includes: event])
+        or: "{event} stopped before its body had failed"
+    ]
     byParent := (self.startPayload at: #parentClosePolicy) =:= #terminate
     // Its parent stops a child wherever it is.
     (byParent and: [type =:= #WorkflowCancelled]) ifTrue: [^#cut]
