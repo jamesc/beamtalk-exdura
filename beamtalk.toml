@@ -4,6 +4,8 @@
 [package]
 name = "exdura"
 version = "0.3.0"
+description = "Durable workflows for Beamtalk that survive crashes and restarts"
+licenses = ["Apache-2.0"]
 min-beamtalk = "0.10.0"
 
 [application]

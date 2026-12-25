@@ -2,7 +2,8 @@
 
 ## 0.3.0
 
-The engine is new. It does not read data of 0.2.0, and code for 0.2.0 may need changes.
+The engine is new. It starts with an empty store: it does not read data of 0.2.0, and nothing
+converts it. Code for 0.2.0 may need changes.
 [SPEC.md](SPEC.md) is the contract, and the README shows how to use it.
 
 It needs Beamtalk 0.10.0 and Erlang/OTP 28 or 29.

@@ -8,16 +8,15 @@ Workflows are ordinary sequential code. The engine handles persistence, retries,
 
 ## Requirements
 
-- **Beamtalk 0.10.0.** Until it is released, use the edge build:
-  `curl -fsSL https://beamtalk.dev/install.sh | sh -s -- --edge`. Beamtalk 0.9.0 compiles exdura
-  with warnings, but the engine stops when a workflow gives up an activity: `Queue` has no
-  `withAll:` and `asList` there.
+- **Beamtalk 0.10.0 or newer**: `curl -fsSL https://beamtalk.dev/install.sh | sh`. Beamtalk 0.9.0
+  compiles exdura with warnings, but the engine stops when a workflow gives up an activity: `Queue`
+  has no `withAll:` and `asList` there.
 - **Erlang/OTP 28 or 29.** CI runs the tests on both.
 
-Until 0.3.0 is released, add exdura to a project from this repository:
+Add exdura to a project:
 
 ```bash
-beamtalk deps add exdura --git https://github.com/jamesc/beamtalk-exdura --branch main
+beamtalk deps add exdura
 ```
 
 ## Example
@@ -356,8 +355,6 @@ history do: [:e | Transcript show: "{e eventId}: {e eventType}"; cr]
 ```
 
 ## Building
-
-> **Note:** CI uses the edge build of Beamtalk, which is its latest main.
 
 ```bash
 beamtalk build

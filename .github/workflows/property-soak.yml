@@ -45,10 +45,11 @@ jobs:
         with:
           otp-version: ${{ matrix.otp }}
 
-      # --edge as in ci.yml.
+      # ci.yml uses the release. Here, a change in Beamtalk's main that breaks exdura
+      # shows up overnight. The log of this step names the build.
       - name: Install beamtalk
         run: |
-          curl -fsSL https://beamtalk.dev/install.sh | sudo sh -s -- --edge --prefix /usr/local
+          curl -fsSL https://beamtalk.dev/install.sh | sudo sh -s -- --nightly --prefix /usr/local
           beamtalk --version
 
       - name: Properties
