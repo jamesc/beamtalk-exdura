@@ -271,6 +271,29 @@ typed Value subclass: EngineBench
       until: [(store closed statusOf: id) notNil and: [(store workflowIds includes: id) not]]
     true
 
+  /// Have the engine forget the closed execution of a request after the registry's
+  /// first answer to that, and before anything else that the request asks it. The
+  /// engine must be started with `restartKeeping: 0 for: 0`. Answers the reason of the
+  /// error that `request` raises in a process of its own, or nil.
+  ///
+  ///   bench forget: "wf-1" during: [core cancel: "wf-1"]
+  forget: id :: String during: request :: Block(Object) -> Object | Nil =>
+    mover :: Pid := (Erlang erlang) whereis: "{self.name}Mover" asAtom
+    registry :: Pid := (Erlang erlang) whereis: "{self.name}Registry" asAtom
+    table := Ets named: self.table
+    (Erlang erlang) suspend_process: mover
+    self run: id steps: #({#now})
+    self await: id
+    (Erlang erlang) suspend_process: registry
+    (Erlang erlang) spawn: [table at: {#reason, id} put: {(ScratchStore reasonFrom: request)}]
+    ScratchCore waitFor: #processOf: inMailboxOf: registry
+    (Erlang erlang) resume_process: mover
+    ScratchCore waitFor: #moved: inMailboxOf: registry
+    (Erlang erlang) resume_process: registry
+    self awaitEntry: {#reason, id}
+    {reason} := table at: {#reason, id}
+    reason
+
   /// Give `id` a history that begins with the start of a `ScriptedWorkflow`,
   /// and run it from there. Answers its record once it ends.
   ///
