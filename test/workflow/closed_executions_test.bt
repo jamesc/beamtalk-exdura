@@ -108,6 +108,20 @@ typed TestCase subclass: ClosedExecutionsTest
       assert: (self reasonOf: [self core query: "Wf-1" name: "status"])
       equals: {#queryStateNotAvailable, "Wf-1"}
 
+  // A cancel asks the registry again, once it knows that no process runs.
+  testAnExecutionThatIsForgottenDuringACancel -> Nil =>
+    self engine restartKeeping: 0 for: 0
+    self
+      assert: (self engine forget: "wf-1" during: [self core cancel: "wf-1"])
+      equals: {#notRunning, "wf-1"}
+
+  // So does a query.
+  testAnExecutionThatIsForgottenDuringAQuery -> Nil =>
+    self engine restartKeeping: 0 for: 0
+    self
+      assert: (self engine forget: "wf-1" during: [self core query: "wf-1" name: "status"])
+      equals: {#queryStateNotAvailable, "wf-1"}
+
   // As for one in memory.
   testAForgottenIdIsTakenInEverySpelling -> Nil =>
     self engine restartKeeping: 0

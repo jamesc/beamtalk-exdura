@@ -470,7 +470,8 @@ typed Supervisor subclass: ExduraCore
   /// Call an execution's process from the caller's own process, so that the
   /// registry waits for nothing. Answers the block's value if the execution
   /// was not running, so that the call did nothing. The second block is for one that
-  /// has closed and is no longer in memory.
+  /// has closed and is no longer in memory. The first may ask the registry again, which
+  /// can have dropped the execution since. The second then answers instead.
   request: selector :: Symbol
       withArguments: args :: List
       of: workflowId :: String
@@ -480,7 +481,7 @@ typed Supervisor subclass: ExduraCore
       of: workflowId
       ask: [self read: #processOf: withArguments: #(workflowId)]
       ifMoved: [^moved value]
-    process isNil ifTrue: [^block value]
+    process isNil ifTrue: [^self of: workflowId ask: block ifMoved: moved]
     self
       call: process
       selector: selector
@@ -489,7 +490,7 @@ typed Supervisor subclass: ExduraCore
         // Nobody can tell if the registry is gone too.
         ended := Result tryDo: [self read: #hasEnded:process: withArguments: #(workflowId, process)]
         (ended valueOr: false)
-          ifTrue: [block value]
+          ifTrue: [self of: workflowId ask: block ifMoved: moved]
           ifFalse: [EventStoreError outcomeUnknown: workflowId]
       ]
 
