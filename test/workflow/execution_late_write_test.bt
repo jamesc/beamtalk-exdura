@@ -36,14 +36,14 @@ typed TestCase subclass: ExecutionLateWriteTest
     self engine run: "wf-1" steps: ((1 to: count) asList collect: [:_ | {#signal, "go", #infinity}])
 
   /// The history, opened as `append:` does.
-  openToAppend -> Object =>
+  openToAppend -> IoDevice | Pid =>
     ((Erlang file) open: self path with: #(#append, #raw, #binary)) unwrap
 
   signalled: payload :: Object -> ExduraEvent =>
     ScratchStore event: #SignalReceived payload: #{#signalName => "go", #payload => payload}
 
   /// The write of the dead process lands: `event`, with the id it had there.
-  land: event :: ExduraEvent id: id :: Integer on: fd :: Object -> Nil =>
+  land: event :: ExduraEvent id: id :: Integer on: fd :: IoDevice | Pid -> Nil =>
     frame := EventFrame encode: #(event withEventId: id |> withTimestamp: Time nowMs)
     self assert: ((Erlang file) write: fd with: frame) isOk
     (Erlang file) close: fd
@@ -172,7 +172,7 @@ typed TestCase subclass: ExecutionLateWriteTest
 
   /// Suspend "wf-1" by three kills, and answer a descriptor of the last
   /// process.
-  suspendByKills -> Object =>
+  suspendByKills -> IoDevice | Pid =>
     self replaceProcess
     self replaceProcess
     fd := self openToAppend
