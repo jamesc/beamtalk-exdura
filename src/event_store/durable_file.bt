@@ -41,7 +41,7 @@ typed Object subclass: DurableFile
     self
       withOpen: path
       modes: #(#append, #raw, #binary)
-      do: [:fd :: Object | self write: contents on: fd of: path]
+      do: [:fd :: (IoDevice | Pid) | self write: contents on: fd of: path]
 
   /// Add `contents` to the end of the file `held`, if `path` still leads to it,
   /// and answer what it is then.
@@ -62,7 +62,7 @@ typed Object subclass: DurableFile
     self
       withOpen: path
       modes: #(#read, #append, #raw, #binary)
-      do: [:fd :: Object |
+      do: [:fd :: (IoDevice | Pid) |
         self require: held on: fd of: path
         self write: contents on: fd of: path
         self require: grown on: fd of: path
@@ -77,7 +77,7 @@ typed Object subclass: DurableFile
     self
       withOpen: path
       modes: #(#read, #raw, #binary)
-      do: [:fd :: Object | self require: held on: fd of: path]
+      do: [:fd :: (IoDevice | Pid) | self require: held on: fd of: path]
 
   /// Replace `path` with `contents` atomically, through the temporary file
   /// `staging` on the same file system. A crash leaves the old file or the
@@ -108,7 +108,7 @@ typed Object subclass: DurableFile
       self
         withOpen: staging
         modes: #(#write, #raw, #binary)
-        do: [:fd :: Object |
+        do: [:fd :: (IoDevice | Pid) |
           self setMode: mode of: staging
           self write: contents on: fd of: staging
         ]
@@ -139,7 +139,7 @@ typed Object subclass: DurableFile
     bytes := self
       withOpen: path
       modes: #(#read, #write, #raw, #binary)
-      do: [:fd :: Object |
+      do: [:fd :: (IoDevice | Pid) |
         self claim: fd of: path
         self read: (self sizeOn: fd of: path) from: fd of: path
       ]
@@ -169,7 +169,7 @@ typed Object subclass: DurableFile
     self
       withOpen: path
       modes: #(#read, #write, #raw, #binary)
-      do: [:fd :: Object | self check: ((Erlang file) sync: fd) doing: "sync" to: path]
+      do: [:fd :: (IoDevice | Pid) | self check: ((Erlang file) sync: fd) doing: "sync" to: path]
 
   /// Delete `path`.
   ///
@@ -272,7 +272,7 @@ typed Object subclass: DurableFile
       self
         withOpen: path
         modes: #(#read, #raw, #binary)
-        do: [:fd :: Object |
+        do: [:fd :: (IoDevice | Pid) |
           size := self
             check: ((Erlang file) position: fd location: {#eof, 0})
             doing: "seek"
@@ -357,13 +357,13 @@ typed Object subclass: DurableFile
       _ -> nil
     ]
 
-  class write: contents :: Binary on: fd :: Object of: path :: String -> Nil =>
+  class write: contents :: Binary on: fd :: IoDevice | Pid of: path :: String -> Nil =>
     self check: ((Erlang file) write: fd with: contents) doing: "write" to: path
     self check: ((Erlang file) sync: fd) doing: "sync" to: path
     nil
 
   /// The first `count` bytes of an open file, or fewer if it is shorter.
-  class read: count :: Integer from: fd :: Object of: path :: String -> Binary =>
+  class read: count :: Integer from: fd :: IoDevice | Pid of: path :: String -> Binary =>
     ((Erlang file) pread: fd location: 0 number: count) match: [
       Result ok: bytes -> bytes;
       // At the end of the file, `file:pread/3` answers `eof` alone.
@@ -371,7 +371,7 @@ typed Object subclass: DurableFile
       Result error: e -> self fail: "read" path: path posix: e reason
     ]
 
-  class require: held :: FileIdentity on: fd :: Object of: path :: String -> Nil =>
+  class require: held :: FileIdentity on: fd :: IoDevice | Pid of: path :: String -> Nil =>
     (self identityOn: fd of: path) =:= held
       ifFalse: [self fail: "go on with" path: path posix: #estale]
     nil
@@ -380,15 +380,15 @@ typed Object subclass: DurableFile
     self
       withOpen: path
       modes: #(#read, #raw, #binary)
-      do: [:fd :: Object | self identityOn: fd of: path]
+      do: [:fd :: (IoDevice | Pid) | self identityOn: fd of: path]
 
-  class identityOn: fd :: Object of: path :: String -> FileIdentity =>
+  class identityOn: fd :: IoDevice | Pid of: path :: String -> FileIdentity =>
     size := self sizeOn: fd of: path
     FileIdentity start: (self read: FileIdentity headerSize from: fd of: path) size: size
 
   /// Tell the owner of an open file that it is no longer its own. This needs no
   /// sync, since no owner outlives the node.
-  class claim: fd :: Object of: path :: String -> Nil =>
+  class claim: fd :: IoDevice | Pid of: path :: String -> Nil =>
     start := self read: FileIdentity headerSize from: fd of: path
     // A file without a header is damaged, and is left as it is.
     (FileIdentity isHeaded: start) ifFalse: [^nil]
@@ -398,11 +398,11 @@ typed Object subclass: DurableFile
       to: path
     nil
 
-  class sizeOn: fd :: Object of: path :: String -> Integer =>
+  class sizeOn: fd :: IoDevice | Pid of: path :: String -> Integer =>
     (Erlang erlang) element: 2 with: (self infoOf: fd of: path)
 
   // A `#file_info{}`: size is its element 2 and mode 8.
-  class infoOf: place :: Object of: path :: String -> Tuple =>
+  class infoOf: place :: String | IoDevice | Pid of: path :: String -> Tuple =>
     self
       check: ((Erlang file) read_file_info: place with: #(#raw, {#time, #posix}))
       doing: "stat"
@@ -437,7 +437,7 @@ typed Object subclass: DurableFile
   /// Run `block` on a descriptor for `path`, closing it whatever happens. A
   /// close that fails is a failure too: some file systems report a lost
   /// write only then.
-  class withOpen: path :: String modes: modes :: List do: block :: Block(Object, R) -> R =>
+  class withOpen: path :: String modes: modes :: List do: block :: Block(IoDevice | Pid, R) -> R =>
     fd := self check: (self onceFree: [self open: path modes: modes]) doing: "open" to: path
     answer := [block value: fd]
       on: Error

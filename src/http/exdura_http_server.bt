@@ -24,7 +24,9 @@ typed Actor subclass: ExduraHttpServer
 
   /// Listen. If the port is taken, the start fails, and `connect:` with it.
   initialize -> Nil =>
-    // If this process was killed, its listener still has the port.
+    // If this process was killed, its listener still has the name and the port.
+    // HTTPServer's `#owner` option would stop it too, but only once it hears of the
+    // death, and this start is faster than that.
     (HTTPServer named: self listenerName) match: [
       Result ok: old -> old stop;
       Result error: _ -> nil

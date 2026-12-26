@@ -10,6 +10,6 @@
 /// ```
 typed DurableFile subclass: OvertakenFile
 
-  class write: contents :: Binary on: fd :: Object of: path :: String -> Nil =>
+  class write: contents :: Binary on: fd :: IoDevice | Pid of: path :: String -> Nil =>
     DurableFile rewrite: path staging: "{path}.1.new" by: [:bytes | {bytes, nil}]
     super write: contents on: fd of: path

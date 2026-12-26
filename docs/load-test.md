@@ -1,4 +1,4 @@
-# Load test, 2026-12-22
+# Load test, 2026-12-25
 
 What one node can do, measured by `bench/run.sh` in one run of 50 minutes. The numbers are for
 this machine. Run the script on yours before you rely on them.
@@ -7,16 +7,16 @@ this machine. Run the script on yours before you rely on them.
 |---|---|
 | Machine | Intel Xeon at 2.10 GHz, 4 CPUs, 16 GiB of memory, a virtual machine in a cloud |
 | System | Linux 6.18, ext4, mounted with `nobarrier` |
-| Disk | append 200 bytes and fsync: median 0.09 ms, p99 0.33 ms |
-| Beamtalk | 0.10.0-edge+fbe74a2 (2026-12-22), Erlang/OTP 28 |
-| Exdura | commit 3261f55, just before 0.3.0, optimised build |
+| Disk | append 200 bytes and fsync: median 0.09 ms, p99 0.36 ms |
+| Beamtalk | 0.10.0, Erlang/OTP 28 |
+| Exdura | 0.3.0 (commit 1c1d292), optimised build |
 
 **The disk answers an fsync very fast.** With `nobarrier`, an fsync doesn't wait until the disk
 has emptied its own cache. Every step waits for an fsync, so on a disk that takes 1 ms or more
 for one, each step takes longer, and one workflow after another gets slower by as much.
 
-Beamtalk builds older than fbe74a2 are much slower. They copied an actor's whole state for
-every call by name, and the engine's registry holds every workflow it knows.
+Sections that compare two versions of the engine, or name another date, are from earlier runs on
+the same kind of machine.
 
 ## Throughput
 
@@ -25,19 +25,19 @@ once, so this measures the engine alone. Each row ran for 10 seconds on an empty
 
 | activities | at once | workflows/s | median ms | p99 ms | CPUs busy |
 |---|---|---|---|---|---|
-| 1 | 1 | 251 | 3.86 | 7.11 | 1.93 |
-| 1 | 10 | 1122 | 8.44 | 18.28 | 3.68 |
-| 1 | 100 | 1407 | 70.88 | 107.09 | 3.64 |
-| 1 | 1000 | 1351 | 735.09 | 1065.23 | 3.59 |
-| 5 | 1 | 113 | 8.56 | 14.42 | 1.85 |
-| 5 | 10 | 505 | 19.39 | 31.35 | 3.68 |
-| 5 | 100 | 633 | 156.35 | 198.88 | 3.72 |
-| 5 | 1000 | 618 | 1538.69 | 2299.85 | 3.68 |
+| 1 | 1 | 272 | 3.50 | 6.52 | 2.26 |
+| 1 | 10 | 956 | 10.05 | 18.72 | 3.68 |
+| 1 | 100 | 1256 | 78.50 | 112.89 | 3.69 |
+| 1 | 1000 | 1403 | 700.60 | 906.83 | 3.68 |
+| 5 | 1 | 154 | 6.13 | 10.43 | 2.23 |
+| 5 | 10 | 546 | 17.77 | 29.55 | 3.76 |
+| 5 | 100 | 546 | 183.76 | 244.26 | 3.70 |
+| 5 | 1000 | 574 | 1715.53 | 2173.59 | 3.69 |
 
-A second run of this part alone was 5 to 19 % slower in every row, with nothing else running. So
-take these as rough numbers.
+Runs of the same version differ: on 2026-12-22, a second run of this part alone was 5 to 19 %
+slower in every row, with nothing else running. So take these as rough numbers.
 
-**The CPU is the limit.** From 10 workflows at once on, 3.6 to 3.7 of the 4 CPUs are busy, and more
+**The CPU is the limit.** From 10 workflows at once on, 3.7 to 3.8 of the 4 CPUs are busy, and more
 clients only make each one wait longer. In the profile, processes are mostly in file calls: fsync
 first, then open, file information and read.
 
@@ -80,26 +80,25 @@ could have shown a result that is gone.
 
 | known at the start | workflows/s |
 |---|---|
-| 0 | 1205 |
-| 12050 | 1219 |
-| 24240 | 1092 |
-| 35159 | 1215 |
-| 47312 | 1132 |
-| 58636 | 1061 |
+| 0 | 1029 |
+| 10285 | 1146 |
+| 21749 | 1150 |
+| 33246 | 1164 |
+| 44888 | 1149 |
+| 56377 | 1133 |
 
 10 clients, one activity. The rate stays within the spread between runs. Finished workflows don't
 slow down new ones.
 
 ## Many that wait
 
-Workflows that wait for a signal. Then some get theirs, one at a time. Measured on 2026-12-23 on
-the same kind of machine, with Beamtalk 0.10.0-edge+98d1b7b.
+Workflows that wait for a signal. Then some get theirs, one at a time.
 
 | waiting | starts/s | KiB each | KiB each, collected | RSS KiB each | processes each | open files before / after | CPU idle | signal recorded ms | answered median ms | answered p99 ms |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1000 | 2325 | 13.62 | 8.70 | 35.31 | 2.00 | 21 / 21 | 0.30% | 0.54 | 1.06 | 2.32 |
-| 10000 | 2175 | 13.33 | 9.49 | 43.18 | 2.00 | 21 / 21 | 1.30% | 0.50 | 0.96 | 2.08 |
-| 100000 | 1809 | 12.91 | 9.49 | 16.04 | 2.00 | 21 / 21 | 10.60% | 0.55 | 1.09 | 2.77 |
+| 1000 | 1619 | 17.60 | 9.27 | 36.48 | 2.00 | 21 / 21 | 0.20% | 0.53 | 1.03 | 2.27 |
+| 10000 | 1782 | 14.44 | 9.57 | 45.08 | 2.00 | 21 / 21 | 1.10% | 0.57 | 1.11 | 3.18 |
+| 100000 | 1606 | 14.27 | 9.52 | 18.68 | 2.00 | 21 / 21 | 8.90% | 0.60 | 1.17 | 4.71 |
 
 A waiting workflow has two processes and no open file.
 "CPU idle" is what all of them use together while nothing happens, as a share of one CPU.
@@ -108,7 +107,7 @@ A waiting workflow has two processes and no open file.
 ### What hibernation saves
 
 The process of an execution hibernates when nothing has happened to it for 5 seconds: Erlang then
-collects its garbage. The same machine and the same day, with and without that:
+collects its garbage. With and without that, both measured on 2026-12-23:
 
 | waiting | KiB each without | with | RSS KiB each without | with |
 |---|---|---|---|---|
@@ -147,12 +146,14 @@ That last cost is why the time is 5 seconds and not 1: both free the same memory
 
 The node is killed while workflows sleep. When the next one starts, all their timers are due.
 
-| unfinished | listed after ms | first goes on ms | last goes on ms | all done ms | steps lost | steps repeated |
+| unfinished | answers after ms | first goes on ms | last goes on ms | all done ms | steps lost | steps repeated |
 |---|---|---|---|---|---|---|
-| 1000 | 295 | 614 | 983 | 1297 | 0 | 0 |
-| 10000 | 3522 | 4045 | 9956 | 13239 | 0 | 0 |
+| 1000 | 380 | 679 | 1012 | 1286 | 0 | 0 |
+| 10000 | 2792 | 3678 | 8084 | 12200 | 0 | 0 |
 
-"Listed" is when the engine answers requests again.
+"Answers" is when the engine answers a request about one workflow. In two other runs that was after
+3.5 seconds for 10,000. A `list:` of all took 11 seconds then: it also reads the histories of the
+workflows that finish meanwhile, while the CPUs are busy with the timers.
 
 ## One part of the engine crashes
 
@@ -201,14 +202,15 @@ up to 47 %. Two things that were tried:
 - **Moving up to 200 workflows together,** with one fsync for each folder, made no difference, as the
   CPU is the limit and not the disk.
 
-The tables above are from one run each. The other numbers in this document are from before the change.
+The tables above are from one run each. The run of 2026-12-25 gave the same times without an answer,
+23 ms each, and a page of 100 took 11, 86 and 299 ms.
 
 ## One long history
 
 | events | size KiB | first 100 steps, ms each | last 100 steps, ms each | all steps ms | replay ms |
 |---|---|---|---|---|---|
-| 999 | 152 | 1.93 | 1.45 | 787.88 | 33.48 |
-| 9999 | 1558 | 1.99 | 1.65 | 8519.54 | 243.17 |
+| 999 | 152 | 1.38 | 1.29 | 834.90 | 34.85 |
+| 9999 | 1558 | 1.39 | 1.37 | 7014.20 | 271.46 |
 
 A step costs about the same at the end of a long history as at its start.
 
@@ -219,45 +221,23 @@ process of a random workflow is killed each second, and a part of the engine eac
 
 | seconds | histories | Erlang MiB | RSS MiB | processes | open files | disk MiB | CPU s |
 |---|---|---|---|---|---|---|---|
-| 0 | 0 | 89 | 138 | 456 | 21 | 0 | 4.91 |
-| 300 | 8001 | 114 | 187 | 498 | 21 | 31 | 102.00 |
-| 600 | 16008 | 135 | 229 | 498 | 21 | 63 | 231.88 |
-| 900 | 24018 | 181 | 296 | 500 | 21 | 94 | 387.89 |
-| 1200 | 32033 | 210 | 343 | 500 | 21 | 126 | 573.33 |
-| 1500 | 40051 | 256 | 420 | 498 | 21 | 158 | 785.12 |
-| 1800 | 47997 | 234 | 328 | 457 | 21 | 189 | 1024.22 |
-| after | 47997 | 150 | 306 | 456 | 21 | 189 | 1024.42 |
+| 0 | 1 | 99 | 164 | 195 | 21 | 3 | 3.65 |
+| 300 | 8008 | 116 | 173 | 175 | 21 | 34 | 104.45 |
+| 600 | 16026 | 114 | 175 | 177 | 21 | 65 | 205.40 |
+| 900 | 24052 | 116 | 179 | 175 | 21 | 97 | 301.03 |
+| 1200 | 32087 | 119 | 179 | 177 | 21 | 128 | 395.71 |
+| 1500 | 40134 | 121 | 185 | 175 | 21 | 161 | 499.39 |
+| 1800 | 47998 | 124 | 186 | 134 | 21 | 192 | 603.69 |
+| after | 47998 | 107 | 186 | 133 | 21 | 192 | 604.27 |
 
-- 35,999 workflows ran, 47,997 with their children. 707 workflow processes and 30 parts of the
+- 35,999 workflows ran, 47,997 with their children. 775 workflow processes and 30 parts of the
   engine were killed. None was lost, left open or suspended, and no result was wrong.
 - Processes and open files stay level.
 - Disk use is about 4 KiB for each execution.
-- Memory grew by about 1.3 KiB for each finished execution, after garbage collection. It no longer
-  does (see "One part of the engine crashes").
-- CPU time grows from 19 to 50 seconds a minute at the same load. All of that growth comes from the
-  kills, and a part of it is fixed since. The next section has the numbers.
-
-### Why the CPU time grew
-
-The same load for 2.5 to 3 minutes, on data directories that already hold finished histories. CPU
-seconds a minute, without the first row, in which the engine reads all of them:
-
-| histories at the start | no kills | a part of the engine a minute | workflow processes, before | after |
-|---|---|---|---|---|
-| 0 | 16 | 16 | 16, 17 | 16 |
-| 24000 | 17 | 26 | 21, 24 | 16 |
-| 48000 | 15 | 35 | 27, 37 | 17 |
-
-One run for each number, on main at 58a14cd; "after" is the change to the staging files below.
-
-- **Without kills nothing grows.** That also holds over time: in 30 minutes without kills, with 47,997
-  executions at the end, each minute took 13 to 17 seconds. The first 15 minutes averaged 14.5 and
-  the last 15.3, which is within the spread. So finished workflows do not slow a node down.
-- **When a part of the engine is killed**, the engine starts again and reads all histories: about 20
-  seconds of CPU time for 48,000.
-- **When the process of a workflow was killed**, the next one looked for the staging files that it had
-  left, and listed all histories for that: 423 ms for 48,000. Staging files now have a directory of
-  their own, and only that is listed.
+- Memory hardly grows: Erlang uses 111 MiB after one minute and 128 MiB at most.
+- CPU time stays at 18 to 22 seconds a minute. On 2026-12-22 it grew from 19 to 50. Then every kill
+  made the engine read or list all histories, the finished ones too. Since then, finished ones and
+  staging files each have a directory of their own.
 
 ## Limits
 
@@ -265,17 +245,14 @@ One run for each number, on main at 58a14cd; "after" is the change to the stagin
 
 | | acknowledged | there after the next start | lost |
 |---|---|---|---|
-| at most 2,048 processes | 952 | 952 | 0 |
-| at most 60 open files | 2,999 | 2,999 | 0 |
+| at most 2,048 processes | 1,136 | 1,136 | 0 |
+| at most 60 open files | 3,000 | 3,000 | 0 |
 | a disk of 1 MiB | 255 | 255 | 0 |
 
-- **Processes.** The other 2,048 starts raised `child_start_failed`, which doesn't name the cause.
-  124 of the acknowledged workflows were suspended with "crashed 3 times within a minute".
-  Since then, all three messages name the limit: that of `start:`, that of a suspended workflow, and
-  that of an activity that could not start.
+- **Processes.** The other 1,864 starts raised `{#processLimit, 2048}`. 179 of the acknowledged
+  workflows were suspended with "crashed 3 times within a minute", and the message names the limit.
   Erlang's own limit is about a million processes, and a waiting workflow needs two.
-- **Open files.** One start raised `suspended`. In all, 9 executions were suspended, with `emfile`
-  as the reason. Since then, workflows wait for a free file instead.
+- **Open files.** No start failed and no workflow was suspended: they wait for a free file.
   The section below says which limit to choose.
 - **Disk.** The other 2,745 starts raised `suspended`, with `enospc` as the reason.
 

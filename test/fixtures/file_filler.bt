@@ -14,8 +14,8 @@ typed Object subclass: FileFiller
   /// the caller, and are closed when it ends.
   ///
   ///   FileFiller fill
-  class fill -> List(Object) =>
-    files :: List(Object) := #()
+  class fill -> List(IoDevice | Pid) =>
+    files :: List(IoDevice | Pid) := #()
     full := false
     [full] whileFalse: [
       ((Erlang file) open: "/dev/null" with: #(#read, #raw)) match: [
@@ -31,7 +31,7 @@ typed Object subclass: FileFiller
   /// Close the files that `fill` answered.
   ///
   ///   FileFiller free: files
-  class free: files :: List(Object) -> Nil =>
+  class free: files :: List(IoDevice | Pid) -> Nil =>
     files do: [:file | (Erlang file) close: file]
     nil
 
