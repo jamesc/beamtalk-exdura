@@ -11,6 +11,8 @@
   in `runActivity:`. The activity runs on.
 - **`client signal:`** raises `{#notRunning, workflowId}` at once if the workflow has returned and only
   waits for its activities, or for its children to start.
+- **An activity that traps exits** no longer runs beside its next attempt if the supervisor of the
+  activities is killed at the moment it starts the activity.
 
 ## 0.3.0
 

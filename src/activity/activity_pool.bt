@@ -45,6 +45,9 @@ typed Server subclass: ActivityPool
   /// Make the table that holds the tokens of the running attempts that are
   /// asked to stop. Each attempt reads it at its heartbeats, so that they
   /// wait for no process.
+  ///
+  /// Every task also notes itself there when it starts (`ActivityTask`). `running`
+  /// has only those that the supervisor of the tasks has answered for.
   initialize -> Nil =>
     Ets new: self tableName type: #set
     nil
@@ -111,14 +114,17 @@ typed Server subclass: ActivityPool
   /// The engine would stop that supervisor next. But if it was killed itself, or is
   /// killed while it waits for a task, a task that traps exits would live on and run
   /// beside its next attempt. So the pool is there until then, and kills what is
-  /// left.
+  /// left. That may be a task that the supervisor started and died before it could
+  /// say so. The table has that one too.
   ///
   /// Nothing does this if the pool is killed too.
   terminate: _reason :: Object -> Nil =>
     Result tryDo: [(ActivityTaskSupervisor named: self.tasks) unwrap stop]
-    self.running values do: [:entry |
-      {_, _, task} := entry
-      self kill: task
+    (Ets named: self tableName) values do: [:entry :: Object |
+      entry match: [
+        task :: ActivityTask -> self kill: task;
+        _ -> nil
+      ]
     ]
     nil
 
@@ -142,9 +148,16 @@ typed Server subclass: ActivityPool
     ended :: Tuple | Nil := self.running at: monitor ifAbsent: [nil]
     ended ifNotNil: [:entry |
       {token, _, _} := entry
-      (Ets named: self tableName) removeKey: token
+      self forgetToken: token
     ]
     self.running := self.running removeKey: monitor
+    nil
+
+  // Remove the mark of an attempt that is asked to stop, and the note of its task.
+  forgetToken: token :: Reference -> Nil =>
+    table := Ets named: self tableName
+    table removeKey: token
+    table removeKey: (ActivityTask noteOf: token)
     nil
 
   /// Kill a task. This answers once its process is dead, unlike `Pid kill`.
@@ -218,6 +231,7 @@ typed Server subclass: ActivityPool
         // The call has no timeout. So if it failed because the supervisor went
         // down, that one is dead by now, and its name is gone.
         (ActivityTaskSupervisor named: self.tasks) isOk ifFalse: [e signal]
+        self forgetToken: job token
         (ProcessLimit isCauseOf: e) ifTrue: [^false]
         self reject: job because: e
       ] value
