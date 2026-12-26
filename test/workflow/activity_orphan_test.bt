@@ -86,6 +86,22 @@ typed TestCase subclass: ActivityOrphanTest
     self engine open
     self assert: (self engine await: "wf-1") result equals: #(2)
 
+  // The supervisor has started the attempt, and dies before it can tell the pool.
+  testNoAttemptOutlivesASupervisorKilledWhileItStartsIt -> Nil =>
+    self engine run: "wf-1" steps: #({#stay, "a"})
+    self awaitAttempt: 1
+    supervisor :: Pid := (Erlang erlang) whereis: #activityOrphanTestTasks
+    pool := (ActivityPool named: #activityOrphanTestPool) unwrap
+    owner := self engine processOf: "wf-1"
+    pool dispatch: (HangingDispatch on: self engine table owner: owner tasks: supervisor)!
+    self engine awaitActivity: "hung"
+    hung :: Pid := (Ets named: self engine table) at: #hung
+    supervisor kill
+    self awaitAttempt: 2
+    self deny: hung isAlive
+    self engine open
+    self assert: (self engine await: "wf-1") result equals: #(2)
+
   // The engine stops because of another part, and waits for the attempt to end.
   // If the tasks' supervisor is killed then, the pool must still be there.
   testNoAttemptOutlivesASupervisorKilledWhileTheEngineStops -> Nil =>
