@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **An activity that traps exits** no longer runs beside its next attempt if the supervisor of the
+  activities is killed at the moment it starts the activity.
+
 ## 0.3.0
 
 The engine is new. It starts with an empty store: it does not read data of 0.2.0, and nothing

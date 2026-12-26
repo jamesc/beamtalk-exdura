@@ -10,13 +10,16 @@
 /// report. The pool starts a task again that found no room on the node, and the
 /// timeouts of the attempt must not run from a start that failed.
 ///
+/// Before all that it notes itself in the table of the pool. So the pool can kill it
+/// even if the supervisor of the tasks dies before it answers that it has started it.
+///
 /// ## Examples
 /// ```beamtalk
 /// tasks startChild: #{#dispatch => aDispatch, #cancellations => #aTable}
 /// ```
 typed Actor subclass: ActivityTask
   state: dispatch :: ActivityDispatch
-  // The name of the pool's table of attempts that are asked to stop.
+  // The name of the pool's table of attempts that are asked to stop, and of tasks.
   state: cancellations :: Symbol
 
   /// An attempt is never restarted by a supervisor. Its execution process
@@ -25,7 +28,13 @@ typed Actor subclass: ActivityTask
   ///   ActivityTask supervisionPolicy   // => #temporary
   class supervisionPolicy -> RestartStrategy => #temporary
 
+  /// The key in the pool's table under which the task of an attempt notes itself.
+  ///
+  ///   ActivityTask noteOf: aDispatch token
+  class noteOf: token :: Reference -> Tuple => {#task, token}
+
   initialize -> Nil =>
+    (Ets named: self.cancellations) at: (self class noteOf: self.dispatch token) put: self
     self continueWith: #run
     owner := self.dispatch owner
     ownerPid := owner pid

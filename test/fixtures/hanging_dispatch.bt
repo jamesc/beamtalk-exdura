@@ -1,0 +1,49 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// An attempt whose start the supervisor of the tasks never answers. Its task
+/// suspends that supervisor while it starts, and runs on. So the attempt is at
+/// work, and the pool still waits to hear of it.
+///
+/// It runs `GateActivity stay:` with the key "hung", and notes its process in the
+/// table under `#hung`.
+///
+/// ## Examples
+/// ```beamtalk
+/// pool dispatch: (HangingDispatch on: #my_table owner: anExecution tasks: supervisorPid)!
+/// ```
+typed ActivityDispatch subclass: HangingDispatch
+  field: table :: Symbol
+  field: tasks :: Pid
+
+  /// An attempt for this execution, under this supervisor of the tasks.
+  ///
+  ///   HangingDispatch on: #my_table owner: anExecution tasks: supervisorPid
+  class on: table :: Symbol
+      owner: owner :: ExecutionProcess
+      tasks: tasks :: Pid -> HangingDispatch =>
+    self new: #{
+      #token => Reference new,
+      #owner => owner,
+      #activityClass => "GateActivity",
+      #selector => #stay:,
+      #args => #(table, "hung"),
+      #table => table,
+      #tasks => tasks
+    }
+
+  /// The execution. The task asks for it while the supervisor waits for its start;
+  /// the pool asks before that.
+  ///
+  ///   aDispatch owner
+  owner -> ExecutionProcess =>
+    tasks := self.tasks
+    me := (Erlang erlang) self
+    ((Erlang erlang) process_info: me with: #parent) match: [
+      {#parent, parent} when: [parent =:= tasks] -> [
+        (Ets named: self.table) at: #hung put: me
+        (Erlang erlang) suspend_process: tasks
+      ] value;
+      _ -> nil
+    ]
+    self.owner
