@@ -176,8 +176,8 @@ execution that has an activity waiting, and to the oldest one of that execution.
 that starts a thousand activities does not make the others wait for all of them. A workflow has no
 limit of its own.
 
-> **After 0.3.0:** taking turns. Until then the activity that has waited longest goes first,
-> whichever execution it belongs to. An execution has one activity in the queue at most.
+> **After 0.3.0:** several activities of one execution in the queue. Until then each has one there at
+> most, so the activity that has waited longest goes first.
 
 #### Several at once
 

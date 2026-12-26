@@ -1,0 +1,60 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The attempts that wait for a place in the pool. Their executions take turns, and
+/// each one's own attempts keep their order (SPEC.md §4.2). So a workflow that
+/// starts a thousand activities does not make the others wait for all of them.
+///
+/// ## Examples
+/// ```beamtalk
+/// // Two attempts of one execution, and then one of another.
+/// queue := TurnQueue new add: a1 |> add: a2 |> add: b1
+/// {job, rest} := queue next   // job is a1, and then come b1 and a2
+/// ```
+typed Value subclass: TurnQueue
+  // The attempts of each execution, by its process. None of the queues is empty.
+  field: byOwner :: Dictionary(Pid, Queue(ActivityDispatch)) = #{}
+  // The processes in the order of their turns, each once.
+  field: turns :: Queue(Pid) = Queue new
+
+  /// Whether no attempt waits.
+  ///
+  ///   TurnQueue new isEmpty   // => true
+  isEmpty -> Boolean => self.byOwner isEmpty
+
+  /// This queue with one more attempt. An execution that had none waiting gets its
+  /// turn after all the others.
+  ///
+  ///   queue add: aDispatch
+  add: job :: ActivityDispatch -> TurnQueue =>
+    owner := job owner pid
+    own := self.byOwner at: owner ifAbsent: [nil]
+    own isNil ifFalse: [^self withByOwner: (self.byOwner at: owner put: (own enqueue: job))]
+    self withByOwner: (self.byOwner at: owner put: (Queue new enqueue: job))
+      |> withTurns: (self.turns enqueue: owner)
+
+  /// The attempt whose turn it is, and this queue without it. The queue must not be
+  /// empty.
+  ///
+  ///   {job, rest} := queue next
+  next -> Tuple =>
+    {owner :: Pid, others :: Queue} := self.turns dequeue
+    {job, left :: Queue} := (self.byOwner at: owner) dequeue
+    rest := left isEmpty
+      ifTrue: [self withByOwner: (self.byOwner removeKey: owner) |> withTurns: others]
+      ifFalse: [
+        self withByOwner: (self.byOwner at: owner put: left) |> withTurns: (others enqueue: owner)
+      ]
+    {job, rest}
+
+  /// This queue without the attempts that have one of these tokens.
+  ///
+  ///   queue without: (Set withAll: #(aDispatch token))
+  without: tokens :: Set(Reference) -> TurnQueue =>
+    byOwner := #{}
+    self.byOwner keysAndValuesDo: [:owner :: Pid :own :: Queue(ActivityDispatch) |
+      left := own asList reject: [:job | tokens includes: job token]
+      left isEmpty ifFalse: [byOwner := byOwner at: owner put: (Queue withAll: left)]
+    ]
+    turns := self.turns asList select: [:owner | byOwner includesKey: owner]
+    self withByOwner: byOwner |> withTurns: (Queue withAll: turns)
