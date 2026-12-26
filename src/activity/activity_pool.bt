@@ -1,8 +1,8 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Admits activities, at most `limit` at once, and queues the rest in the
-/// order they came (SPEC.md §7).
+/// Admits activities, at most `limit` at once, and queues the rest. The executions
+/// take turns in that queue (`TurnQueue`, SPEC.md §4.2 and §7).
 ///
 /// It only starts tasks and hears that they ended. It waits for none, except for
 /// one that it kills to be dead (`withdraw:`, `killOrphans`). An outcome goes from
@@ -24,7 +24,7 @@ typed Server subclass: ActivityPool
   state: tasks :: Symbol
   // The running tasks, each `{token, owner, task}`, by monitor.
   state: running :: Dictionary(Reference, Tuple) = #{}
-  state: waiting :: Queue(ActivityDispatch) = Queue new
+  state: waiting :: TurnQueue = TurnQueue new
   // Those that have a place, and could not start for lack of room on the node.
   state: delayed :: List(ActivityDispatch) = #()
   // The delay before the next try, and its timer if one runs.
@@ -56,7 +56,7 @@ typed Server subclass: ActivityPool
   ///
   ///   pool dispatch: aDispatch!
   dispatch: job :: ActivityDispatch -> Nil =>
-    self.waiting := self.waiting enqueue: job
+    self.waiting := self.waiting add: job
     self admit
 
   /// Ask a running attempt to stop. Its next heartbeat raises a
@@ -78,7 +78,7 @@ typed Server subclass: ActivityPool
   ///
   ///   pool withdraw: aDispatch token
   withdraw: token :: Reference -> Nil =>
-    self.waiting := Queue withAll: (self.waiting asList reject: [:job | job token =:= token])
+    self.waiting := self.waiting without: (Set withAll: #(token))
     self.delayed := self.delayed reject: [:job | job token =:= token]
     self.delayed isEmpty ifTrue: [self stopTimer]
     self.running values do: [:entry |
@@ -160,7 +160,7 @@ typed Server subclass: ActivityPool
 
   admit -> Nil =>
     [self hasPlace and: [self.waiting isEmpty not]] whileTrue: [
-      {job, rest} := self.waiting dequeue
+      {job :: ActivityDispatch, rest :: TurnQueue} := self.waiting next
       self.waiting := rest
       // If there is no room for the others, there is none for this one.
       (self.delayed isEmpty and: [self start: job]) ifFalse: [self delay: job]

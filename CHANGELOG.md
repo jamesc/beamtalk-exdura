@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Workflows take turns** when activities wait for a free place.
 - **An activity that traps exits** no longer runs beside its next attempt if the supervisor of the
   activities is killed at the moment it starts the activity.
 
