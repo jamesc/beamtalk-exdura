@@ -110,7 +110,7 @@ waiting() {
 }
 
 recovery() {
-  header "Recovery after kill -9" "unfinished" "listed after ms" "first goes on ms" \
+  header "Recovery after kill -9" "unfinished" "answers after ms" "first goes on ms" \
     "last goes on ms" "all done ms" "steps lost" "steps repeated"
   local count until
   for count in $unfinished; do
