@@ -200,12 +200,21 @@ answer an `ActivityHandle` without waiting. The options are those of `runActivit
   same with a deadline, under the rules of §4.5. The activity runs on when the deadline passes.
 - `ctx runActivity:…` is `startActivity:…` followed at once by `result`. It writes the same events.
 - Each activity has its own attempts, retries, timeouts and heartbeats.
-- A handle belongs to the body that got it. It must not be put in a history.
+- A handle belongs to the body that got it. It must not be put in a history. If this run has not
+  started the activity, `result` raises an `Error`, "This run has not started an activity", with the
+  command id, because no outcome could ever come. It records nothing.
 
 An activity is **open** from its `ActivityScheduled` until its final outcome is recorded, or until
-it is stopped and its attempt has ended. A final failure is raised only by `result`. It does not touch the other open
-activities: they go on, and the body can still ask for their results. If the body lets the error
-out, it ends, and they are stopped.
+it is stopped and its attempt has ended. A final failure is raised only by `result`. It does not
+touch the other open activities: they go on, and the body can still ask for their results. If the
+body lets the error out, it ends, and they are stopped.
+
+Any other error that a step raises touches no activity either, such as a `WaitTimeoutError`, or the
+error of a signal handler (§7) that reaches the body in `result` or `runActivity:`. A body that
+catches it cannot stop the activity yet: there is no message for that. The activity runs on, and the
+run waits for it. What bounds it is its own `#startToCloseTimeout` and `#maximumAttempts`. Only a
+cancel request (§4.8), a body that fails, the close of the parent (§4.7) and a suspension (§6.3) stop
+an activity. In 0.3.0 the error of a signal handler stops the activity that `runActivity:` waits for.
 
 **A run closes only once none of its activities is open.** What happens to those that are open when
 the body ends depends on how it ends. The same holds for the activities that a cleanup started
@@ -214,7 +223,7 @@ after a cancel request; the request itself has stopped the earlier ones (§4.8).
 | The body | Its open activities |
 |---|---|
 | returns, or answers `continueAsNew:` | run on to their final outcome, with their retries. The run closes after the last one. |
-| fails | are stopped, and have no outcome |
+| fails | are stopped. One that was asked to stop may still record an outcome, so that the history shows what it did. The others have none. |
 
 Stopping kills an attempt at once, or asks it to stop if it has a `#heartbeatTimeout`, as in §4.8.
 The run closes only when the attempts that were asked to stop have ended, so no outcome comes after
@@ -240,7 +249,8 @@ Each raises an `ActivityContextError` in any process but the one that runs the a
 counts as timed out. The last details are recorded (`ActivityHeartbeat`), so they survive a
 restart. An `ActivityHeartbeat` is not a step, and a replay reads only its details. If the
 workflow was cancelled, the next heartbeat raises `CancellationError` in the activity, and the
-step raises only once every activity that was stopped has ended (§4.8).
+step raises only once every activity that was stopped has ended (§4.8). The same error comes if the
+body has failed (§4.2). Its message, "The activity was asked to stop", holds for both.
 
 Every heartbeat resets the timeout, but not every one is written to the history. One without
 details never is. While an attempt runs, `ActivityHeartbeat` is recorded at most once every 5
@@ -290,7 +300,11 @@ Rules:
    until the run closes.
 3. A signal sent before the body waits is not lost: it is delivered at the body's next step.
 4. A signal for an execution that is closed or suspended raises `{#notRunning, workflowId}` to
-   the sender.
+   the sender. So does one for a run whose body has ended, while it waits for its activities (§4.2)
+   or for its children to begin (§4.7), because nothing can take the signal any more. If a
+   continue-as-new follows, the signal is for the next run: the sender waits until that has recorded
+   it. If a cancel request or the close of the parent then ends the execution instead, the sender
+   gets the error at once. (**After 0.3.0:** until then the sender always waits for the close.)
 5. `signal:` answers as soon as `SignalReceived` is appended, which is when the signal
    arrives. A body that computes for a long time between steps does not hold the sender.
 
@@ -377,8 +391,8 @@ its class cannot be found, has begun and holds up nothing. The parent waits for 
 own children's first events, never for their work.
 
 Until then the execution is `#running`. It answers queries, and a cancel request is recorded, or
-a close of its own parent acted on, and can still change how the run closes. The body has ended,
-so signals wait: the next run gets them, or their senders the error of §4.5 rule 4. If a child's
+a close of its own parent acted on, and can still change how the run closes. The body has ended, so
+§4.5 rule 4 holds for signals. If a child's
 first event cannot be stored, for example because the disk is full, nothing is closed. The parent
 is suspended with that reason (§6.3), and `resume:` goes on from there.
 
@@ -1215,7 +1229,7 @@ Errors that cross the client API are structured errors, never `nil`. The `reason
 | `{#processLimit, limit}` | by `start:`, when the node has as many processes as it may have (`limit`, set by `erl +P`), so the execution's process could not start. Nothing was recorded, and the id is free |
 | `{#fileLimit, limit}` | by `start:`, when the node could open no file for 30 seconds, because it has as many open as it may have (`limit`, set by `ulimit -n`), or the system has (§9). Nothing was recorded, and the id is free |
 | `{#unknownExecution, workflowId}` | by any request for an id that has no execution |
-| `{#notRunning, workflowId}` | by `signal:` and `cancel:` on a closed execution, and by `signal:` and `query:` on a suspended one. The request did nothing |
+| `{#notRunning, workflowId}` | by `signal:` and `cancel:` on a closed execution, by `signal:` and `query:` on a suspended one, and by `signal:` once the body has ended and no next run follows (§4.5). The request did nothing |
 | `{#notSuspended, workflowId}` | by `resume:` on an execution that is running or closed |
 | `{#invalidWorkflowId, id}` | by `start:`, for an id outside the allowed set (§4.7), and by `list:`, for an `#after` that is neither such an id nor that of a child |
 | `{#invalidLimit, limit}` | by `list:`, for a `#limit` that is not an integer of 1 or more |
@@ -1249,6 +1263,8 @@ Named so that nothing here is assumed to exist.
 - **`Saga` helper.** Built and removed as unused. Compensation is written with `on:do:`.
 - **`ExduraTestEnv`** and activity mocking. Tests run real workflows against a temporary
   data directory.
+- **Stopping one activity** (`handle cancel`), and **waiting for the first of several**
+  (`ctx firstOf:`). They belong together: whoever takes the first result wants to stop the others.
 - **`ActivityError`, `WorkflowError`, `NonRetryableError` classes.** Failures are `Error`
   with the reason in the message; `#nonRetryableErrors` matches class names.
 - **Workflow execution and run timeouts**, `WorkflowTimedOut`, the `timed_out` status.
@@ -1332,6 +1348,9 @@ of the document states it. They are listed here with the alternative that was tu
     them. Turned down: stopping them, because one that nobody asks for would then be cut off or not,
     depending on timing, and the history would not say that. And closing beside them, because an
     activity must not outlive its run.
+19. **A signal after the body has ended** (§4.5). It is refused at once, unless a next run follows.
+    Comes after 0.3.0. Turned down: letting the sender wait for the close, because an open activity
+    can take hours, and the answer is known already.
 
 Still open, not decided by this document:
 
