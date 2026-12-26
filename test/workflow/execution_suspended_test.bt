@@ -270,7 +270,7 @@ typed TestCase subclass: ExecutionSuspendedTest
     self assert: (self reasonOf: [self engine core cancel: "wf-1"]) equals: {#notRunning, "wf-1"}
     self assert: (self record: "wf-1") status equals: #completed
     self assert: (self record: "wf-1") result equals: 7
-    self assert: (ScratchStore framesAt: (self path: "wf-1.etf")) equals: frames
+    self assert: ((ScratchStore filesOf: self store) at: "wf-1.etf") equals: frames
 
   // === Cancelling with a history that cannot be read ===
   testCancelMarksAnExecutionWhoseHistoryIsDamaged -> Nil =>
@@ -293,11 +293,12 @@ typed TestCase subclass: ExecutionSuspendedTest
     self
       assert: (self store recordFor: "wf-1")
       equals: record
-    self
-      assert: (ScratchStore framesAt: (self path: "wf-1.etf"))
-      equals: damaged
+    // Its files move to `closed/` meanwhile.
+    self engine awaitMoved: "wf-1"
+    moved := self store closed pathFor: "wf-1" status: #cancelled ending: ".etf"
+    self assert: (ScratchStore framesAt: moved) equals: damaged
     // It stays closed, even if the history can be read again.
-    self put: whole for: "wf-1"
+    (File writeBinary: moved contents: whole) unwrap
     self engine restart
     self assert: (self record: "wf-1") equals: record
     self assert: (self engine attemptsOf: "a") equals: 0
