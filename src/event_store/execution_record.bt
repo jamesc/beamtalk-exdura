@@ -3,16 +3,23 @@
 
 /// The states an execution can be in (SPEC.md §5.3). `#running` is the only
 /// open one.
-type ExecutionStatus = #running | #completed | #failed | #cancelled
+type ExecutionStatus = #running | #completed | #failed | #cancelled | #terminated
+
+/// How a run ended, as far as its children must know (SPEC.md §4.7). `#ended` is
+/// any other end, a continue-as-new too.
+type RunEnd = #cancelled | #terminated | #ended
 
 /// The record of one execution: a view of its history, held in memory only
 /// (SPEC.md §5.3).
 ///
 /// It is always built from the history, never stored beside it. The one
-/// record on disk is the write-once `.cancelled` marker, for an execution
-/// whose history cannot be appended to; see `HistoryStore markCancelled:`.
+/// record on disk is the write-once `.cancelled` or `.terminated` marker, for an
+/// execution whose history cannot be appended to; see `HistoryStore markCancelled:`.
 /// Its fields may be nil where the damaged history could not be read, which
 /// is why `workflowType`, `args`, `runToken` and `startedAt` are nilable.
+///
+/// `error` is why a `#failed` execution failed, or the reason that was given for a
+/// `#terminated` one.
 ///
 /// `suspended` is the reason the execution is suspended (§6.3), or nil. No
 /// history says it, so the engine sets it. The same holds for `delayed`: why
@@ -125,7 +132,7 @@ typed Value subclass: ExecutionRecord
     args :: List := closing payload at: #args
     self withArgs: args |> startOfRun
 
-  /// The fields as a plain dictionary, the form a `.cancelled` marker holds.
+  /// The fields as a plain dictionary, the form a marker holds.
   /// It lists every field but `suspended` and `delayed`, which a closed
   /// execution does not have.
   ///
@@ -161,8 +168,28 @@ typed Value subclass: ExecutionRecord
           |> withError: (payload at: #error ifAbsent: [nil])
           |> withClosedAt: event timestamp;
       #WorkflowCancelled -> self withStatus: #cancelled |> withClosedAt: event timestamp;
+      #WorkflowTerminated ->
+        self withStatus: #terminated
+          |> withError: (payload at: #reason ifAbsent: [nil])
+          |> withClosedAt: event timestamp;
       _ -> self
     ]
+
+  /// How the run ended, for its children. Only ask once it has.
+  ///
+  ///   record runEnd   // => #ended
+  runEnd -> RunEnd =>
+    self.status match: [
+      #cancelled -> #cancelled;
+      #terminated -> #terminated;
+      _ -> #ended
+    ]
+
+  /// The reason that a `#terminated` execution was given. A marker that cannot be
+  /// read has lost it.
+  ///
+  ///   record terminationReason   // => "stuck"
+  terminationReason -> String => self.error ifNil: ["the reason is lost"]
 
   /// True unless the execution is `#running`.
   ///

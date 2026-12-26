@@ -8,7 +8,8 @@
 /// - Each history explains its result (`HistoryAudit`).
 /// - A signal that was acknowledged is in the history once, and in order. One
 ///   whose outcome is unknown is there at most once, and any other never.
-/// - An execution whose cancel request was acknowledged ends cancelled.
+/// - An execution whose cancel request was acknowledged ends cancelled, or
+///   terminated. One whose terminate was acknowledged ends terminated.
 /// - No run of an activity begins after its execution has closed, or while an
 ///   earlier run of it is at work.
 /// - Every child that a history says was started has a history of its own.
@@ -172,6 +173,7 @@ typed Value subclass: ProgramRun
     what match: [
       {#signal, n :: Integer, name :: String} -> self signal: (self idAt: n) name: name;
       {#cancel, n :: Integer} -> self cancel: (self idAt: n);
+      {#terminate, n :: Integer} -> self terminate: (self idAt: n);
       {#query, n :: Integer} -> self query: (self idAt: n);
       {#kill, n :: Integer} -> self killProcessOf: (self idAt: n);
       {#stale, n :: Integer} -> self staleWriteTo: (self idAt: n) after: ms;
@@ -256,7 +258,9 @@ typed Value subclass: ProgramRun
   /// Whether an execution is closed, or suspended for a request that this stops.
   isStill: id :: String kind: kind :: Symbol -> Boolean =>
     (Result tryDo: [self core getExecution: id]) match: [
-      Result ok: record -> record isClosed or: [kind =/= #cancel and: [record suspended notNil]];
+      Result ok: record ->
+        record isClosed
+          or: [(#(#cancel, #terminate) includes: kind) not and: [record suspended notNil]];
       // The engine died since.
       Result error: _ -> self has: #engineFault
     ]
@@ -298,6 +302,10 @@ typed Value subclass: ProgramRun
 
   cancel: id :: String -> Boolean =>
     self log: #cancel to: id payload: nil request: [self core cancel: id]
+    true
+
+  terminate: id :: String -> Boolean =>
+    self log: #terminate to: id payload: nil request: [self core terminate: id reason: "stuck"]
     true
 
   query: id :: String -> Boolean =>
@@ -584,8 +592,11 @@ typed Value subclass: ProgramRun
           (found includes: payload)
             ifTrue: [self wrong: "Signal {payload} to {id} is recorded, but it raised {reason}"];
         {#cancel, _, _, {#ok, _}} ->
-          record status =:= #cancelled
+          (#(#cancelled, #terminated) includes: record status)
             ifFalse: [self wrong: "{id} was cancelled, but it is {record status}"];
+        {#terminate, _, _, {#ok, _}} ->
+          record status =:= #terminated
+            ifFalse: [self wrong: "{id} was terminated, but it is {record status}"];
         _ -> nil
       ]
     ]
@@ -600,12 +611,13 @@ typed Value subclass: ProgramRun
 
   audit: record :: ExecutionRecord of: events :: List(ExduraEvent) -> Symbol =>
     id := record workflowId
-    (self store isMarkedCancelled: id) ifTrue: [self wrong: "{id} has a marker"]
+    (self store isMarked: id) ifTrue: [self wrong: "{id} has a marker"]
     closing := events last
     status := closing eventType match: [
       #WorkflowCompleted -> #completed;
       #WorkflowFailed -> #failed;
       #WorkflowCancelled -> #cancelled;
+      #WorkflowTerminated -> #terminated;
       _ -> #none
     ]
     (record status =:= status and: [record result =:= (closing payload at: #result ifAbsent: [nil])]

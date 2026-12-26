@@ -36,8 +36,10 @@ typed Value subclass: ExduraEvent
   ///
   ///   (ExduraEvent new: #{#eventType => #WorkflowCompleted}) isClosing   // => true
   isClosing -> Boolean =>
-    #(#WorkflowCompleted, #WorkflowFailed, #WorkflowCancelled, #WorkflowContinuedAsNew)
-      includes: self.eventType
+    #(
+      #WorkflowCompleted, #WorkflowFailed, #WorkflowCancelled, #WorkflowTerminated,
+      #WorkflowContinuedAsNew
+    ) includes: self.eventType
 
   /// Display as ExduraEvent(1: WorkflowStarted)
   printString -> String => "ExduraEvent({self eventId}: {self eventType})"

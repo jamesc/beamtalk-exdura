@@ -47,5 +47,5 @@ typed TestCase subclass: LateMarkerTest
       OS run: "mv {path}.whole {path} && rm -r {marker}.hold"
     ] ensure: [(Erlang sys) resume: #file_server_2]
     self assert: (self engine await: "wf-1") status equals: #cancelled
-    self assert: ((ScratchCore storeOf: self engine name) isMarkedCancelled: "wf-1")
+    self assert: ((ScratchCore storeOf: self engine name) isMarked: "wf-1")
     self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted)

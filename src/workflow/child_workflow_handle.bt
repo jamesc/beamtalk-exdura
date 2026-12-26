@@ -16,8 +16,8 @@ typed Value subclass: ChildWorkflowHandle
   field: ctx :: WorkflowContext
 
   /// Wait until the child closes, and answer its result. Raises an `Error`
-  /// with the reason if it failed or was cancelled. A second call answers
-  /// the same. A child that is suspended has not closed.
+  /// with the reason if it failed, or was cancelled or terminated. A second call
+  /// answers the same. A child that is suspended has not closed.
   ///
   ///   handle result
   result -> Dynamic => self result: #infinity

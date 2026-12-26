@@ -23,7 +23,7 @@
 ///
 /// The files, for a workflow id `<id>`:
 ///
-/// - `FORMAT`: `exdura-4`, written before any event file.
+/// - `FORMAT`: `exdura-5`, written before any event file.
 /// - `events/<id>.etf`: the history of the current run: the header of
 ///   `FileIdentity`, and then `EventFrame`s.
 /// - `events/staging/<id>.etf.<n>.new`: a new file for the history, until it is
@@ -36,7 +36,9 @@
 /// - `events/<id>.cancelled`: the record of an execution that was cancelled
 ///   although its history could not be appended to (§6.3). It is written
 ///   through `events/staging/<id>.cancelled.<n>.new`.
-/// - `closed/`: the same three files of the executions that have closed, once
+/// - `events/<id>.terminated`: the same for one that was terminated. It wins over
+///   a `.cancelled`.
+/// - `closed/`: the same files of the executions that have closed, once
 ///   `moveClosed:status:` has moved them (see `ClosedFolder`).
 ///
 /// What only reads finds a file in either place. It looks into `events/` first.
@@ -59,8 +61,8 @@ typed Value subclass: HistoryStore
 
   /// The value that a data directory has in its `FORMAT` file.
   ///
-  ///   HistoryStore format   // => "exdura-4"
-  class format -> String => "exdura-4"
+  ///   HistoryStore format   // => "exdura-5"
+  class format -> String => "exdura-5"
 
   /// Open a data directory, creating it if it is new.
   ///
@@ -301,12 +303,12 @@ typed Value subclass: HistoryStore
       _ -> true
     ]
 
-  /// Whether an id has an execution on disk: a history or a `.cancelled`
-  /// marker (SPEC.md §4.7). Changes no file.
+  /// Whether an id has an execution on disk: a history or a marker
+  /// (SPEC.md §4.7). Changes no file.
   ///
   ///   store hasExecution: "wf-1"   // => true
   hasExecution: workflowId :: String -> Boolean =>
-    (self isMarkedCancelled: workflowId) or: [self hasHistory: workflowId]
+    (self isMarked: workflowId) or: [self hasHistory: workflowId]
 
   /// Answer `workflowId` if a caller may start an execution with it. Raises
   /// an `EventStoreError` if the id is not allowed, or if it equals the id of
@@ -340,12 +342,12 @@ typed Value subclass: HistoryStore
   closedIdOf: workflowId :: String -> String | Nil =>
     (self closed statusOf: workflowId) isNil ifTrue: [^nil]
     id := (self partialRecordFor: workflowId) workflowId
-    // One that was cancelled before its first event has only the marker.
-    (id =:= workflowId and: [self isMarkedCancelled: workflowId])
+    // One that was closed before its first event has only the marker.
+    (id =:= workflowId and: [self isMarked: workflowId])
       ifTrue: [(self readMarker: workflowId) workflowId]
       ifFalse: [id]
 
-  /// The ids that have a history file or a `.cancelled` marker in `events/`,
+  /// The ids that have a history file or a marker in `events/`,
   /// sorted. Closed executions that have moved to `closed/` are not among them. A
   /// listed history file may hold no complete frame; see `hasHistory:`. A
   /// file whose name is not a workflow id is not the engine's, and is left
@@ -355,7 +357,7 @@ typed Value subclass: HistoryStore
   workflowIds -> List(String) =>
     ids := #()
     (DurableFile namesIn: self eventsDir) do: [:name |
-      #(".etf", ".cancelled") do: [:suffix |
+      (self markerEndings add: ".etf") do: [:suffix |
         (name endsWith: suffix) ifTrue: [ids := ids addFirst: (name take: name size - suffix size)]
       ]
     ]
@@ -427,7 +429,7 @@ typed Value subclass: HistoryStore
   deleteLeftoversOf: workflowId :: String -> List(String) =>
     DurableFile settle
     id := workflowId replaceAll: "." with: "\\."
-    pattern := "\\A{id}\\.(etf|etf\\.torn|cancelled)\\.[0-9]+\\.new\\z"
+    pattern := "\\A{id}\\.(etf|etf\\.torn|cancelled|terminated)\\.[0-9]+\\.new\\z"
     self
       deleteAll: ((DurableFile namesIn: self stagingDir)
         select: [:name | name matchesRegex: pattern]
@@ -436,14 +438,14 @@ typed Value subclass: HistoryStore
 
   /// Delete a history file that holds no part of a frame, as `takeOver:` leaves it when
   /// the first append of an execution was cut short. Answers whether it did.
-  /// A file with a `.cancelled` marker is kept, and so is one with any part of a
+  /// A file with a marker is kept, and so is one with any part of a
   /// frame in it.
   ///
   ///   store deleteEmpty: "wf-1"   // => false
   deleteEmpty: workflowId :: String -> Boolean =>
     path := self historyPath: workflowId
     ((DurableFile sizeOf: path) isNil or: [(self isBlank: workflowId) not]) ifTrue: [^false]
-    (self isMarkedCancelled: workflowId) ifTrue: [^false]
+    (self isMarked: workflowId) ifTrue: [^false]
     DurableFile delete: path
     true
 
@@ -461,8 +463,9 @@ typed Value subclass: HistoryStore
   deleteLeftovers -> List(String) =>
     DurableFile settle
     leftovers := (DurableFile namesIn: self stagingDir) select: [:name |
-      (name endsWith: ".new")
-        and: [(name includesSubstring: ".etf.") or: [name includesSubstring: ".cancelled."]]
+      (name endsWith: ".new") and: [
+        (self markerEndings add: ".etf") anySatisfy: [:ending | name includesSubstring: "{ending}."]
+      ]
     ]
     moved := (DurableFile namesIn: self eventsDir) select: [:name |
       (name endsWith: ".etf.torn")
@@ -491,7 +494,7 @@ typed Value subclass: HistoryStore
   /// Make an execution ready to go on after the node stopped, and answer its
   /// record, or nil if the id has none (SPEC.md §6.2).
   ///
-  /// One with a `.cancelled` marker is closed, and its history is left as it
+  /// One with a marker is closed, and its history is left as it
   /// is. Otherwise a torn tail is cut from the history, which is deleted if
   /// nothing is left of it. If it ends in `WorkflowContinuedAsNew`, it is
   /// replaced by that of the next run. A history that is open is only read: the
@@ -500,7 +503,7 @@ typed Value subclass: HistoryStore
   ///
   ///   (store recover: "wf-1") status   // => #running
   recover: workflowId :: String -> ExecutionRecord | Nil =>
-    (self isMarkedCancelled: workflowId) ifTrue: [^self readMarker: workflowId]
+    (self isMarked: workflowId) ifTrue: [^self readMarker: workflowId]
     scan := self scan: workflowId
     events := scan ending =:= #torn ifTrue: [self takeOver: workflowId] ifFalse: [scan events]
     events isEmpty ifTrue: [
@@ -526,7 +529,7 @@ typed Value subclass: HistoryStore
 
   /// Move the files of an execution that closed with `status` from `events/` to
   /// `closed/` (SPEC.md §9), and answer the status under which they are there. One
-  /// with a `.cancelled` marker is `#cancelled`, whatever `status` says.
+  /// with a marker has the status that this gives, whatever `status` says.
   ///
   /// Only call it when the closing event or the marker is on stable storage and
   /// the execution has no process. If it is cut short, everything is still in
@@ -538,10 +541,9 @@ typed Value subclass: HistoryStore
   moveClosed: workflowId :: String status: status :: ExecutionStatus -> ExecutionStatus =>
     DurableFile settle
     base := "{self eventsDir}/{WorkflowId requireAnyId: workflowId}"
-    present := #(".etf.torn", ".etf", ".cancelled")
+    present := #(".etf.torn", ".etf") ++ self markerEndings
       select: [:ending | (DurableFile sizeOf: "{base}{ending}") notNil]
-    isMarked := present includes: ".cancelled"
-    place := isMarked ifTrue: [#cancelled] ifFalse: [status]
+    place := (self markedStatusOf: workflowId) ifNil: [status]
     present isEmpty ifTrue: [^(self closed statusOf: workflowId) ifNil: [status]]
     present do: [:ending |
       self link: "{base}{ending}" to: (self closed pathFor: workflowId status: place ending: ending)
@@ -550,7 +552,7 @@ typed Value subclass: HistoryStore
     self syncFolder: (self closed folderFor: workflowId status: place)
     present do: [:ending |
       // A history that came back without its marker would look open.
-      ending =:= ".cancelled" ifTrue: [self syncFolder: self eventsDir]
+      (self markerEndings includes: ending) ifTrue: [self syncFolder: self eventsDir]
       self remove: "{base}{ending}"
     ]
     place
@@ -607,14 +609,14 @@ typed Value subclass: HistoryStore
 
   // === Records ===
 
-  /// Build an execution's record from disk: from its `.cancelled` marker if
+  /// Build an execution's record from disk: from its marker if
   /// it has one, whatever its history holds, otherwise from its history.
   /// Answers nil if it has neither, and raises an `EventStoreError` if the
   /// history is damaged.
   ///
   ///   (store recordFor: "wf-1") status   // => #completed
   recordFor: workflowId :: String -> ExecutionRecord | Nil =>
-    (self isMarkedCancelled: workflowId) ifTrue: [^self readMarker: workflowId]
+    (self isMarked: workflowId) ifTrue: [^self readMarker: workflowId]
     events := self read: workflowId
     events isEmpty ifTrue: [^nil]
     ExecutionRecord fromHistory: (self spellingOf: workflowId in: events) events: events
@@ -657,24 +659,47 @@ typed Value subclass: HistoryStore
   ///
   ///   (store markCancelled: record) status   // => #cancelled
   markCancelled: record :: ExecutionRecord -> ExecutionRecord =>
+    self mark: (record withStatus: #cancelled)
+
+  /// Like `markCancelled:`, for an execution that is terminated. The marker is
+  /// `<id>.terminated`, and its record has `reason` as its `error`.
+  ///
+  ///   (store markTerminated: record reason: "stuck") status   // => #terminated
+  markTerminated: record :: ExecutionRecord reason: reason :: String -> ExecutionRecord =>
+    self mark: (record withStatus: #terminated |> withError: reason)
+
+  /// Whether an execution has a marker, `.cancelled` or `.terminated`.
+  ///
+  ///   store isMarked: "wf-1"   // => false
+  isMarked: workflowId :: String -> Boolean =>
+    (self markedStatusOf: workflowId) notNil
+
+  /// The status that the marker of an execution gives it, or nil if it has none.
+  /// `#terminated` wins if there are two, which only a late write can cause.
+  ///
+  ///   store markedStatusOf: "wf-1"   // => #cancelled
+  markedStatusOf: workflowId :: String -> ExecutionStatus | Nil =>
+    ClosedFolder markedStatuses
+      detect: [:status |
+        (DurableFile sizeOf: (self markerPath: workflowId status: status)) notNil
+          or: [(self closed pathOf: workflowId ending: (ClosedFolder markerEnding: status)) notNil]
+      ]
+      ifNone: [nil]
+
+  // --- Private ---
+
+  /// Write the marker that says the status of this record.
+  mark: record :: ExecutionRecord -> ExecutionRecord =>
     workflowId := record workflowId
-    (self isMarkedCancelled: workflowId) ifTrue: [^self readMarker: workflowId]
-    closed := record withStatus: #cancelled |> withSuspended: nil |> withClosedAt: Time nowMs
-    path := self markerPath: workflowId
+    (self isMarked: workflowId) ifTrue: [^self readMarker: workflowId]
+    closed := record withSuspended: nil |> withClosedAt: Time nowMs
+    path := self markerPath: workflowId status: record status
     DurableFile
       replace: path
       contents: (EventFrame encodeTerm: closed asMarker)
       staging: (self stagingFor: path)
     closed
 
-  /// Whether an execution has a `.cancelled` marker.
-  ///
-  ///   store isMarkedCancelled: "wf-1"   // => false
-  isMarkedCancelled: workflowId :: String -> Boolean =>
-    (DurableFile sizeOf: (self markerPath: workflowId)) notNil
-      or: [(self closed pathOf: workflowId ending: ".cancelled") notNil]
-
-  // --- Private ---
   eventsDir -> String => "{self.dataDir}/events"
 
   stagingDir -> String => "{self eventsDir}/staging"
@@ -697,8 +722,12 @@ typed Value subclass: HistoryStore
   historyPath: workflowId :: String -> String =>
     "{self eventsDir}/{WorkflowId requireAnyId: workflowId}.etf"
 
-  markerPath: workflowId :: String -> String =>
-    "{self eventsDir}/{WorkflowId requireAnyId: workflowId}.cancelled"
+  markerPath: workflowId :: String status: status :: ExecutionStatus -> String =>
+    "{self eventsDir}/{WorkflowId requireAnyId: workflowId}{ClosedFolder markerEnding: status}"
+
+  /// The endings of the two markers.
+  markerEndings -> List(String) =>
+    ClosedFolder markedStatuses collect: [:status | ClosedFolder markerEnding: status]
 
   /// The file that is renamed over `path`, another one each time.
   stagingFor: path :: String -> String =>
@@ -735,11 +764,14 @@ typed Value subclass: HistoryStore
     ]
     scan
 
-  /// A marker that cannot be read still closes its execution, so it answers
-  /// a record that knows only the id.
+  /// The record in the marker of an execution, which has one. A marker that cannot
+  /// be read still closes its execution, so it answers a record that knows only the
+  /// id and the status.
   readMarker: workflowId :: String -> ExecutionRecord =>
-    path := self markerPath: workflowId
-    bytes := (Result tryDo: [self contentsOf: workflowId ending: ".cancelled"]) valueOr: nil
+    status := (self markedStatusOf: workflowId) ifNil: [#cancelled]
+    path := self markerPath: workflowId status: status
+    ending := ClosedFolder markerEnding: status
+    bytes := (Result tryDo: [self contentsOf: workflowId ending: ending]) valueOr: nil
     decoded := EventFrame frameIn: (bytes ifNil: [Binary empty]) at: 0
     fields := decoded match: [
       {#frame, stored :: Dictionary, _} -> stored;
@@ -748,9 +780,9 @@ typed Value subclass: HistoryStore
     fields match: [
       nil -> [
         Logger
-          warning: "exdura: cannot read {path}; {workflowId} is cancelled, but its record is lost"
+          warning: "exdura: cannot read {path}; {workflowId} is {status asString}, but its record is lost"
           metadata: #{#workflowId => workflowId}
-        ExecutionRecord new: #{#workflowId => workflowId, #status => #cancelled}
+        ExecutionRecord new: #{#workflowId => workflowId, #status => status}
       ] value;
       stored -> ExecutionRecord fromMarker: stored
     ]

@@ -36,8 +36,8 @@ typed TestCase subclass: ClosedHistoriesTest
   testANewDirectoryHasAllFolders -> Nil =>
     self
       assert: (File listDirectory: "{self.dir}/closed") unwrap sort
-      equals: #("cancelled", "completed", "failed")
-    #("cancelled", "completed", "failed") do: [:status |
+      equals: #("cancelled", "completed", "failed", "terminated")
+    #("cancelled", "completed", "failed", "terminated") do: [:status |
       names := (File listDirectory: "{self.dir}/closed/{status}") unwrap sort
       self assert: names size equals: 256
       self assert: names first equals: "00"
@@ -79,7 +79,8 @@ typed TestCase subclass: ClosedHistoriesTest
     closings := #(
       {#WorkflowCompleted, #{#result => 1}, #completed},
       {#WorkflowFailed, #{#error => "boom"}, #failed},
-      {#WorkflowCancelled, #{}, #cancelled}
+      {#WorkflowCancelled, #{}, #cancelled},
+      {#WorkflowTerminated, #{#reason => "stuck"}, #terminated}
     )
     closings do: [:each |
       {closing :: Symbol, payload :: Dictionary, status :: ExecutionStatus} := each
@@ -104,27 +105,42 @@ typed TestCase subclass: ClosedHistoriesTest
     ]
     self assert: self.store workflowIds isEmpty
 
+  /// Write the marker for one of the two statuses.
+  mark: record :: ExecutionRecord as: status :: Symbol -> ExecutionRecord =>
+    status =:= #cancelled
+      ifTrue: [self.store markCancelled: record]
+      ifFalse: [self.store markTerminated: record reason: "stuck"]
+
   testAMarkerMovesWithItsHistoryAndDecidesTheFolder -> Nil =>
-    self complete: "Order-1"
-    marked := self.store markCancelled: (self.store partialRecordFor: "Order-1")
-    self assert: (self.store moveClosed: "Order-1" status: #completed) equals: #cancelled
-    self assert: self inEvents isEmpty
-    #(".etf", ".cancelled") do: [:ending |
-      self assert: (File exists: (self closedPath: "Order-1" status: #cancelled ending: ending))
+    #(#cancelled, #terminated) do: [:status |
+      id := "Order-{status asString}"
+      self complete: id
+      marked := self mark: (self.store partialRecordFor: id) as: status
+      self assert: marked status equals: status
+      self assert: (self.store moveClosed: id status: #completed) equals: status
+      self assert: self inEvents isEmpty
+      #(".etf", ".{status asString}") do: [:ending |
+        self assert: (File exists: (self closedPath: id status: status ending: ending))
+      ]
+      self assert: (self.store recordFor: id lowercase) equals: marked
+      self assert: (self.store isMarked: id lowercase)
+      self assert: (self.store markCancelled: marked) equals: marked
+      self assert: (self.store markTerminated: marked reason: "again") equals: marked
+      self assert: self inEvents isEmpty
     ]
-    self assert: (self.store recordFor: "order-1") equals: marked
-    self assert: (self.store isMarkedCancelled: "order-1")
-    self assert: (self.store markCancelled: marked) equals: marked
-    self assert: self inEvents isEmpty
 
   testAMarkerAloneMoves -> Nil =>
-    marked := self.store markCancelled: (ExecutionRecord new: #{#workflowId => "Order-1"})
-    self.store moveClosed: "Order-1" status: #cancelled
-    self assert: self inEvents isEmpty
-    self assert: (self.store recordFor: "order-1") equals: marked
-    self assert: (self.store hasExecution: "Order-1")
-    self deny: (self.store hasHistory: "Order-1")
-    self assert: (self.store closedIdOf: "ORDER-1") equals: "Order-1"
+    #(#cancelled, #terminated) do: [:status |
+      id := "Order-{status asString}"
+      marked := self mark: (ExecutionRecord new: #{#workflowId => id}) as: status
+      self.store moveClosed: id status: status
+      self assert: self inEvents isEmpty
+      self assert: (self.store recordFor: id lowercase) equals: marked
+      self assert: (self.store hasExecution: id)
+      self deny: (self.store hasHistory: id)
+      self assert: (self.store closedIdOf: id uppercase) equals: id
+      self assert: (self.store closed keysOf: status) equals: #(id lowercase)
+    ]
 
   testMovingAgainChangesNothing -> Nil =>
     self complete: "wf-1"
@@ -154,8 +170,15 @@ typed TestCase subclass: ClosedHistoriesTest
     (endings includes: ".etf") ifTrue: [self complete: id]
     (endings includes: ".etf.torn")
       ifTrue: [(File writeAll: "{self.dir}/events/{id}.etf.torn" contents: "torn") unwrap]
-    (endings includes: ".cancelled")
-      ifTrue: [self.store markCancelled: (ExecutionRecord new: #{#workflowId => id})]
+    unmarked := ExecutionRecord new: #{#workflowId => id}
+    path := "{self.dir}/events/{id}.terminated"
+    // Beside another marker, it is one that was written late.
+    (endings includes: ".terminated") ifTrue: [
+      self.store markTerminated: unmarked reason: "stuck"
+      (File rename: path to: "{path}.late") unwrap
+    ]
+    (endings includes: ".cancelled") ifTrue: [self.store markCancelled: unmarked]
+    (endings includes: ".terminated") ifTrue: [(File rename: "{path}.late" to: path) unwrap]
     endings
       inject: #{}
       into: [:all :: Dictionary :ending :: String |
@@ -182,13 +205,12 @@ typed TestCase subclass: ClosedHistoriesTest
 
   /// Undo a step, as a power loss does. The file of a removed name is still in
   /// `closed/`.
-  undo: step :: Tuple for: id :: String -> Nil =>
+  undo: step :: Tuple for: id :: String status: status :: ExecutionStatus -> Nil =>
     step match: [
       {#link, _, other :: String} -> (File delete: other) unwrap;
       {#remove, path :: String} -> [
         ending := path drop: "{self.dir}/events/{id}" size
-        found := (self.store closed pathOf: id ending: ending) ifNil: [""]
-        (File makeLink: path to: found) unwrap
+        (File makeLink: path to: (self closedPath: id status: status ending: ending)) unwrap
       ] value
     ]
     nil
@@ -202,7 +224,9 @@ typed TestCase subclass: ClosedHistoriesTest
       #(".etf", ".etf.torn"),
       #(".cancelled"),
       #(".etf", ".cancelled"),
-      #(".etf", ".etf.torn", ".cancelled")
+      #(".etf", ".etf.torn", ".cancelled"),
+      #(".etf", ".terminated"),
+      #(".cancelled", ".terminated")
     )
     sets do: [:endings :: List(String) |
       cut := 0
@@ -224,7 +248,8 @@ typed TestCase subclass: ClosedHistoriesTest
           steps stop
           combinations := 1 bitShift: unsynced size
           unsynced eachWithIndex: [:step :index |
-            (lost bitAnd: (1 bitShift: index - 1)) =:= 0 ifFalse: [self undo: step for: id]
+            (lost bitAnd: (1 bitShift: index - 1)) =:= 0
+              ifFalse: [self undo: step for: id status: record status]
           ]
           self check: id has: record files: files
           lost := lost + 1

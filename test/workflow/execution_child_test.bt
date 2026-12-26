@@ -544,7 +544,7 @@ typed TestCase subclass: ExecutionChildTest
     before := self engine history: childId
     child bodyReturned: "late"!
     child activityCompleted: Reference new result: "late"!
-    child parentClosed: true!
+    child parentClosed: #cancelled!
     ScratchCore waitFor: "the child to stop" until: [child isAlive not]
     self assert: (self engine history: childId) equals: before
     self assert: (self engine typesOf: childId) last equals: #WorkflowFailed

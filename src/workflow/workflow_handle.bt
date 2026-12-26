@@ -26,7 +26,8 @@ typed Value subclass: WorkflowHandle
   /// Wait until the workflow closes, and answer its result. After a
   /// continue-as-new this is the result of the last run.
   ///
-  /// Raises an `Error` with the reason if the workflow failed or was cancelled.
+  /// Raises an `Error` with the reason if the workflow failed, or was cancelled or
+  /// terminated.
   /// While a workflow is suspended, this keeps waiting, because it can still
   /// complete after a `resume:`. So a service should use `result:`.
   ///

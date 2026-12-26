@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+A data directory of 0.3.0 cannot be opened, because there is a new folder in it. Start with an empty
+one.
+
+- **`client terminate: id reason: text`** ends a workflow at once. Its code and all its activities are
+  killed, and no cleanup runs. It is for a workflow whose cleanup does not end, and also ends a
+  suspended one. The workflow gets the new status `#terminated`, which `list:` and `statusCounts` know,
+  and the reason is the `error` of its record. Over HTTP, it is `POST /api/v1/workflows/:id/terminate`.
 - **Several activities at once.** `ctx startActivity:method:with:` answers a handle without waiting,
   and `handle result` waits for the outcome. A workflow that returns while activities are open closes
   once they have ended. If it fails, or is cancelled, they are stopped.
@@ -13,6 +20,8 @@
   waits for its activities, or for its children to start.
 - **An activity that traps exits** no longer runs beside its next attempt if the supervisor of the
   activities is killed at the moment it starts the activity.
+- **An activity that is asked to stop** now gets a `CancellationError` with the text "The activity was
+  asked to stop", instead of "Workflow cancelled". It may also be stopped because its workflow failed.
 
 ## 0.3.0
 

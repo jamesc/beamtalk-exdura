@@ -61,11 +61,11 @@
 /// A run closes only once none of its activities is open (SPEC.md §4.2), and each
 /// child that it recorded has its first event stored (§4.7). This process doesn't
 /// block for that: it keeps the event that is to close the run (`closing`), and goes
-/// on answering. A cancel request or the close of the parent can still change how the
-/// run ends.
+/// on answering. A cancel request, a `terminate:` or the close of the parent can still
+/// change how the run ends.
 ///
-/// A suspended execution can be cancelled without running its body. A process
-/// started with `cancelling` only does that (§6.3).
+/// A suspended execution can be cancelled or terminated without running its body. A
+/// process started with `suspended` only does that (§6.3).
 ///
 /// ## Examples
 /// ```beamtalk
@@ -91,9 +91,14 @@ typed Server subclass: ExecutionProcess
   state: args :: List = #()
   state: parentWorkflowId :: String | Nil = nil
   state: parentClosePolicy :: ParentClosePolicy | Nil = nil
-  // What is known of the execution if this process is to cancel it without a
+  // What is known of the execution if this process is to close it without a
   // replay, because it is suspended (SPEC.md §6.3).
-  state: cancelling :: ExecutionRecord | Nil = nil
+  state: suspended :: ExecutionRecord | Nil = nil
+  // Why the execution is terminated, once it is to be. It then closes with that,
+  // and nothing else can change how (SPEC.md §4.8).
+  state: termination :: String | Nil = nil
+  // The caller of `terminateBecause:`, until the closing event is stored.
+  state: terminator :: ReplyTo | Nil = nil
   state: store :: HistoryStore
   // The registered names of the ExecutionRegistry, the ActivityPool and the
   // ActivityTaskSupervisor.
@@ -206,7 +211,7 @@ typed Server subclass: ExecutionProcess
     // A predecessor may have died while it wrote the marker.
     DurableFile settle
     // Such an execution is closed, whatever its history holds (SPEC.md §6.3).
-    (self.store isMarkedCancelled: self.workflowId) ifTrue: [
+    (self.store isMarked: self.workflowId) ifTrue: [
       ^(self.store recordFor: self.workflowId) ifNotNil: [:marked | self closeByMarker: marked]
     ]
     admission =:= #closed ifTrue: [^self closedBefore]
@@ -595,7 +600,7 @@ typed Server subclass: ExecutionProcess
   ///
   ///   execution signal: "approve" payload: 42
   signal: name :: String payload: payload :: Object -> Nil =>
-    self requireNotCancelling
+    self requireNotSuspended
     self.closing isNil ifFalse: [
       self isNextRunDue ifFalse: [self notRunning]
       self.heldSignals := self.heldSignals add: {name, payload, self deferReply}
@@ -610,12 +615,12 @@ typed Server subclass: ExecutionProcess
   /// execution, the registry cancels it. Without a registry, it raises an
   /// `EventStoreError` with reason `{#engineNotRunning}`.
   ///
-  /// If this process already cancels the suspended execution, the sender hears of
-  /// that once this process has ended.
+  /// If this process already cancels the suspended execution, or terminates it, the
+  /// sender hears of that once this process has ended.
   ///
   ///   execution cancel
   cancel -> Nil =>
-    self.cancelling isNil ifFalse: [
+    self isCutOff ifTrue: [
       self deferReply
       ^nil
     ]
@@ -626,6 +631,34 @@ typed Server subclass: ExecutionProcess
     ]
     self.cancelRequested ifTrue: [nil] ifFalse: [self input: #CancelRequested payload: #{}]
 
+  /// Kill the body and every attempt, and close the execution `#terminated`. The
+  /// sender is answered once that is stored. This waits for no code of the workflow
+  /// or its activities, only for the pool to have killed the attempts, and for the
+  /// first event of each child.
+  ///
+  /// Raises an `EventStoreError` with reason `{#outcomeUnknown, workflowId}` if the
+  /// closing event could not be stored for certain, or `{#suspended, childId}` if a
+  /// child could not be started. The execution is suspended then.
+  ///
+  /// If this process already closes the execution, the sender hears of that once
+  /// this process has ended, as for `cancel`.
+  ///
+  ///   execution terminateBecause: "stuck"
+  terminateBecause: reason :: String -> Nil =>
+    sender := self deferReply
+    self isCutOff ifTrue: [^nil]
+    self.terminator := sender
+    [self cutOff ifTrue: [self closeTerminated: reason]] on: Exception do: [:e | self crash: e]
+
+  /// Whether the body has been cut off for good, so that only the close is left.
+  isCutOff -> Boolean => self.suspended notNil or: [self.termination notNil]
+
+  /// Answer the caller of `terminateBecause:` with an error, if there is one.
+  refuseTerminator: block :: Block(Object) -> Nil =>
+    self.terminator ifNotNil: [:sender | sender replyError: (self errorOf: block)]
+    self.terminator := nil
+    nil
+
   /// Answer a query from the state as of the body's last `ctx` call. While a
   /// lost body is replaced, the answer waits until the new one is as far, so
   /// that no query sees an earlier state. Raises the errors of
@@ -633,13 +666,13 @@ typed Server subclass: ExecutionProcess
   ///
   ///   execution query: "getStatus"   // => "pending"
   query: name :: String -> Dynamic =>
-    self requireNotCancelling
+    self requireNotSuspended
     self answerQuery: {name, self deferReply}
 
-  /// A suspended execution takes no signals or queries, and one that is being
-  /// cancelled is still suspended for its clients.
-  requireNotCancelling -> Nil =>
-    self.cancelling isNil ifFalse: [self notRunning]
+  /// A suspended execution takes no signals or queries, and while this process
+  /// closes one, it is still suspended for its clients.
+  requireNotSuspended -> Nil =>
+    self.suspended isNil ifFalse: [self notRunning]
     nil
 
   notRunning -> Never =>
@@ -674,7 +707,7 @@ typed Server subclass: ExecutionProcess
   ///   parent childClosed: record!
   childClosed: record :: ExecutionRecord -> Nil =>
     childId := record workflowId
-    (self.ended or: [self.cancelling notNil]) ifTrue: [^nil]
+    (self.ended or: [self isCutOff]) ifTrue: [^nil]
     (self.openChildren includesKey: childId) ifFalse: [^nil]
     record status matchExhaustive: [
       #completed ->
@@ -689,18 +722,25 @@ typed Server subclass: ExecutionProcess
         self
           accept: #ChildWorkflowFailed
           payload: #{#childWorkflowId => childId, #error => "Child workflow cancelled"};
+      #terminated ->
+        self
+          accept: #ChildWorkflowFailed
+          payload: #{
+            #childWorkflowId => childId,
+            #error => "Child workflow terminated: {record terminationReason}"
+          };
       #running -> nil
     ]
     nil
 
-  /// The parent run of this execution closed, cancelled or not. The close
-  /// policy says what follows. Sent with `!`.
+  /// The parent run of this execution closed. The close policy says what follows.
+  /// Sent with `!`.
   ///
-  ///   child parentClosed: false!
-  parentClosed: cancelled :: Boolean -> Nil =>
-    (self.ended or: [self.cancelling notNil]) ifTrue: [^nil]
+  ///   child parentClosed: #ended!
+  parentClosed: end :: RunEnd -> Nil =>
+    (self.ended or: [self isCutOff]) ifTrue: [^nil]
     self.record parentClosePolicy match: [
-      #terminate -> self stopForParent: cancelled;
+      #terminate -> self stopForParent: end;
       #requestCancel -> self.cancelRequested ifFalse: [self accept: #CancelRequested payload: #{}];
       _ -> nil
     ]
@@ -715,19 +755,21 @@ typed Server subclass: ExecutionProcess
     nil
 
   /// A child could not begin, so this run cannot close. The execution is
-  /// suspended, or stays so if it was to be cancelled. Sent with `!`.
+  /// suspended, or stays so if this process was to close it. Sent with `!`.
   ///
   ///   parent childNotBegun: childId because: "Failed to write ..."!
   childNotBegun: childId :: String because: reason :: String -> Nil =>
     self.closing isNil ifTrue: [^nil]
-    problem := self errorOf: [
+    raise := [
       EventStoreError
         signal: "Its child workflow {childId} could not be started: {reason}"
         reason: {#suspended, childId}
     ]
-    self.cancelling isNil
+    self refuseTerminator: raise
+    problem := self errorOf: raise
+    self.suspended isNil
       ifTrue: [self suspend: problem message]
-      ifFalse: [self cancelFailed: problem]
+      ifFalse: [self closeFailed: problem]
 
   // === From activity tasks ===
   //
@@ -901,7 +943,7 @@ typed Server subclass: ExecutionProcess
 
   // --- Private: starting and closing a run ---
   startRun -> Nil =>
-    (self.workflowType isNil or: [self.cancelling notNil])
+    (self.workflowType isNil or: [self.suspended notNil])
       ifTrue: [^self cannotReplay: "It has no history"]
     self.record := ExecutionRecord new: #{
       #workflowId => self.workflowId,
@@ -943,7 +985,7 @@ typed Server subclass: ExecutionProcess
 
   /// Go on with a run that is open and reported.
   proceed -> Nil =>
-    self.cancelling isNil ifFalse: [^self closeWithoutReplay]
+    self.suspended isNil ifFalse: [^self closeWithoutReplay]
     self heedClosedParent
     // It may wait for its children, to close for the parent.
     self.closing isNil ifFalse: [^nil]
@@ -951,11 +993,14 @@ typed Server subclass: ExecutionProcess
     self startBody
 
   /// Close a suspended execution, as if its body had ended after a cancel
-  /// request (SPEC.md §6.3). A child that a crash or the suspension kept from
+  /// request, or been terminated (SPEC.md §6.3). A child that a crash or the suspension kept from
   /// starting is started first, as a resume would. No activity runs.
   closeWithoutReplay -> Nil =>
     self stopWork
-    self closeCancelled
+    self.termination match: [
+      nil -> self closeCancelled;
+      reason :: String -> self closeTerminated: reason
+    ]
 
   recordCancelled -> Nil =>
     requested := self.cancelRequested
@@ -984,31 +1029,37 @@ typed Server subclass: ExecutionProcess
       {#damaged, _, _} -> true;
       _ -> false
     ]
-    (self.cancelling isNil or: [isDamaged])
+    (self.suspended isNil or: [isDamaged])
       ifTrue: [self cannotReplay: (self whyStorageFailed: problem)]
-      ifFalse: [self cancelFailed: problem]
+      ifFalse: [self closeFailed: problem]
 
-  /// Stop without having cancelled the suspended execution. Nothing of the
+  /// Stop without having closed the suspended execution. Nothing of the
   /// request was written, so the caller can repeat it.
-  cancelFailed: problem :: Exception -> Nil =>
+  closeFailed: problem :: Exception -> Nil =>
     self.ended := true
     self registryProcess
-      cancelFailed: self.workflowId
+      closeFailed: self.workflowId
       problem: problem
       reason: (self whyStorageFailed: problem)
       process: self!
     self stopWith: #normal
     nil
 
-  /// There is no history that can be read. To cancel the execution, write a
+  /// There is no history that can be read. To close the execution, write a
   /// marker instead (SPEC.md §6.3).
   cannotReplay: problem :: String -> Nil =>
-    self.cancelling match: [
+    self.suspended match: [
       nil -> self suspend: problem;
-      known -> (Result tryDo: [self.store markCancelled: known]) match: [
+      known -> (Result tryDo: [self mark: known]) match: [
         Result ok: record -> self closeByMarker: record;
         Result error: e -> self suspend: e message
       ]
+    ]
+
+  mark: known :: ExecutionRecord -> ExecutionRecord =>
+    self.termination match: [
+      nil -> self.store markCancelled: known;
+      reason :: String -> self.store markTerminated: known reason: reason
     ]
 
   /// The history does not tell this process of any children, so the registry
@@ -1134,6 +1185,10 @@ typed Server subclass: ExecutionProcess
   closeCancelled -> Nil =>
     self close: #WorkflowCancelled payload: #{#workflowId => self.workflowId}
 
+  closeTerminated: reason :: String -> Nil =>
+    self.termination := reason
+    self close: #WorkflowTerminated payload: #{#reason => reason}
+
   close: type :: Symbol payload: payload :: Dictionary -> Nil =>
     self.step := nil
     self.closing := {type, payload}
@@ -1168,11 +1223,12 @@ typed Server subclass: ExecutionProcess
     answer
 
   /// Close the run. If it was asked to cancel while it waited to close, it closes
-  /// cancelled.
+  /// cancelled, unless it is terminated.
   recordClosing -> Nil =>
     {type :: Symbol, payload :: Dictionary} := self.closing
     self.closing := nil
-    self.cancelling isNil ifFalse: [^self recordCancelled]
+    self.termination isNil ifFalse: [^self record: type closing: payload]
+    self.suspended isNil ifFalse: [^self recordCancelled]
     self.failures values do: [:failure |
       Logger
         warning: "exdura: an activity failed, and workflow {self.workflowId} did not ask for its result: {failure}"
@@ -1192,6 +1248,7 @@ typed Server subclass: ExecutionProcess
     self.queryProgress isRegistered
       ifTrue: [self registryProcess closed: self.record queries: self.queries!]
       ifFalse: [self registryProcess update: self.record!]
+    self.terminator ifNotNil: [:sender | sender reply: nil]
     self releaseChildren
     self stopWith: #normal
     nil
@@ -1211,9 +1268,9 @@ typed Server subclass: ExecutionProcess
         self beginNextRun: held events
       ] value;
       Result error: e ->
-        (self.cancelling isNil or: [self isStale: e])
+        (self.suspended isNil or: [self isStale: e])
           ifTrue: [self storageFailed: e]
-          ifFalse: [self cancelFailed: e]
+          ifFalse: [self closeFailed: e]
     ]
 
   beginNextRun: events :: List(ExduraEvent) -> Nil =>
@@ -1249,13 +1306,21 @@ typed Server subclass: ExecutionProcess
 
   /// Close without letting the body clean up, because the parent closed
   /// (SPEC.md §4.7).
-  stopForParent: cancelled :: Boolean -> Nil =>
-    self writeHeartbeatsOf: self.activities all
-    self.ended ifTrue: [^nil]
-    self stopWork
-    (cancelled or: [self.cancelRequested])
+  stopForParent: end :: RunEnd -> Nil =>
+    self cutOff ifFalse: [^nil]
+    end =:= #terminated ifTrue: [^self closeTerminated: "Parent workflow terminated"]
+    (end =:= #cancelled or: [self.cancelRequested])
       ifTrue: [self closeCancelled]
       ifFalse: [self close: #WorkflowFailed payload: #{#error => "Parent workflow closed"}]
+
+  /// Stop the body and every attempt at once. The history keeps the details of the
+  /// last heartbeats. Answers false if they could not be written, which has
+  /// suspended the execution.
+  cutOff -> Boolean =>
+    self writeHeartbeatsOf: self.activities all
+    self.ended ifTrue: [^false]
+    self stopWork
+    true
 
   /// Stop the body, and kill every attempt.
   stopWork -> Nil =>
@@ -1332,6 +1397,7 @@ typed Server subclass: ExecutionProcess
     self.ended := true
     self stopWork
     self registryProcess suspended: self.workflowId reason: reason process: self!
+    self refuseTerminator: [EventStoreError outcomeUnknown: self.workflowId]
     self stopWith: #normal
     nil
 
@@ -1403,14 +1469,14 @@ typed Server subclass: ExecutionProcess
   /// before this process could get it (SPEC.md §4.7).
   heedClosedParent -> Nil =>
     self.record parentWorkflowId isNil ifTrue: [^nil]
-    known :: Boolean | Symbol | Nil := self registryProcess
+    known :: RunEnd | #unknown | Nil := self registryProcess
       perform: #parentCloseOf:
       withArguments: #(self.workflowId)
       timeout: #infinity
     known match: [
       nil -> nil;
-      cancelled :: Boolean -> self parentClosed: cancelled;
-      _ -> self heedMovedParent
+      #unknown -> self heedMovedParent;
+      end -> self parentClosed: end
     ]
     nil
 
@@ -1422,7 +1488,10 @@ typed Server subclass: ExecutionProcess
     token := (Result tryDo: [(self.store recordFor: parentId) runToken]) valueOr: nil
     // Another token means that the parent run ended in a continue-as-new.
     isLater := token notNil and: [token =/= (WorkflowId runTokenOfChild: self.workflowId)]
-    self parentClosed: (isLater not and: [status =:= #cancelled])
+    end := isLater
+      ifTrue: [#ended]
+      ifFalse: [(ExecutionRecord new: #{#workflowId => parentId, #status => status}) runEnd]
+    self parentClosed: end
 
   /// Start the children that a crash kept from starting, and collect the
   /// ones that closed meanwhile (SPEC.md §6.2).
@@ -1473,9 +1542,8 @@ typed Server subclass: ExecutionProcess
   /// Tell the children that still run that this run closed. A child acts on
   /// its own policy.
   releaseChildren -> Nil =>
-    cancelled := self.record status =:= #cancelled
     self.openChildren isEmpty
-      ifFalse: [self registryProcess parentClosed: self.openChildren keys cancelled: cancelled!]
+      ifFalse: [self registryProcess parentClosed: self.openChildren keys as: self.record runEnd!]
     nil
 
   /// Append one event, and answer it as stored. Answers nil, and suspends the

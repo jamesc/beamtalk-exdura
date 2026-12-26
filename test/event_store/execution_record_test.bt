@@ -1,7 +1,7 @@
 // Copyright 2026 James Casey
 // SPDX-License-Identifier: Apache-2.0
 
-/// Records built from histories, and the `.cancelled` marker (SPEC.md §5.3
+/// Records built from histories, and the markers (SPEC.md §5.3
 /// and §6.3).
 typed TestCase subclass: ExecutionRecordTest
   field: dir :: String = ""
@@ -49,6 +49,13 @@ typed TestCase subclass: ExecutionRecordTest
   testACancelledExecution -> Nil =>
     record := self recordAfter: #WorkflowCancelled payload: #{#workflowId => "wf-1"}
     self assert: record status equals: #cancelled
+
+  testATerminatedExecution -> Nil =>
+    record := self recordAfter: #WorkflowTerminated payload: #{#reason => "stuck"}
+    self assert: record status equals: #terminated
+    self assert: record error equals: "stuck"
+    self assert: record terminationReason equals: "stuck"
+    self assert: record isClosed
 
   testAnExecutionThatContinuedAsNewGoesOn -> Nil =>
     record := self recordAfter: #WorkflowContinuedAsNew payload: #{#args => #()}
@@ -106,6 +113,44 @@ typed TestCase subclass: ExecutionRecordTest
     self
       assert: (self.store recordFor: "wf-1")
       equals: (ExecutionRecord new: #{#workflowId => "wf-1", #status => #cancelled})
+
+  testTheMarkerOfATerminatedExecution -> Nil =>
+    record := self recordAfter: #TimerFired payload: #{}
+    closed := self.store markTerminated: record reason: "stuck"
+    self
+      assert: closed
+      equals: (record withStatus: #terminated |> withError: "stuck" |> withClosedAt: closed closedAt
+      )
+    self
+      assert: (self.store recordFor: "wf-1")
+      equals: closed
+    self
+      assert: (self.store markedStatusOf: "wf-1")
+      equals: #terminated
+    self assert: (File exists: "{self.dir}/events/wf-1.terminated")
+    // Its status is in its name.
+    (File writeAll: "{self.dir}/events/wf-1.terminated" contents: "garbage") unwrap
+    lost := self.store recordFor: "wf-1"
+    self
+      assert: lost
+      equals: (ExecutionRecord new: #{#workflowId => "wf-1", #status => #terminated})
+    self
+      assert: lost terminationReason
+      equals: "the reason is lost"
+
+  // Only a write that a killed process had begun can add the second one.
+  testATerminatedMarkerWinsOverACancelledOne -> Nil =>
+    running := ExecutionRecord new: #{#workflowId => "wf-1"}
+    self.store markCancelled: running
+    path := "{self.dir}/events/wf-1.cancelled"
+    (File rename: path to: "{path}.late") unwrap
+    closed := self.store markTerminated: running reason: "stuck"
+    (File rename: "{path}.late" to: path) unwrap
+    self assert: (self.store recordFor: "wf-1") equals: closed
+    self assert: (self.store recover: "wf-1") equals: closed
+    self assert: (self.store moveClosed: "wf-1" status: #cancelled) equals: #terminated
+    self assert: (self.store recordFor: "wf-1") equals: closed
+    self assert: (self.store closed keysOf: #cancelled) isEmpty
 
   // === The value ===
   testDefaults -> Nil =>

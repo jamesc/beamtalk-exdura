@@ -160,7 +160,7 @@ typed TestCase subclass: ExecutionSuspendedTest
     core cancel: "wf-2"
     self assert: (self engine await: "wf-1") result equals: #(1)
     self assert: (self record: "wf-2") status equals: #cancelled
-    self assert: (self store isMarkedCancelled: "wf-2")
+    self assert: (self store isMarked: "wf-2")
     self assert: (self engine attemptsOf: "wf-2") equals: 0
 
   testOnlyASuspendedExecutionCanBeResumed -> Nil =>
@@ -204,7 +204,7 @@ typed TestCase subclass: ExecutionSuspendedTest
     self assert: record closedAt notNil
     types := #(#WorkflowStarted, #CancelRequested, #WorkflowCancelled)
     self assert: (self engine typesOf: "wf-1") equals: types
-    self deny: (self store isMarkedCancelled: "wf-1")
+    self deny: (self store isMarked: "wf-1")
     self should: [core resultOf: "wf-1" timeout: 1000] raise: #user_error
     self
       assert: (self reasonOf: [core cancel: "wf-1"])
@@ -215,7 +215,7 @@ typed TestCase subclass: ExecutionSuspendedTest
       equals: {#queryStateNotAvailable, "wf-1"}
     self
       assert: (self messageOf: [core query: "wf-1" name: "status"])
-      equals: "The query state of workflow wf-1 is not available: it closed before its body began, or was cancelled while it was suspended"
+      equals: "The query state of workflow wf-1 is not available: it closed before its body began, or was cancelled or terminated while it was suspended"
     // One that has not moved yet is known to the next engine, which says less.
     self engine awaitMoved: "wf-1"
     self engine restart
@@ -270,7 +270,7 @@ typed TestCase subclass: ExecutionSuspendedTest
     self assert: (self reasonOf: [self engine core cancel: "wf-1"]) equals: {#notRunning, "wf-1"}
     self assert: (self record: "wf-1") status equals: #completed
     self assert: (self record: "wf-1") result equals: 7
-    self assert: (ScratchStore framesAt: (self path: "wf-1.etf")) equals: frames
+    self assert: ((ScratchStore filesOf: self store) at: "wf-1.etf") equals: frames
 
   // === Cancelling with a history that cannot be read ===
   testCancelMarksAnExecutionWhoseHistoryIsDamaged -> Nil =>
@@ -293,11 +293,12 @@ typed TestCase subclass: ExecutionSuspendedTest
     self
       assert: (self store recordFor: "wf-1")
       equals: record
-    self
-      assert: (ScratchStore framesAt: (self path: "wf-1.etf"))
-      equals: damaged
+    // Its files move to `closed/` meanwhile.
+    self engine awaitMoved: "wf-1"
+    moved := self store closed pathFor: "wf-1" status: #cancelled ending: ".etf"
+    self assert: (ScratchStore framesAt: moved) equals: damaged
     // It stays closed, even if the history can be read again.
-    self put: whole for: "wf-1"
+    (File writeBinary: moved contents: whole) unwrap
     self engine restart
     self assert: (self record: "wf-1") equals: record
     self assert: (self engine attemptsOf: "a") equals: 0
@@ -356,7 +357,7 @@ typed TestCase subclass: ExecutionSuspendedTest
     self assert: (self engine await: "wf-1") suspended equals: "It has no history"
     self engine core cancel: "wf-1"
     self assert: (self record: "wf-1") status equals: #cancelled
-    self assert: (self store isMarkedCancelled: "wf-1")
+    self assert: (self store isMarked: "wf-1")
 
   /// What SPEC.md §6.3 has an operator do with a history that can never be read
   /// again. Answers the moved file.
@@ -375,7 +376,7 @@ typed TestCase subclass: ExecutionSuspendedTest
     frames := ScratchStore framesAt: path
     moved := self moveAway: "wf-1"
     core cancel: "wf-1"
-    self assert: (self store isMarkedCancelled: "wf-1")
+    self assert: (self store isMarked: "wf-1")
     self assert: (ScratchStore framesAt: moved) equals: frames
     self engine restart
     record := self record: "wf-1"
@@ -397,7 +398,7 @@ typed TestCase subclass: ExecutionSuspendedTest
     self assert: (self engine await: "wf-1") suspended notNil
     core cancel: "wf-1"
     self assert: (self record: "wf-1") status equals: #cancelled
-    self assert: (self store isMarkedCancelled: "wf-1")
+    self assert: (self store isMarked: "wf-1")
     self assert: (ScratchStore framesAt: moved) equals: frames
 
   // === Cancelling when a file operation fails ===
@@ -414,7 +415,7 @@ typed TestCase subclass: ExecutionSuspendedTest
       self assert: posix equals: #eisdir
       self assert: (self record: "wf-1") status equals: #running
       self assert: ((self record: "wf-1") suspended includesSubstring: "wf-1.etf.new")
-      self deny: (self store isMarkedCancelled: "wf-1")
+      self deny: (self store isMarked: "wf-1")
       self assert: (ScratchStore framesAt: path) equals: frames
     ]
     self assert: ((self messageOf: [core cancel: "wf-1"])
@@ -423,7 +424,7 @@ typed TestCase subclass: ExecutionSuspendedTest
     BlockableStore unblock: path
     core cancel: "wf-1"
     self assert: (self record: "wf-1") status equals: #cancelled
-    self deny: (self store isMarkedCancelled: "wf-1")
+    self deny: (self store isMarked: "wf-1")
     self
       assert: (self engine typesOf: "wf-1")
       equals: #(#WorkflowStarted, #CancelRequested, #WorkflowCancelled)
@@ -438,7 +439,7 @@ typed TestCase subclass: ExecutionSuspendedTest
     core := self engine core
     self assert: (self reasonOf: [core cancel: "wf-1"]) equals: {#io, path, #eio}
     self assert: (self record: "wf-1") suspended notNil
-    self deny: (self store isMarkedCancelled: "wf-1")
+    self deny: (self store isMarked: "wf-1")
     BlockableStore unblockSwap: path
     core cancel: "wf-1"
     self
@@ -454,11 +455,11 @@ typed TestCase subclass: ExecutionSuspendedTest
     ScratchCore
       waitFor: "the failed cancel"
       until: [((self record: "wf-1") suspended ifNil: [""]) includesSubstring: "wf-1.etf.new"]
-    self deny: (self store isMarkedCancelled: "wf-1")
+    self deny: (self store isMarked: "wf-1")
     BlockableStore unblock: (self path: "wf-1.etf")
     self engine core resume: "wf-1"
     self assert: (self engine await: "wf-1") status equals: #cancelled
-    self deny: (self store isMarkedCancelled: "wf-1")
+    self deny: (self store isMarked: "wf-1")
 
   // === Parents and children ===
   childOf: policy :: Symbol -> Tuple =>

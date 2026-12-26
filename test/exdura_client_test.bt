@@ -152,6 +152,15 @@ typed TestCase subclass: ExduraClientTest
     self assert: (self connected cancel: "wf-1") equals: nil
     self assert: ([handle result] on: Error do: [:e | e message]) equals: "Workflow cancelled: wf-1"
 
+  testHandleResultOfATerminatedWorkflow -> Nil =>
+    handle := self run: "wf-1" steps: #({#signal, "go", #infinity})
+    self
+      assert: (self connected terminate: "wf-1" reason: "stuck")
+      equals: nil
+    self
+      assert: ([handle result] on: Error do: [:e | e message])
+      equals: "Workflow terminated: stuck"
+
   testHandleFollowsAContinueAsNew -> Nil =>
     handle := self run: "wf-1" steps: #({#again, #({#sleep, 1}, {#get, #none})})
     self assert: handle result equals: #(nil, nil)
@@ -200,7 +209,14 @@ typed TestCase subclass: ExduraClientTest
     self run: "client-count-2" steps: #({#signal, "go", #infinity})
     self
       assert: self connected statusCounts
-      equals: #{#running => 1, #suspended => 0, #completed => 1, #failed => 0, #cancelled => 0}
+      equals: #{
+        #running => 1,
+        #suspended => 0,
+        #completed => 1,
+        #failed => 0,
+        #cancelled => 0,
+        #terminated => 0
+      }
 
   testListFiltersByWorkflowType -> Nil =>
     (self start: PassthroughWorkflow id: "client-type-1" args: #("x")) result
@@ -270,6 +286,7 @@ typed TestCase subclass: ExduraClientTest
       [client signal: "none" name: "go" payload: 1],
       [client query: "none" name: "status"],
       [client cancel: "none"],
+      [client terminate: "none" reason: "stuck"],
       [client resume: "none"],
       [(WorkflowHandle for: "none" client: client) result]
     )

@@ -90,6 +90,14 @@ typed Value subclass: ExduraClient
   ///   client cancel: "order-1"
   cancel: workflowId :: String -> Dynamic => self engine cancel: workflowId
 
+  /// End a workflow at once, without a cleanup, for this reason. It has closed when
+  /// this answers. Use `cancel:` first, and this if the cleanup never ends. See
+  /// `ExduraCore terminate:reason:`. Answers nil.
+  ///
+  ///   client terminate: "order-1" reason: "The cleanup hangs, see ticket 7"
+  terminate: workflowId :: String reason: reason :: String -> Dynamic =>
+    self engine terminate: workflowId reason: reason
+
   /// Replay a suspended workflow, once what stopped it is fixed. See
   /// `ExduraCore resume:`. Answers nil.
   ///

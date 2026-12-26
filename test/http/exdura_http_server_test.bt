@@ -379,6 +379,27 @@ TestCase subclass: ExduraHttpServerTest
     exec := self awaitStatus: "http-cancel-1" timeout: 5000
     self assert: exec status equals: #cancelled
 
+  // === POST /api/v1/workflows/:id/terminate ===
+  testTerminateWorkflowEndsIt =>
+    self startWorkflow: SlowWorkflow id: "http-terminate-1" args: #(5000)
+    #("", "not json", "[1]", "\{}", "\{""reason"":null}", "\{""reason"":7}")
+      do: [:body | self assert: (self post: "/http-terminate-1/terminate" body: body) equals: 400]
+    self assert: (self.client getExecution: "http-terminate-1") status equals: #running
+    resp := (HTTPClient
+      post: self.baseUrl ++ "/api/v1/workflows/http-terminate-1/terminate"
+      body: (Json generate: #{"reason" => "stuck"})
+    ) unwrap
+    self assert: resp status equals: 200
+    self assert: resp bodyAsJson unwrap equals: #{"status" => "terminated"}
+    // It has closed already.
+    listed :: Dictionary(Dynamic, Dynamic) := (self get: "?status=terminated") bodyAsJson unwrap
+    shown := (listed at: "workflows")
+      collect: [:each | {each at: "workflowId", each at: "status", each at: "error"}]
+    self assert: shown equals: #({"http-terminate-1", "terminated", "stuck"})
+    again := Json generate: #{"reason" => "stuck"}
+    self assert: (self post: "/http-terminate-1/terminate" body: again) equals: 409
+    self assert: (self post: "/does-not-exist/terminate" body: again) equals: 404
+
   // === POST /api/v1/workflows/:id/resume ===
   // A workflow whose changed code does not fit the history, and is rolled back.
   testResumeWorkflowReturns202AndResumesIt =>

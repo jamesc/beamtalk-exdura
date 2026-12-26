@@ -106,9 +106,10 @@ typed TestCase subclass: HistoryStoreTest
     self.store append: "b" after: 0 events: #(ScratchStore started: "b")
     self.store markCancelled: (ExecutionRecord new: #{#workflowId => "b"})
     self.store markCancelled: (ExecutionRecord new: #{#workflowId => "a"})
-    #("c.etf.torn", "d.etf.new", "e.cancelled.new", "not an id.etf")
+    self.store markTerminated: (ExecutionRecord new: #{#workflowId => "c"}) reason: "stuck"
+    #("d.etf.torn", "e.etf.new", "f.cancelled.new", "g.terminated.new", "not an id.etf")
       do: [:name | (File writeAll: (self pathOf: name) contents: "x") unwrap]
-    self assert: self.store workflowIds equals: #("a", "b")
+    self assert: self.store workflowIds equals: #("a", "b", "c")
 
   // === The check for a history ===
   testAHistoryIsAtLeastOneCompleteFrame -> Nil =>
@@ -139,7 +140,7 @@ typed TestCase subclass: HistoryStoreTest
   testANewDirectoryGetsAFormatFile -> Nil =>
     self
       assert: (ScratchStore contentsUnder: self.dir)
-      equals: #{"{self.dir}/FORMAT" => (Binary fromIolist: "exdura-4")}
+      equals: #{"{self.dir}/FORMAT" => (Binary fromIolist: "exdura-5")}
     self assert: (File isDirectory: "{self.dir}/events")
 
   testOpeningAgainChangesNothing -> Nil =>
@@ -159,7 +160,7 @@ typed TestCase subclass: HistoryStoreTest
       equals: before
 
   testAnotherFormatIsRefused -> Nil =>
-    #("", "exdura-2", "exdura-4\n", "exdura-40") do: [:value :: String |
+    #("", "exdura-2", "exdura-5\n", "exdura-50") do: [:value :: String |
       (File writeAll: "{self.dir}/FORMAT" contents: value) unwrap
       self refuses: value
     ]
@@ -186,7 +187,7 @@ typed TestCase subclass: HistoryStoreTest
     (File writeAll: "{self.dir}/lock/1" contents: "") unwrap
     (File writeAll: "{self.dir}/FORMAT.tmp" contents: "exd") unwrap
     HistoryStore openAt: self.dir
-    self assert: (File readAll: "{self.dir}/FORMAT") unwrap equals: "exdura-4"
+    self assert: (File readAll: "{self.dir}/FORMAT") unwrap equals: "exdura-5"
 
   // === Continue-as-new ===
   testTheNextRunReplacesTheHistory -> Nil =>
@@ -239,7 +240,12 @@ typed TestCase subclass: HistoryStoreTest
     stored := self.store append: "wf-1" after: 0 events: #(ScratchStore started: "wf-1")
     (File writeAll: (self pathOf: "staging/wf-1.etf.7.new") contents: "half") unwrap
     (File writeAll: (self pathOf: "staging/wf-2.cancelled.8.new") contents: "half") unwrap
-    self assert: (self.store read: "wf-1") equals: stored
-    self assert: self.store deleteLeftovers sort equals: #("wf-1.etf.7.new", "wf-2.cancelled.8.new")
+    (File writeAll: (self pathOf: "staging/wf-3.terminated.9.new") contents: "half") unwrap
+    self
+      assert: (self.store read: "wf-1")
+      equals: stored
+    self
+      assert: self.store deleteLeftovers sort
+      equals: #("wf-1.etf.7.new", "wf-2.cancelled.8.new", "wf-3.terminated.9.new")
     self assert: self.store deleteLeftovers isEmpty
     self assert: (self.store read: "wf-1") equals: stored

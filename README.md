@@ -121,9 +121,10 @@ A replay runs the workflow's code again, so that code must take the same steps e
 - **Continue-as-new** — reset event history for long-running workflows
 - **Versioning** — safe code changes for in-flight workflows
 - **Cancellation** — propagates through child workflows with cleanup hooks
+- **Termination** — ends a workflow at once, when its cleanup does not
 - **File persistence** — each event is on disk before the step it records counts, and workflows
   go on after a node restart
-- **HTTP API** — start, look at, signal, query, cancel and resume workflows as JSON
+- **HTTP API** — start, look at, signal, query, cancel, terminate and resume workflows as JSON
 
 ## What one node can do
 
@@ -177,9 +178,25 @@ stock := ctx startActivity: Orders method: #stock: with: #(order)
   can be asked again.
 - **The end.** If the workflow returns while activities are open, it closes once they have ended. An
   activity that is retried without limit can keep it open until it is cancelled. If the workflow
-  fails, or is cancelled, they are stopped.
+  fails, or is cancelled or terminated, they are stopped.
 - **Stopping one.** There is no message for that yet. Give an activity that may be given up a
   `#startToCloseTimeout`.
+
+## Cancelling and terminating
+
+`client cancel: "order-1"` asks a workflow to end. The step that it is in raises `CancellationError`,
+and the workflow can catch that and clean up. It is `#cancelled` when the cleanup has ended. A second
+`cancel:` changes nothing.
+
+`client terminate: "order-1" reason: "the payment service is gone"` ends a workflow at once. Its code
+and all its activities are killed, and no cleanup runs. It is `#terminated` when the message
+answers, and `error` in its record is the reason. Use it when a cleanup hangs, or when a workflow
+does not react to `cancel:`. It also ends a suspended workflow. Child workflows are treated by their
+`#parentClosePolicy`: by default they are terminated too.
+
+- **Give the activities of a cleanup a `#maximumAttempts`.** One that is retried without limit can
+  keep a cancelled workflow open for good, and then only `terminate:` ends it.
+- **An activity that is killed** may have done its work, or half of it. The history does not say.
 
 ## Activity heartbeats
 
@@ -227,7 +244,8 @@ ctx
   outcome is recorded, whatever it is, but the step raises all the same, and there is no
   retry. `#startToCloseTimeout` still applies. If the node or the workflow's process dies
   meanwhile, the activity is not run again. An activity without a `#heartbeatTimeout` is
-  killed at once, and so is any activity of a child that its parent terminates.
+  killed at once, and so is any activity
+  of a workflow that is terminated, or of a child that its parent terminates.
 
 ## HTTP API
 
@@ -255,6 +273,7 @@ curl localhost:4100/api/v1/workflows/double-1
 | `POST /api/v1/workflows/:id/signal/:name` | signal; the body is the payload |
 | `GET /api/v1/workflows/:id/query/:name` | query |
 | `POST /api/v1/workflows/:id/cancel` | ask a workflow to cancel. The answer is `{"status": "cancelRequested"}`, as its cleanup may still run |
+| `POST /api/v1/workflows/:id/terminate` | end a workflow at once, without cleanup. The body is `{"reason": "..."}`, and the answer is `{"status": "terminated"}` |
 | `POST /api/v1/workflows/:id/resume` | replay a suspended workflow with the current code |
 
 The list route answers at most 100 workflows, in the order of their ids without regard to case.
