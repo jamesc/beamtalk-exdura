@@ -8,16 +8,15 @@ Workflows are ordinary sequential code. The engine handles persistence, retries,
 
 ## Requirements
 
-- **Beamtalk 0.10.0.** Until it is released, use the edge build:
-  `curl -fsSL https://beamtalk.dev/install.sh | sh -s -- --edge`. Beamtalk 0.9.0 compiles exdura
-  with warnings, but the engine stops when a workflow gives up an activity: `Queue` has no
-  `withAll:` and `asList` there.
+- **Beamtalk 0.10.0 or newer**: `curl -fsSL https://beamtalk.dev/install.sh | sh`. Beamtalk 0.9.0
+  compiles exdura with warnings, but the engine stops when a workflow gives up an activity: `Queue`
+  has no `withAll:` and `asList` there.
 - **Erlang/OTP 28 or 29.** CI runs the tests on both.
 
-Until 0.3.0 is released, add exdura to a project from this repository:
+Add exdura to a project:
 
 ```bash
-beamtalk deps add exdura --git https://github.com/jamesc/beamtalk-exdura --branch main
+beamtalk deps add exdura
 ```
 
 ## Example
@@ -128,15 +127,15 @@ A replay runs the workflow's code again, so that code must take the same steps e
 
 ## What one node can do
 
-Measured on 2026-12-22 and 23 on a virtual machine with 4 CPUs and a very fast disk. A slower disk makes
+Measured on 2026-12-25 on a virtual machine with 4 CPUs and a very fast disk. A slower disk makes
 each step slower.
 
 - **Throughput:** about 500 to 600 workflows with five activities each per second, or about 1,000
   with one. The CPU is the limit.
-- **Waiting:** 100,000 workflows that wait for a signal took about 1.5 GiB of memory, and one was
+- **Waiting:** 100,000 workflows that wait for a signal took about 1.8 GiB of memory, and one was
   answered about 1 ms after its signal.
 - **Recovery:** after `kill -9` with 10,000 unfinished workflows, the engine answered again after
-  3.5 seconds, and all of them went on within 10 seconds. No recorded step was lost or ran again.
+  about 3 seconds, and all of them went on within 10 seconds. No recorded step was lost or ran again.
 
 [docs/load-test.md](docs/load-test.md) has all results, and `bench/run.sh` measures your machine.
 
@@ -376,8 +375,6 @@ history do: [:e | Transcript show: "{e eventId}: {e eventType}"; cr]
 ```
 
 ## Building
-
-> **Note:** CI uses the edge build of Beamtalk, which is its latest main.
 
 ```bash
 beamtalk build

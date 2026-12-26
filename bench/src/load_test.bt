@@ -285,8 +285,9 @@ typed Object subclass: LoadTest
     sampler begin!
     began := Time nowMs
     client := self connect: dir
-    client list: #{}
-    listed := Time nowMs - began
+    // Not `list:`, which also reads the histories of those that finish meanwhile.
+    client engine getExecution: ids first
+    answers := Time nowMs - began
     ids do: [:id |
       (WorkflowHandle for: id client: client) result =:= id
         ifFalse: [self error: "{id} has a wrong result"]
@@ -308,7 +309,7 @@ typed Object subclass: LoadTest
     wanted := (ids collect: [:id | "{id} a"]) ++ (ids collect: [:id | "{id} b"])
     lost := (wanted asSet difference: lines asSet) size
     again := lines size - lines asSet size
-    self row: #(count, listed, resumed min, resumed max, all, lost, again)
+    self row: #(count, answers, resumed min, resumed max, all, lost, again)
     lost + again > 0 ifTrue: [self error: "Steps were lost or ran again"]
     client destroy
     nil

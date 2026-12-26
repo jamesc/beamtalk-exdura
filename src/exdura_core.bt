@@ -98,7 +98,7 @@ typed Supervisor subclass: ExduraCore
       _ -> problem signal
     ]
 
-  strategy -> Symbol => #oneForAll
+  strategy -> SupervisionStrategy => #oneForAll
 
   childSpecs -> List(SupervisionSpec) =>
     self awaitPredecessor
