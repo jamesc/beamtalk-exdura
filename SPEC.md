@@ -1327,6 +1327,9 @@ of the document states it. They are listed here with the alternative that was tu
     them. Turned down: stopping them, because one that nobody asks for would then be cut off or not,
     depending on timing, and the history would not say that. And closing beside them, because an
     activity must not outlive its run.
+19. **A signal after the body has ended** (§4.5). It is refused at once, unless a next run follows.
+    Turned down: letting the sender wait for the close, because an open activity
+    can take hours, and the answer is known already.
 
 Still open, not decided by this document:
 
