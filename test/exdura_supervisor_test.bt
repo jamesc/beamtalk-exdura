@@ -138,17 +138,21 @@ typed TestCase subclass: ExduraSupervisorTest
     port := free port
     free stop
     client := self connect: #{#http => (self http at: #port put: port)}
-    old :: ExduraHttpServer := client httpServer
     engine := self registryOf: client
-    old kill
-    ScratchCore
-      waitFor: "another HTTP server"
-      until: [
-        client httpServer match: [
-          new :: ExduraHttpServer -> new pid =/= old pid;
-          _ -> false
+    // Each start must succeed at once. A failed one counts as a restart, and more than
+    // 10 of them in a minute stop the supervisor, and the engine with it.
+    5 timesRepeat: [
+      old :: ExduraHttpServer := client httpServer
+      old kill
+      ScratchCore
+        waitFor: "another HTTP server"
+        until: [
+          client httpServer match: [
+            new :: ExduraHttpServer -> new pid =/= old pid;
+            _ -> false
+          ]
         ]
-      ]
+    ]
     self assert: (self post: "after-kill" to: port) status equals: 202
     // The engine did not notice.
     self assert: (self registryOf: client) equals: engine

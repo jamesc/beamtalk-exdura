@@ -26,7 +26,8 @@ typed Actor subclass: ExduraHttpServer
   initialize -> Nil =>
     // If this process was killed, its listener still has the name and the port.
     // HTTPServer's `#owner` option would stop it too, but only once it hears of the
-    // death, and this start is faster than that.
+    // death, and this start is faster than that. It would fail a few times, and each
+    // time counts towards the restarts after which the supervisor stops the engine.
     (HTTPServer named: self listenerName) match: [
       Result ok: old -> old stop;
       Result error: _ -> nil
