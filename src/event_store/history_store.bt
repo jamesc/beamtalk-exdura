@@ -687,6 +687,7 @@ typed Value subclass: HistoryStore
       ifNone: [nil]
 
   // --- Private ---
+
   /// Write the marker that says the status of this record.
   mark: record :: ExecutionRecord -> ExecutionRecord =>
     workflowId := record workflowId
