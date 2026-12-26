@@ -221,6 +221,33 @@ typed Supervisor subclass: ExduraCore
       ifMoved: [self notRunning: workflowId]
     nil
 
+  /// End an execution at once. The body and every activity attempt are killed, also
+  /// one that has a `#heartbeatTimeout`, and nothing cleans up. So use `cancel:`
+  /// first, and this if the cleanup never ends. It answers once the execution has
+  /// closed `#terminated`, with `reason` as the `error` of its record (SPEC.md §4.8).
+  /// Its children do what their `#parentClosePolicy` says.
+  ///
+  /// It works on a suspended execution too, as `cancel:` does and with the same
+  /// errors: `{#notRunning, workflowId}` if the execution is closed,
+  /// `{#suspended, childId}` or `{#io, path, posix}` if nothing was closed, and
+  /// `{#unknownExecution, workflowId}`. After `{#outcomeUnknown, workflowId}` the
+  /// execution may have closed or go on, so ask again. A second request changes
+  /// nothing.
+  ///
+  /// Raises an `Error` if `reason` is not a String.
+  ///
+  ///   core terminate: "order-123" reason: "The cleanup hangs, see ticket 7"
+  terminate: workflowId :: String reason: reason :: String -> Nil =>
+    (reason isKindOf: String)
+      ifFalse: [self error: "The reason must be a String, not {reason printString}"]
+    self
+      request: #terminateBecause:
+      withArguments: #(reason)
+      of: workflowId
+      ifNotRunning: [self terminateSuspended: workflowId reason: reason]
+      ifMoved: [self notRunning: workflowId]
+    nil
+
   /// Replay a suspended execution, once what stopped it is fixed (SPEC.md
   /// §6.3). It does not wait for the replay, which suspends the execution
   /// again if it is not fixed.
@@ -279,10 +306,17 @@ typed Supervisor subclass: ExduraCore
   /// suspended ones, which `#suspended` counts too. It reads no history.
   ///
   ///   core statusCounts
-  ///   // => #{#running => 3, #suspended => 1, #completed => 120, #failed => 2, #cancelled => 0}
+  ///   // => #{#running => 3, #suspended => 1, #completed => 120, #failed => 2, ...}
   statusCounts -> Dictionary(Symbol, Integer) =>
     known :: Dictionary(String, Symbol) := self read: #statuses withArguments: #()
-    counts := #{#running => 0, #suspended => 0, #completed => 0, #failed => 0, #cancelled => 0}
+    counts := #{
+      #running => 0,
+      #suspended => 0,
+      #completed => 0,
+      #failed => 0,
+      #cancelled => 0,
+      #terminated => 0
+    }
     known values do: [:status | counts := counts at: status put: (counts at: status) + 1]
     counts := counts at: #running put: (counts at: #running) + (counts at: #suspended)
     closed := self store closed
@@ -299,8 +333,8 @@ typed Supervisor subclass: ExduraCore
   /// Raises an `EventStoreError` with reason `{#unknownQuery, workflowId, name}`, `{#queryFailed,
   /// workflowId, name}` if the handler raised, `{#queryStateNotAvailable, workflowId}` if the
   /// execution is not among the 1,000 that closed last, or closed before its body began or before
-  /// this engine started, was cancelled while it was suspended, or closed before its handler's code
-  /// was reloaded twice, or `{#notRunning, workflowId}` if it is suspended.
+  /// this engine started, was cancelled or terminated while it was suspended, or closed before its
+  /// handler's code was reloaded twice, or `{#notRunning, workflowId}` if it is suspended.
   ///
   ///   core query: "order-123" name: "getStatus"   // => "pending"
   query: workflowId :: String name: name :: String -> Dynamic =>
@@ -330,8 +364,8 @@ typed Supervisor subclass: ExduraCore
   /// milliseconds, or `#infinity`. While an execution is suspended, it keeps
   /// waiting.
   ///
-  /// Raises an `Error` with the reason if the workflow failed or was
-  /// cancelled, a `WaitTimeoutError` if the time passes first (it says so if the
+  /// Raises an `Error` with the reason if the workflow failed, or was
+  /// cancelled or terminated, a `WaitTimeoutError` if the time passes first (it says so if the
   /// execution is suspended then), or an
   /// `EventStoreError` if there is no such execution.
   ///
@@ -356,6 +390,7 @@ typed Supervisor subclass: ExduraCore
       #completed -> record result;
       #failed -> self error: "Workflow failed: {record error}";
       #cancelled -> self error: "Workflow cancelled: {workflowId}";
+      #terminated -> self error: "Workflow terminated: {record terminationReason}";
       #running -> self error: "Workflow {workflowId} is still running"
     ]
 
@@ -502,6 +537,15 @@ typed Supervisor subclass: ExduraCore
       of: workflowId
     // It was resumed just now.
     cancelled ifFalse: [self cancel: workflowId]
+    nil
+
+  terminateSuspended: workflowId :: String reason: reason :: String -> Nil =>
+    terminated :: Boolean := self
+      change: #terminateSuspended:reason:
+      withArguments: #(workflowId, reason)
+      of: workflowId
+    // It was resumed just now.
+    terminated ifFalse: [self terminate: workflowId reason: reason]
     nil
 
   notRunning: workflowId :: String -> Never =>

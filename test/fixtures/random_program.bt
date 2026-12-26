@@ -86,7 +86,8 @@ typed Object subclass: RandomProgram
   /// `what` is one of these. `n` chooses among the executions there are, of
   /// which 0 is the workflow itself.
   ///
-  /// - `{#signal, n, name}`, `{#cancel, n}`, `{#query, n}`: a request.
+  /// - `{#signal, n, name}`, `{#cancel, n}`, `{#terminate, n}`, `{#query, n}`: a
+  ///   request.
   /// - `{#kill, n}`: kill the execution's process.
   /// - `{#stale, n}`: kill it while it writes. The write lands later.
   /// - `{#full, n}`: its disk refuses every append for a moment.
@@ -105,6 +106,7 @@ typed Object subclass: RandomProgram
     what := Arbitrary frequency: {
       {8, Arbitrary tuple: {Arbitrary constant: #signal, target, self signalName}},
       {2, Arbitrary tuple: {Arbitrary constant: #cancel, target}},
+      {1, Arbitrary tuple: {Arbitrary constant: #terminate, target}},
       {2, Arbitrary tuple: {Arbitrary constant: #query, target}},
       {6, Arbitrary tuple: {Arbitrary constant: #kill, target}},
       {2, Arbitrary tuple: {Arbitrary constant: #stale, target}},

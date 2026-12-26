@@ -296,6 +296,80 @@ typed TestCase subclass: ExecutionChildBeginTest
       assert: (self engine await: (self childOf: "wf-1")) status
       equals: #completed
 
+  // It waits for the child's first event, as every close does. A second request
+  // and a cancel wait with it, and learn that they came too late.
+  testAParentThatWaitsCanBeTerminated -> Nil =>
+    self hold: (self childOf: "wf-1")
+    self runAll: #({"wf-1", #((self child: "a"), {#hold, "h"})})
+    self awaitHeld: 1
+    core := self engine core
+    table := Ets named: self engine table
+    requests := #(
+      [core terminate: "wf-1" reason: "first"],
+      [core terminate: "wf-1" reason: "second"],
+      [core cancel: "wf-1"]
+    )
+    requests eachWithIndex: [:request :n |
+      sender := (Erlang erlang)
+        spawn: [table at: {#answer, n} put: {ScratchStore reasonFrom: request}]
+      ScratchCore waitFor: "request {n}" until: [self engine isInCall: sender]
+      // It is handled once this is answered.
+      core query: "wf-1" name: "status"
+    ]
+    self
+      assert: (self reasonOf: [core signal: "wf-1" name: "go" payload: 1])
+      equals: {#notRunning, "wf-1"}
+    self
+      assert: (self statusOf: "wf-1")
+      equals: #running
+    self deny: (table includesKey: {#answer, 1})
+    self held open
+    ScratchCore
+      waitFor: "all answers"
+      until: [#(1, 2, 3) allSatisfy: [:n | table includesKey: {#answer, n}]]
+    self assert: (table at: {#answer, 1}) equals: {nil}
+    #(2, 3) do: [:n | self assert: (table at: {#answer, n}) equals: {{#notRunning, "wf-1"}}]
+    self
+      assert: (core getExecution: "wf-1") error
+      equals: "first"
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #ChildWorkflowStarted, #WorkflowTerminated)
+    self
+      assert: (self engine await: (self childOf: "wf-1")) status
+      equals: #completed
+
+  testATerminateIsRefusedIfTheChildCannotStart -> Nil =>
+    child := self childOf: "wf-1"
+    self hold: child
+    self runAll: #({"wf-1", #((self child: "a"), {#hold, "h"})})
+    self awaitHeld: 1
+    core := self engine core
+    table := Ets named: self engine table
+    (Erlang erlang) spawn: [
+      reason := ScratchStore reasonFrom: [core terminate: "wf-1" reason: "stuck"]
+      table at: #answer put: {reason}
+    ]
+    process := self engine processOf: "wf-1"
+    ScratchCore waitFor: "the request" until: [(process fieldAt: #termination) notNil]
+    BlockableStore block: (self path: child)
+    self held open
+    ScratchCore waitFor: "the answer" until: [table includesKey: #answer]
+    self
+      assert: (table at: #answer)
+      equals: {{#suspended, child}}
+    // Suspended now, it can be terminated once the child can start.
+    self
+      assert: (self reasonOf: [core terminate: "wf-1" reason: "stuck"])
+      equals: {#suspended, child}
+    record := core getExecution: "wf-1"
+    self assert: (record suspended includesSubstring: child)
+    self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted, #ChildWorkflowStarted)
+    BlockableStore unblock: (self path: child)
+    core terminate: "wf-1" reason: "stuck"
+    self assert: (self statusOf: "wf-1") equals: #terminated
+    self assert: (self engine await: child) status equals: #completed
+
   // The old run takes no signal any more, so it must not acknowledge one.
   testASignalThatComesMeanwhileIsForTheNextRun -> Nil =>
     self hold: (self childOf: "wf-1")

@@ -301,6 +301,12 @@ typed TestCase subclass: ClosedExecutionsTest
   testAChildIsCancelledWithAParentThatHasMoved -> Nil =>
     self assert: (self childAfter: self cancelled status: #cancelled) status equals: #cancelled
 
+  testAChildIsTerminatedWithAParentThatHasMoved -> Nil =>
+    closing := ScratchStore event: #WorkflowTerminated payload: #{#reason => "stuck"}
+    child := self childAfter: closing status: #terminated
+    self assert: child status equals: #terminated
+    self assert: child error equals: "Parent workflow terminated"
+
   // The folder says how it closed.
   testAChildOfADamagedParentIsCancelledToo -> Nil =>
     self given: "wf-1" steps: #() after: #(self cancelled)
@@ -463,11 +469,19 @@ typed TestCase subclass: ClosedExecutionsTest
     self damage: "Wf-12"
     self given: "wf-cancelled" steps: #() after: #(self cancelled)
     self store markCancelled: (ExecutionRecord new: #{#workflowId => "wf-marked"})
+    self store markTerminated: (ExecutionRecord new: #{#workflowId => "wf-cut"}) reason: "stuck"
     (File writeAll: (self store historyPath: "wf-damaged") contents: "x") unwrap
     self engine restart
     self
       assert: self core statusCounts
-      equals: #{#running => 2, #suspended => 1, #completed => 30, #failed => 1, #cancelled => 2}
+      equals: #{
+        #running => 2,
+        #suspended => 1,
+        #completed => 30,
+        #failed => 1,
+        #cancelled => 2,
+        #terminated => 1
+      }
 
   // === Damage ===
   testADamagedClosedHistoryIsReported -> Nil =>

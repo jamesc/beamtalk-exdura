@@ -251,7 +251,7 @@ typed Object subclass: DurableFile
 
   /// The contents of `path`, or nil if it does not exist.
   ///
-  ///   DurableFile contentsOf: "data/FORMAT"   // => "exdura-4"
+  ///   DurableFile contentsOf: "data/FORMAT"   // => "exdura-5"
   class contentsOf: path :: String -> Binary | Nil =>
     found := self onceFree: [(Erlang file) read_file: path with: #(#raw)]
     found match: [

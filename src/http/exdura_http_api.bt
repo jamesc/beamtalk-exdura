@@ -8,6 +8,7 @@
 /// POST   /api/v1/workflows/:id/signal/:name   signal; the body is the payload
 /// GET    /api/v1/workflows/:id/query/:name    query
 /// POST   /api/v1/workflows/:id/cancel         ask it to cancel
+/// POST   /api/v1/workflows/:id/terminate      end it at once; {"reason": "..."}
 /// POST   /api/v1/workflows/:id/resume         resume a suspended execution
 /// ```
 ///
@@ -101,6 +102,7 @@ typed Value subclass: ExduraHttpApi
       HTTPRoute post: "{one}/signal/:name" handler: [:req | self signal: req],
       HTTPRoute get: "{one}/query/:name" handler: [:req | self query: req],
       HTTPRoute post: "{one}/cancel" handler: [:req | self cancel: req],
+      HTTPRoute post: "{one}/terminate" handler: [:req | self terminate: req],
       HTTPRoute post: "{one}/resume" handler: [:req | self resume: req]
     )
 
@@ -160,9 +162,15 @@ typed Value subclass: ExduraHttpApi
 
   /// Start a workflow from `{"workflowType": "...", "id": "...", "args": [...]}`.
   start: request :: HTTPRequest -> HTTPResponse =>
+    self withObjectIn: request do: [:data | self startFrom: data]
+
+  /// The block's answer for the JSON object in the body of a request, or a 400 if
+  /// the body is anything else.
+  withObjectIn: request :: HTTPRequest
+      do: block :: Block(Dictionary, HTTPResponse) -> HTTPResponse =>
     (ExduraHttpApi parseJsonBody: request body) match: [
       Result ok: data -> data match: [
-        object :: Dictionary -> self startFrom: object;
+        object :: Dictionary -> block value: object;
         _ -> self errorResponse: 400 message: "request body must be a JSON object"
       ];
       Result error: e -> self errorResponse: 400 message: e message
@@ -251,6 +259,21 @@ typed Value subclass: ExduraHttpApi
     self core cancel: (request param: "id")
     self jsonResponse: 202 body: #{"status" => "cancelRequested"}
 
+  /// End an execution at once, for the reason in `{"reason": "..."}`. It has
+  /// closed when this answers.
+  terminate: request :: HTTPRequest -> HTTPResponse =>
+    self
+      withObjectIn: request
+      do: [:data |
+        (data at: "reason" ifAbsent: [nil]) match: [
+          reason :: String -> [
+            self core terminate: (request param: "id") reason: reason
+            self jsonResponse: 200 body: #{"status" => "terminated"}
+          ] value;
+          _ -> self errorResponse: 400 message: "reason must be a string"
+        ]
+      ]
+
   /// Replay a suspended execution with the current code. It answers once the
   /// replay has begun. The execution may be suspended again, so look at its
   /// status for the outcome.
@@ -279,6 +302,7 @@ typed Value subclass: ExduraHttpApi
       "completed" -> #completed;
       "failed" -> #failed;
       "cancelled" -> #cancelled;
+      "terminated" -> #terminated;
       _ -> nil
     ]
 

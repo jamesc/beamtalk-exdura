@@ -23,8 +23,21 @@ typed Value subclass: ClosedFolder
 
   /// The statuses that an execution can close with. Each has a folder.
   ///
-  ///   ClosedFolder statuses   // => #(#completed, #failed, #cancelled)
-  class statuses -> List(ExecutionStatus) => #(#completed, #failed, #cancelled)
+  ///   ClosedFolder statuses   // => #(#completed, #failed, #cancelled, #terminated)
+  class statuses -> List(ExecutionStatus) =>
+    #(#completed, #failed, #cancelled, #terminated)
+
+  /// The statuses that a marker can give to an execution whose history cannot be
+  /// appended to (SPEC.md §6.3). If there is a marker of each, the first one counts.
+  ///
+  ///   ClosedFolder markedStatuses   // => #(#terminated, #cancelled)
+  class markedStatuses -> List(ExecutionStatus) => #(#terminated, #cancelled)
+
+  /// The ending of the marker that says this status.
+  ///
+  ///   ClosedFolder markerEnding: #cancelled   // => ".cancelled"
+  class markerEnding: status :: ExecutionStatus -> String =>
+    ".{status asString}"
 
   /// The names of the 256 folders of a status.
   ///
@@ -71,7 +84,9 @@ typed Value subclass: ClosedFolder
   ///
   ///   closed keysOf: #failed   // => #("order-1", ...)
   keysOf: status :: ExecutionStatus -> List(String) =>
-    endings := status =:= #cancelled ifTrue: [#(".etf", ".cancelled")] ifFalse: [#(".etf")]
+    endings := (ClosedFolder markedStatuses includes: status)
+      ifTrue: [#(".etf", ClosedFolder markerEnding: status)]
+      ifFalse: [#(".etf")]
     keys :: List(String) := #()
     ClosedFolder parts do: [:part |
       found :: List(String) := #()
@@ -94,19 +109,23 @@ typed Value subclass: ClosedFolder
   statusOf: workflowId :: String -> ExecutionStatus | Nil =>
     key := WorkflowId caseKey: (WorkflowId requireAnyId: workflowId)
     name := "{self partOf: key}/{key}"
-    (DurableFile sizeOf: "{self.path}/cancelled/{name}.cancelled") notNil ifTrue: [^#cancelled]
+    ClosedFolder markedStatuses do: [:status |
+      marker := "{self.path}/{status asString}/{name}{ClosedFolder markerEnding: status}"
+      (DurableFile sizeOf: marker) notNil ifTrue: [^status]
+    ]
     ClosedFolder statuses
       detect: [:status | (DurableFile sizeOf: "{self.path}/{status asString}/{name}.etf") notNil]
       ifNone: [nil]
 
-  /// The file of an execution with this ending, or nil if there is none.
+  /// The file of an execution with this ending, or nil if there is none. It does
+  /// not find a marker that another one overrules.
   ///
   ///   closed pathOf: "order-1" ending: ".etf"   // => "data/closed/completed/9f/order-1.etf"
   pathOf: workflowId :: String ending: ending :: String -> String | Nil =>
-    // Only a cancelled execution has a marker.
-    statuses :: List(ExecutionStatus) := ending =:= ".cancelled"
-      ifTrue: [#(#cancelled)]
-      ifFalse: [ClosedFolder statuses]
+    // The marker that counts is in the folder of its own status.
+    marked := ClosedFolder markedStatuses
+      select: [:status | (ClosedFolder markerEnding: status) =:= ending]
+    statuses := marked isEmpty ifTrue: [ClosedFolder statuses] ifFalse: [marked]
     statuses collect: [:status | self pathFor: workflowId status: status ending: ending]
       |> detect: [:file | (DurableFile sizeOf: file) notNil] ifNone: [nil]
 

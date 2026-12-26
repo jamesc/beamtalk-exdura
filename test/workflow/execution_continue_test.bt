@@ -419,7 +419,7 @@ typed TestCase subclass: ExecutionContinueTest
       write: childId
       history: #(self startedChild: childId)
     self engine restart
-    self engine core registry parentClosed: #(childId) cancelled: false!
+    self engine core registry parentClosed: #(childId) as: #ended!
     self assert: (self engine await: childId) error equals: "Parent workflow closed"
 
   // The old run's history stays whole, and the swap is finished later.

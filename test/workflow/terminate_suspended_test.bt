@@ -1,0 +1,254 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// `terminate:reason:` of a suspended execution (SPEC.md §6.3). It takes the same
+/// path as a `cancel:`, whose cases are in `ExecutionSuspendedTest`.
+typed TestCase subclass: TerminateSuspendedTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "terminateSuspendedTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  store -> HistoryStore => ScratchCore storeOf: "terminateSuspendedTest"
+
+  path: name :: String -> String => "{self store dataDir}/events/{name}"
+
+  terminate -> Nil => self engine core terminate: "wf-1" reason: "stuck"
+
+  record: id :: String -> ExecutionRecord => self engine core getExecution: id
+
+  reasonOf: block :: Block(Object) -> Object | Nil =>
+    ScratchStore reasonFrom: block
+
+  put: bytes :: Binary for: id :: String -> Nil =>
+    (File writeBinary: (self path: "{id}.etf") contents: bytes) unwrap
+
+  /// Damage the end of a history on disk, and answer what it was.
+  damage: id :: String -> Binary =>
+    whole := (File readBinary: (self path: "{id}.etf")) unwrap
+    self put: <<whole/binary, 0:128>> for: id
+    whole
+
+  /// Have the engine suspend "wf-1", whose class is not there.
+  givenWithoutClass: events :: List(ExduraEvent) -> Nil =>
+    started := ScratchStore
+      event: #WorkflowStarted
+      payload: #{
+        #workflowId => "wf-1",
+        #workflowType => "NoSuchWorkflow",
+        #args => #(1),
+        #runToken => WorkflowId newRunToken,
+        #parentWorkflowId => nil,
+        #parentClosePolicy => nil
+      }
+    self engine write: "wf-1" history: (events addFirst: started)
+    self engine restart
+    self assert: (self engine await: "wf-1") suspended notNil
+
+  /// Have the engine suspend a running "wf-1", whose history is damaged. Answers
+  /// the history as it was.
+  givenDamaged: steps :: List -> Binary =>
+    self engine run: "wf-1" steps: steps
+    self engine await: "wf-1" event: #WorkflowStarted
+    whole := self damage: "wf-1"
+    self engine restart
+    self assert: (self engine await: "wf-1") suspended notNil
+    whole
+
+  terminated: types :: List(Symbol) -> Nil =>
+    record := self record: "wf-1"
+    self assert: record status equals: #terminated
+    self assert: record error equals: "stuck"
+    self assert: record suspended isNil
+    self assert: record closedAt notNil
+    all := (types addFirst: #WorkflowStarted) add: #WorkflowTerminated
+    self assert: (self engine typesOf: "wf-1") equals: all
+    self deny: (self store isMarked: "wf-1")
+
+  // === With a history that can be read ===
+  testItClosesWithoutTheCodeOfTheWorkflow -> Nil =>
+    self givenWithoutClass: #()
+    core := self engine core
+    self assert: self terminate isNil
+    self terminated: #()
+    self
+      assert: (self reasonOf: [self terminate])
+      equals: {#notRunning, "wf-1"}
+    self
+      assert: ([core resultOf: "wf-1" timeout: 1000] on: Error do: [:e | e message])
+      equals: "Workflow terminated: stuck"
+    self
+      assert: ([core query: "wf-1" name: "status"] on: EventStoreError do: [:e | e message])
+      equals: "The query state of workflow wf-1 is not available: it closed before its body began, or was cancelled or terminated while it was suspended"
+    record := self record: "wf-1"
+    self engine restart
+    self assert: (self record: "wf-1") equals: record
+
+  testACancelRequestInTheHistoryDoesNotCount -> Nil =>
+    self givenWithoutClass: #(ScratchStore event: #CancelRequested payload: #{})
+    self terminate
+    self terminated: #(#CancelRequested)
+
+  // The swap is finished first, as nothing may follow the end of the old run.
+  testInTheMiddleOfAContinueAsNew -> Nil =>
+    path := self path: "wf-1.etf"
+    self engine run: "wf-1" steps: #({#hold, "h"}, {#again, #({#activity, "a"})})
+    self engine awaitHold: "h"
+    BlockableStore blockSwap: path
+    self engine release: "h"
+    self assert: (self engine await: "wf-1") suspended notNil
+    self assert: (self reasonOf: [self terminate]) equals: {#io, path, #eio}
+    self assert: (self record: "wf-1") suspended notNil
+    BlockableStore unblockSwap: path
+    self terminate
+    self terminated: #()
+    self assert: (self engine attemptsOf: "a") equals: 0
+
+  testAnExecutionThatHadClosedKeepsItsStatus -> Nil =>
+    completed := ScratchStore event: #WorkflowCompleted payload: #{#result => 7}
+    self engine write: "wf-1" history: #(ScratchStore started: "wf-1", completed)
+    whole := self damage: "wf-1"
+    self engine restart
+    self put: whole for: "wf-1"
+    self assert: (self reasonOf: [self terminate]) equals: {#notRunning, "wf-1"}
+    self assert: (self record: "wf-1") status equals: #completed
+
+  // The error may pass, so it must not close a good history for good.
+  testAHistoryThatCannotBeTakenOverChangesNothing -> Nil =>
+    self givenWithoutClass: #()
+    path := self path: "wf-1.etf"
+    BlockableStore block: path
+    problem := (Result tryDo: [self terminate]) error
+    self assert: (problem message
+      includesSubstring: "Workflow wf-1 was not terminated, and is still suspended"
+    )
+    self assert: (problem message includesSubstring: "and then terminate it again")
+    {#io, failed, #eisdir} := self reasonOf: [self terminate]
+    self assert: failed equals: "{path}.new"
+    self assert: (self record: "wf-1") status equals: #running
+    BlockableStore unblock: path
+    // What failed does not decide how it closes in the end.
+    self engine core cancel: "wf-1"
+    self
+      assert: (self record: "wf-1") status
+      equals: #cancelled
+    self
+      assert: (self engine typesOf: "wf-1")
+      equals: #(#WorkflowStarted, #CancelRequested, #WorkflowCancelled)
+
+  // Whoever comes first, it closes once, and as the one asked that was answered.
+  testItRacesWithACancelAndAResume -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    timer := ScratchStore event: #TimerStarted payload: #{#duration => 5, #fireAt => 0}
+    script := self engine script: #({#signal, "go", #infinity})
+    ids do: [:id |
+      started := ScratchStore started: id
+      payload := started payload merge: #{#workflowType => "ScriptedWorkflow", #args => #(script)}
+      self engine write: id history: #(started withPayload: payload, timer)
+    ]
+    self engine restart
+    ids do: [:id | self assert: (self engine await: id) suspended notNil]
+    core := self engine core
+    table := Ets named: self engine table
+    ids do: [:id |
+      (Erlang erlang) spawn: [ScratchStore reasonFrom: [core resume: id]]
+      (Erlang erlang) spawn: [table at: id put: {ScratchStore reasonFrom: [core cancel: id]}]
+      reason := self reasonOf: [core terminate: id reason: "stuck"]
+      self assert: (self record: id) isClosed
+      ScratchCore waitFor: "the cancel" until: [table includesKey: id]
+      reason match: [
+        // The cancel may have been recorded before.
+        nil -> self assert: (self record: id) status equals: #terminated;
+        _ -> [
+          self assert: reason equals: {#notRunning, id}
+          self assert: (self record: id) status equals: #cancelled
+          self assert: (table at: id) equals: {nil}
+        ] value
+      ]
+    ]
+
+  // === With a history that cannot be read ===
+  testAMarkerHoldsTheReason -> Nil =>
+    whole := self givenDamaged: #({#activity, "a"})
+    before := self record: "wf-1"
+    marker := self path: "wf-1.terminated"
+    BlockableStore block: marker
+    self assert: (self reasonOf: [self terminate]) equals: {#outcomeUnknown, "wf-1"}
+    self assert: (self record: "wf-1") suspended notNil
+    BlockableStore unblock: marker
+    self terminate
+    record := self record: "wf-1"
+    self
+      assert: record
+      equals: (before withSuspended: nil
+        |> withStatus: #terminated
+        |> withError: "stuck"
+        |> withClosedAt: record closedAt
+      )
+    self
+      assert: (self engine core list: #{#status => #terminated})
+      equals: #(record)
+    // It stays closed, even if the history can be read again.
+    self engine awaitMoved: "wf-1"
+    moved := self store closed pathFor: "wf-1" status: #terminated ending: ".etf"
+    (File writeBinary: moved contents: whole) unwrap
+    self engine restart
+    self assert: (self record: "wf-1") equals: record
+    self assert: (self engine core statusCounts at: #terminated) equals: 1
+
+  testAnExecutionWhoseHistoryIsMissing -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    // The process of the next engine does not begin it anew.
+    self engine restart
+    // It has begun, so its history is read.
+    self engine core query: "wf-1" name: "status"
+    process := self engine processOf: "wf-1"
+    (File delete: (self path: "wf-1.etf")) unwrap
+    process kill
+    self assert: (self engine await: "wf-1") suspended equals: "It has no history"
+    self terminate
+    self assert: (self record: "wf-1") error equals: "stuck"
+    self assert: (self store markedStatusOf: "wf-1") equals: #terminated
+
+  /// Have the engine suspend "wf-1", whose history is damaged, with a child of each
+  /// policy. Answers their ids.
+  givenDamagedParent -> List(String) =>
+    childSteps := #({#uncaught, {#signal, "never", #infinity}})
+    steps :: List := #(#terminate, #requestCancel, #abandon)
+      collect: [:policy | {#child, #c, childSteps, #{#parentClosePolicy => policy}}]
+    self engine run: "wf-1" steps: (steps add: {#signal, "never", #infinity})
+    childIds := self engine awaitChildren: 3 of: "wf-1"
+    childIds do: [:id | self engine await: id event: #WorkflowStarted]
+    self damage: "wf-1"
+    self engine restart
+    self assert: (self engine await: "wf-1") suspended notNil
+    childIds
+
+  familyIsTold: childIds :: List(String) -> Nil =>
+    #[cut, asked, abandoned] := childIds asArray
+    self assert: (self engine await: cut) status equals: #terminated
+    self assert: (self record: cut) error equals: "Parent workflow terminated"
+    self assert: (self engine await: asked) status equals: #cancelled
+    self assert: (self record: abandoned) status equals: #running
+
+  // Nobody can read which children it has, so the registry finds them.
+  testTheChildrenOfAMarkedParentAreTold -> Nil =>
+    childIds := self givenDamagedParent
+    self terminate
+    self familyIsTold: childIds
+
+  // The messages were lost in a crash right after the marker was stored.
+  testTheChildrenFindTheMarkerOfTheirParent -> Nil =>
+    childIds := self givenDamagedParent
+    self store markTerminated: (self record: "wf-1") reason: "stuck"
+    self engine restart
+    self familyIsTold: childIds

@@ -224,8 +224,9 @@ A failure that no `result` asked for does not change how the run closes. It is i
 is logged. While a run waits for its activities it is `#running`, as while it waits for its
 children to begin (§4.7), and a first cancel request still stops them and closes it `cancelled`. An
 activity that is retried without limit can therefore keep a run open until it is cancelled. If a
-cleanup started it, no cancel request ends it, because a second one is ignored (§4.8). The same
-holds for a cleanup that waits for such an activity in `runActivity:`.
+cleanup started it, no cancel request ends it, because a second one is ignored, but `terminate:`
+does (§4.8). The same holds for a cleanup that waits for such an activity in `runActivity:`. So an
+activity that a cleanup starts should have a `#maximumAttempts`.
 
 ### 4.3 Heartbeats
 
@@ -295,8 +296,8 @@ Rules:
    the sender. So does one for a run whose body has ended, while it waits for its activities (§4.2)
    or for its children to begin (§4.7), because nothing can take the signal any more. If a
    continue-as-new follows, the signal is for the next run: the sender waits until that has recorded
-   it. If a cancel request or the close of the parent then ends the execution instead, the sender
-   gets the error at once.
+   it. If a cancel request, a `terminate:` or the close of the parent then ends the execution
+   instead, the sender gets the error at once.
 5. `signal:` answers as soon as `SignalReceived` is appended, which is when the signal
    arrives. A body that computes for a long time between steps does not hold the sender.
 
@@ -329,22 +330,23 @@ the replay has reached, so a query can answer an older state than before the res
 reload has taken the body's code (§7), queries are held until the new body is as far as the old
 one was.
 
-A query on a suspended execution raises `{#notRunning, workflowId}`. A query on a closed
-execution answers from the state it closed with, for as long as the engine keeps that
-execution in memory (§5.3). It raises `{#queryStateNotAvailable, workflowId}` if there is no
-such state: the execution is no longer in memory, or closed before its body began or before the
-engine last started, or was cancelled while it was suspended, or the code of the handler is
-gone because its class was reloaded twice since. Answering it would mean replaying closed
-histories on demand, which the engine does not do.
+A query on a suspended execution raises `{#notRunning, workflowId}`. A query on a closed execution
+answers from the state it closed with, for as long as the engine keeps that execution in memory
+(§5.3). It raises `{#queryStateNotAvailable, workflowId}` if there is no such state: the execution
+is no longer in memory, or closed before its body began or before the engine last started, or was
+cancelled or terminated while it was suspended, or the code of the handler is gone because its class
+was reloaded twice since. Answering it would mean replaying closed histories on demand, which the
+engine does not do.
 
 ### 4.7 Child workflows
 
-`ctx startChildWorkflow: aClass method: #run: with: args` and `…options:` start another
-execution and answer a `ChildWorkflowHandle` without waiting. `handle result` parks until the
-child closes and answers its result, or raises if it failed or was cancelled. For a cancelled
-child, the message is "Child workflow failed: Child workflow cancelled". `handle result: ms`
-does the same with a deadline, under the rules of §4.5. A method other than `#run:`, or an
-option other than `#parentClosePolicy`, raises, and records nothing.
+`ctx startChildWorkflow: aClass method: #run: with: args` and `…options:` start another execution
+and answer a `ChildWorkflowHandle` without waiting. `handle result` parks until the child closes and
+answers its result, or raises if it failed, was cancelled or was terminated. For a cancelled child,
+the message is "Child workflow failed: Child workflow cancelled", and for a terminated one "Child
+workflow failed: Child workflow terminated: " and the reason. `handle result: ms` does the same with
+a deadline, under the rules of §4.5. A method other than `#run:`, or an option other than
+`#parentClosePolicy`, raises, and records nothing.
 
 The child's workflow id is `"<run token>#<n>"`, where the run token is the parent run's
 `runToken` (§4.9) and `n` is the event id of the parent's `ChildWorkflowStarted`. The parent is
@@ -365,28 +367,28 @@ process. Its record's
 Starting a child is idempotent by id. The parent appends `ChildWorkflowStarted`, then has the
 registry start the child with the recorded type and arguments. The registry does so only if there
 is no execution with that id, in memory or on disk. An id has an execution on disk if it has a
-history, meaning a file with at least one complete frame, or a `.cancelled` marker (§6.3), in
+history, meaning a file with at least one complete frame, or a marker (§6.3), in
 `events/` or in `closed/` (§9). The registry knows all those in `events/` from node start (§6.2)
-on, and looks into `closed/` for an id that it does not know. A child that has a `.cancelled`
+on, and looks into `closed/` for an id that it does not know. A child that has a
 marker is never started or resumed, whatever its history holds. A child that has a history and no
 marker is resumed from it, not started again. An existing execution with that id can only be this
 run's child, because the id contains the run token. The parent never raises "already running" for
 its own child, and never restarts a child that has a history.
 
-**A run closes only once each child in its history has its own first event stored**, so no crash
-can lose a child that its parent's history says was started. `startChildWorkflow:` does not wait
-for that, but every closing event does: when the body has returned or failed, when the run was
-cancelled or closes for its own parent, before the swap of a continue-as-new (§4.9), and when a
-suspended execution is cancelled (§6.3). A child that has no execution then is started first.
-A child that has closed since, or that was suspended after its first event, for example because
-its class cannot be found, has begun and holds up nothing. The parent waits for no more than its
-own children's first events, never for their work.
+**A run closes only once each child in its history has its own first event stored**, so no crash can
+lose a child that its parent's history says was started. `startChildWorkflow:` does not wait for
+that, but every closing event does: when the body has returned or failed, when the run was
+cancelled, is terminated or closes for its own parent, before the swap of a continue-as-new (§4.9),
+and when a suspended execution is cancelled or terminated (§6.3). A child that has no execution then
+is started first. A child that has closed since, or that was suspended after its first event, for
+example because its class cannot be found, has begun and holds up nothing. The parent waits for no
+more than its own children's first events, never for their work.
 
-Until then the execution is `#running`. It answers queries, and a cancel request is recorded, or
-a close of its own parent acted on, and can still change how the run closes. The body has ended, so
-§4.5 rule 4 holds for signals. If a child's
-first event cannot be stored, for example because the disk is full, nothing is closed. The parent
-is suspended with that reason (§6.3), and `resume:` goes on from there.
+Until then the execution is `#running`. It answers queries, and a cancel request is recorded, or a
+`terminate:` or a close of its own parent acted on, and can still change how the run closes. The
+body has ended, so §4.5 rule 4 holds for signals. If a child's first event cannot be stored, for
+example because the disk is full, nothing is closed. The parent is suspended with that reason
+(§6.3), and `resume:` goes on from there.
 
 A child reports its close to its parent by message. That message is lost if the parent's
 process is down, so the message is never the only route to the result. When the parent starts a
@@ -399,15 +401,16 @@ for it yet. It discards any other closing input silently (§5.1): a second one f
 child, or one from a child of an earlier run or an earlier execution under the same id, such as
 an `#abandon`ed child that outlived a continue-as-new.
 
-A child closed by a `.cancelled` marker (§6.3) has no closing event in its history. Wherever the
-parent would deliver that child's closing event, whether from its message or from its record,
-the parent builds a `ChildWorkflowFailed` with the error "Child workflow cancelled" instead.
+A child closed by a marker (§6.3) has no closing event in its history. Wherever the parent would
+deliver that child's closing event, whether from its message or from its record, the parent builds a
+`ChildWorkflowFailed` instead, with the error "Child workflow cancelled", or "Child workflow
+terminated: " and the reason. If the marker cannot be read, the reason is "the reason is lost".
 
 `#parentClosePolicy` says what happens to a child still running when its parent closes:
 
 | Policy | Effect |
 |---|---|
-| `#terminate` (default) | The child is stopped without running cleanup. It closes `cancelled` if the parent was cancelled or the child already holds a cancel request, otherwise `failed` with "Parent workflow closed". |
+| `#terminate` (default) | The child is stopped without running cleanup. It closes `terminated` with the reason "Parent workflow terminated" if the parent was terminated. It closes `cancelled` if the parent was cancelled or the child already holds a cancel request, otherwise `failed` with "Parent workflow closed". |
 | `#requestCancel` | The child receives a cancel request (§4.8) and runs its cleanup. |
 | `#abandon` | The child is left running. |
 
@@ -429,7 +432,8 @@ if it is not in memory. If the parent has no execution at all, in neither place,
 goes on running. The policy is recorded in the child's `WorkflowStarted`.
 
 A suspended child has no process, so it stays suspended when its parent closes. It acts on that
-close when it is resumed, or at the next node start. `cancel:` closes it at once (§6.3).
+close when it is resumed, or at the next node start. `cancel:` and `terminate:` close it at once
+(§6.3).
 
 A child's continue-as-new is not a close as far as its parent is concerned. The child sends its
 parent no closing message then. The parent keeps waiting, and receives the outcome of the
@@ -442,7 +446,8 @@ is delivered, the step the body is parked in, or is entering, raises `Cancellati
 every open activity (§4.2) is stopped. The body may catch the error and run further
 steps as cleanup; those are not cancelled. When the body ends, the execution closes
 `cancelled`, whatever the body returned. The same holds when the request was recorded but the
-body returned before it was delivered. A second cancel request is ignored.
+body returned before it was delivered. A second cancel request is ignored. `terminate:` ends an
+execution without cleanup (see below).
 
 How an activity is stopped depends on its options. Without `#heartbeatTimeout`, the attempt is
 killed at once. With it, a running attempt is asked to stop. Its next heartbeat raises
@@ -451,8 +456,8 @@ or is killed within that time. The step raises once every attempt has ended, als
 `sleep:` or waits for something else than an activity, so cleanup never runs beside an activity it
 undoes. The outcome of an attempt that was asked to stop is recorded after `CancelRequested`, but
 nothing is retried. Inputs that arrive meanwhile are recorded, and wait for the next step. If the
-execution's process dies meanwhile, the activities are not run again. A `#terminate` from a parent
-(§4.7) kills all attempts at once in either case.
+execution's process dies meanwhile, the activities are not run again. `terminate:`, and a
+`#terminate` from a parent (§4.7), kill all attempts at once in either case.
 
 The activities are stopped when the request is recorded, even if the body is computing and gets it
 only at its next step. The place of `CancelRequested` in the history therefore decides: an activity
@@ -470,13 +475,51 @@ stopped.
       ]
 ```
 
+Nothing limits how long a cleanup takes. An activity that it runs should have a `#maximumAttempts`
+(§4.2), because one that is retried without limit can keep the execution open for good.
+
+#### Terminating
+
+`ExduraClient terminate: workflowId reason: text` ends an execution at once, without cleanup. It is
+for one that does not end by itself: a cleanup that hangs, waits for a signal or computes without
+end, or a body that catches `CancellationError` and goes on. No `cancel:` has to come before it.
+
+```beamtalk
+client terminate: "order-123" reason: "the payment service is gone"
+```
+
+The execution's process kills the body and every attempt, also those with a `#heartbeatTimeout`, and
+appends `WorkflowTerminated` with the reason. No body code runs after that, not even an `ensure:`.
+What the killed attempts did is unknown, and the history does not say it. The execution closes
+`#terminated`, and its record's `error` is the reason. Its children are treated by their
+`#parentClosePolicy`, as at any close (§4.7).
+
+- **The answer.** `terminate:` answers once `WorkflowTerminated` is stored, so an answered one
+  always holds. If the execution's process dies before that, `terminate:` raises `{#outcomeUnknown,
+  workflowId}`. The execution then goes on after a restart, unless the event was stored, and
+  `terminate:` can be sent again.
+- **Children that have not begun** are waited for first, as at every close (§4.7). The body and the
+  attempts are dead by then. If a child cannot be started, the execution is suspended, and
+  `terminate:` raises `{#suspended, childId}`, as for a suspended execution (§6.3).
+- **During a replay** it ends the replay.
+- **After the body has ended**, while the run waits for its activities or children, it replaces the
+  outcome that would have been recorded. After `continueAsNew:` there is then no next run. During
+  the swap (§9) it waits, and ends the new run.
+- **Two at once.** The first one counts. The other, and a `cancel:` that comes after it, raise
+  `{#notRunning, workflowId}` once the execution has closed.
+- **A suspended execution** is closed without replay (§6.3).
+
+`terminate:` is handled by the execution's process, like every input. A signal handler or a block of
+`waitForCondition:` runs in that process too, and one that computes without end holds up
+`terminate:` as well.
+
 ### 4.9 Continue-as-new
 
 A body that answers `ctx continueAsNew: args` closes the current run and starts a new run of
 the same class under the same workflow id, with `args` and an empty history. This is the only
 mechanism for bounding history length. Signals recorded but not consumed in the old run are not
-carried over. The execution's process goes on with the new run, so a signal, a cancel request
-or a query that arrives during the swap (§9) goes to the new run.
+carried over. The execution's process goes on with the new run, so a signal, a cancel request, a
+`terminate:` or a query that arrives during the swap (§9) goes to the new run.
 
 Each run has a run token, a string that no other run of any execution has: 16 random bytes,
 hex-encoded, generated when the run starts, whether by `start:` or by a continue-as-new. It is
@@ -541,6 +584,7 @@ these types:
 | `WorkflowCompleted` | `result` | the body returns |
 | `WorkflowFailed` | `error` | an error leaves the body, or a `#terminate` child's parent closed |
 | `WorkflowCancelled` | `workflowId` | the body ends after a cancel request, a suspended execution is cancelled (§6.3), or the parent of a `#terminate` child closes (§4.7) |
+| `WorkflowTerminated` | `reason` | an execution is terminated (§4.8, §6.3), or the parent of a `#terminate` child is terminated (§4.7) |
 | `WorkflowContinuedAsNew` | `args` | the body answers `continueAsNew:` |
 | `ActivityScheduled` | `activityClass`, `selector`, `args`, `options` | `runActivity:…`, `startActivity:…` |
 | `ActivityCompleted` | `commandId`, `result` | the activity succeeds |
@@ -556,7 +600,7 @@ these types:
 | `CancelRequested` | none | a cancel request arrives, or a suspended execution is cancelled (§6.3) |
 | `ChildWorkflowStarted` | `childWorkflowId`, `workflowType`, `args`, `parentClosePolicy` | `startChildWorkflow:…` |
 | `ChildWorkflowCompleted` | `childWorkflowId`, `result` | the child completes |
-| `ChildWorkflowFailed` | `childWorkflowId`, `error` | the child fails or is cancelled |
+| `ChildWorkflowFailed` | `childWorkflowId`, `error` | the child fails, is cancelled or is terminated |
 | `VersionMarker` | `name`, `version` | a version point records (§4.10) |
 | `ValueRecorded` | `kind` (`#now` or `#random`), `value` | `ctx now`, `ctx random` |
 
@@ -565,15 +609,15 @@ to its command when other events lie between them. The events of activities that
 between each other, in the order in which the execution's process recorded them.
 
 A history ends with exactly one closing event: `WorkflowCompleted`, `WorkflowFailed`,
-`WorkflowCancelled` or `WorkflowContinuedAsNew`. It is appended only once every child in the history
-has begun (§4.7) and no activity is open (§4.2). Nothing is appended
+`WorkflowCancelled`, `WorkflowTerminated` or `WorkflowContinuedAsNew`. It is appended only once
+every child in the history has begun (§4.7) and no activity is open (§4.2). Nothing is appended
 after it, and an event that follows it is damage (§9). An input that reaches an execution's process
 after the closing event is not recorded, unless that event is a `WorkflowContinuedAsNew`, whose next
 run gets it (§4.9):
 
-- a signal or cancel request, whose sender is waiting for an answer, is answered with the
-  same structured "not running" error as §4.5 rule 4, so the sender never hangs and is never
-  told the input was recorded;
+- a signal, a cancel request or a `terminate:`, whose sender is waiting for an answer, is answered
+  with the same structured "not running" error as §4.5 rule 4, so the sender never hangs and is
+  never told the input was recorded;
 - an input with no one waiting for it, such as a late activity result, a child's closing
   message or a terminate message, is discarded silently. So is a child's closing message
   that reaches a run whose history has no `ChildWorkflowStarted` for that child (§4.7), even
@@ -609,18 +653,19 @@ The consequence is the property replay depends on: **the order of events in a hi
 order in which the body could observe them.** Between two steps the body sees a fixed set of
 variables, because no signal handler runs there. If the body returns before an input it
 recorded is delivered, that input is never acted on, live or on replay. The one exception is a
-`CancelRequested`: an execution whose history holds one closes `cancelled` (§4.8).
+`CancelRequested`: an execution whose history holds one closes `cancelled` (§4.8), unless it is
+terminated.
 
 ### 5.3 Execution records
 
-Each execution has a record: `workflowId`, `workflowType`, `args`, `runToken`, `status`
-(`#running`, `#completed`, `#failed`, `#cancelled`), `suspended` (the reason, or `nil`; §6.3),
-`delayed` (why an open activity cannot start, or `nil`; §4.2), `result`,
-`error`, `parentWorkflowId`, `parentClosePolicy`, `startedAt`, `closedAt`. Records
-are held in memory only. They are a view of the histories, never a second store. There is one
-exception to "memory only": the `.cancelled` marker (§6.3). It closes an execution whose
-history cannot be appended to, and a record built for that execution is `#cancelled`. No
-separate record store is written.
+Each execution has a record: `workflowId`, `workflowType`, `args`, `runToken`, `status` (`#running`,
+`#completed`, `#failed`, `#cancelled`, `#terminated`), `suspended` (the reason, or `nil`; §6.3),
+`delayed` (why an open activity cannot start, or `nil`; §4.2), `result`, `error`,
+`parentWorkflowId`, `parentClosePolicy`, `startedAt`, `closedAt`. Records are held in memory only.
+They are a view of the histories, never a second store. There is one exception to "memory only": the
+`.cancelled` or `.terminated` marker (§6.3). It closes an execution whose history cannot be appended
+to, and a record built for that execution has the marker's status. No separate record store is
+written.
 
 **Open executions, suspended ones included, are always in memory.** At node start the event
 store reads every history in `events/` and builds its record. The registry owns the table of
@@ -631,15 +676,14 @@ covers a process that crashed between appending its closing event and updating t
 the history is closed, the restarted process reports that, which answers any waiting result
 handles, tells the run's children (§4.7), and stops.
 
-**Closed executions are read when somebody asks.** Once an execution has closed, its files move
-to `closed/` (§9). The registry keeps the 1,000 executions that closed last in memory, with
-their query state (§4.6), and drops older ones. It drops none whose files have not moved yet, or
-moved less than 2 seconds ago (§9).
-For an id that it does not know, `getExecution:`, `handle result`, `signal:`, `cancel:`,
-`resume:`, `query:`, the HTTP routes, and a parent or child that needs the record (§4.7) look
-into `closed/`, read that one history or marker, and build the record from it. The caller's
-process does the reading, not the registry, so a long history holds up nobody else. The answer
-is the one that memory would have given, except for `query:`, which raises
+**Closed executions are read when somebody asks.** Once an execution has closed, its files move to
+`closed/` (§9). The registry keeps the 1,000 executions that closed last in memory, with their query
+state (§4.6), and drops older ones. It drops none whose files have not moved yet, or moved less than
+2 seconds ago (§9). For an id that it does not know, `getExecution:`, `handle result`, `signal:`,
+`cancel:`, `terminate:`, `resume:`, `query:`, the HTTP routes, and a parent or child that needs the
+record (§4.7) look into `closed/`, read that one history or marker, and build the record from it.
+The caller's process does the reading, not the registry, so a long history holds up nobody else. The
+answer is the one that memory would have given, except for `query:`, which raises
 `{#queryStateNotAvailable, workflowId}`.
 
 The cost of a start, and the memory that the engine uses, therefore depend on the number of
@@ -705,7 +749,7 @@ complete frame is deleted. A closed history that is still in `events/` is fsynce
 `closed/` once the engine answers requests (§9). A history whose last event is
 `WorkflowContinuedAsNew` is a continue-as-new whose swap (§9) did not finish. The engine finishes
 it, starting the new run from the event's `args` with a fresh run token. An execution that has a
-`.cancelled` marker gets its record from that, and its history is left alone. Third, every
+marker (§6.3) gets its record from that, and its history is left alone. Third, every
 execution whose history has no closing event is resumed this way
 ([BT-6647](https://linear.app/beamtalk/issue/BT-6647)). Requests wait until the records are built.
 Because all swaps are finished before anything is resumed, a child that checks its parent at resume
@@ -753,57 +797,59 @@ execution that is not suspended it raises `{#notSuspended, workflowId}`. Of two 
 and queries of it, raise `{#notRunning, workflowId}`. A parent waiting on a suspended child
 keeps waiting, and so does `handle result`.
 
-`cancel:` on a suspended execution closes it without replay. The engine appends
-`CancelRequested`, unless the history has one, and `WorkflowCancelled`, then applies the close
-policy to the execution's running children (§4.7). That is how an execution whose class is gone
-for good, or whose history stays unreadable, is ended. A child that the history has a
-`ChildWorkflowStarted` for, but that has no execution, is started before that, as on a resume
-(§4.7). If it cannot be, nothing is closed: `cancel:` raises `{#suspended, childId}`, and the
-execution stays suspended and can be cancelled again. If the history is damaged or missing,
-nothing can be appended to it, so the close is recorded in a marker file, `<name>.cancelled`
-beside it. Such a history does not tell which children there should be, so none is started then.
-If a file operation fails while the history is taken over (§9), as on a full disk,
-nothing is written. `cancel:` then raises `{#io, path, posix}`, and the execution stays
-suspended and can be cancelled again once the cause is fixed. If the file can never be opened
-or read again, an operator moves it out of `events/` and then calls `cancel:`, because the
-history now counts as missing. Both happen while the engine runs: after a node start, an id
-with no file has no execution. The marker's record then has only what the engine knew. No
-`resume:` of the execution should be under way meanwhile. A process that one has started may
-run the open activities again. It finds the file gone at its next append (§9), and
-acknowledges nothing after that; an append that was already under way is in the moved file. A
-`cancel:` that reaches such a process raises `{#outcomeUnknown, workflowId}`, and the next one
-writes the marker.
+`cancel:` and `terminate:` on a suspended execution close it without replay. For `cancel:`, the
+engine appends `CancelRequested`, unless the history has one, and `WorkflowCancelled`. For
+`terminate:`, it appends only `WorkflowTerminated`, also if the history has a `CancelRequested`. The
+rest of this section holds for both, and says `cancel:`. The engine then applies the close policy to
+the execution's running children (§4.7). That is how an execution whose class is gone for good, or
+whose history stays unreadable, is ended. A child that the history has a `ChildWorkflowStarted` for,
+but that has no execution, is started before that, as on a resume (§4.7). If it cannot be, nothing
+is closed: `cancel:` raises `{#suspended, childId}`, and the execution stays suspended and can be
+cancelled again. If the history is damaged or missing, nothing can be appended to it, so the close
+is recorded in a marker file beside it, `<name>.cancelled` or `<name>.terminated`. Such a history
+does not tell which children there should be, so none is started then. If a file operation fails
+while the history is taken over (§9), as on a full disk, nothing is written. `cancel:` then raises
+`{#io, path, posix}`, and the execution stays suspended and can be cancelled again once the cause is
+fixed. If the file can never be opened or read again, an operator moves it out of `events/` and then
+calls `cancel:`, because the history now counts as missing. Both happen while the engine runs: after
+a node start, an id with no file has no execution. The marker's record then has only what the engine
+knew. No `resume:` of the execution should be under way meanwhile. A process that one has started
+may run the open activities again. It finds the file gone at its next append (§9), and acknowledges
+nothing after that; an append that was already under way is in the moved file. A `cancel:` that
+reaches such a process raises `{#outcomeUnknown, workflowId}`, and the next one writes the marker.
 
 A `cancel:` that arrives while an execution is replayed, as after `resume:`, is recorded, and
 the workflow handles it once the replay is done. If the replay suspends the execution instead,
 the engine closes it like any suspended one. If a file operation fails then, the execution
 stays suspended, and the request holds for the replay after the next `resume:`. If the engine
 dies between the answer to `cancel:` and that close, the execution can be suspended after the
-restart with the request in its history. Another `cancel:` then closes it.
+restart with the request in its history. Another `cancel:` then closes it. A `terminate:` that
+arrives during a replay ends it (§4.8). If the replay suspends the execution first, the execution is
+closed like any suspended one.
 
-The marker holds the execution's record as it stood at `cancel:`. That is every field the
-engine knew, which may be only the workflow id. It always includes `workflowId`, and it
-includes `workflowType`, `args`, `runToken`, `parentWorkflowId`, `parentClosePolicy` and
-`startedAt` when they could be read from the history's first frame. Fields that could not be
-read are `nil`. The marker is written to a temporary file, fsynced, renamed, and followed by a
-directory fsync. It is written once and never changed. If it cannot be written, `cancel:`
-raises `{#outcomeUnknown, workflowId}` and the execution stays suspended. If the process that
-writes it is killed, the marker may still appear after that error, and it counts. At node
-start, an execution with that marker is `#cancelled`, with its record taken from the marker. It
-is neither resumed nor suspended. The marker wins over the history, even if the history later
-becomes readable again. The marker and what is left of the history move to `closed/` like the
-files of any closed execution (§9). To bring such an execution back, an operator moves its
-history back to `events/<name>.etf` and deletes the marker while the node is down.
+The marker holds the execution's record as it stood at `cancel:`. That is every field the engine
+knew, which may be only the workflow id. It always includes `workflowId`, and it includes
+`workflowType`, `args`, `runToken`, `parentWorkflowId`, `parentClosePolicy` and `startedAt` when
+they could be read from the history's first frame. Fields that could not be read are `nil`. The
+record in a `.terminated` marker has the reason as its `error`. The marker is written to a temporary
+file, fsynced, renamed, and followed by a directory fsync. It is written once and never changed. If
+it cannot be written, `cancel:` raises `{#outcomeUnknown, workflowId}` and the execution stays
+suspended. If the process that writes it is killed, the marker may still appear after that error,
+and it counts. At node start, an execution with that marker is `#cancelled` or `#terminated`, by the
+marker's name, with its record taken from the marker. If such a late marker leaves an execution with
+both, `.terminated` counts. It is neither resumed nor suspended. The marker wins over the history,
+even if the history later becomes readable again. The marker and what is left of the history move to
+`closed/` like the files of any closed execution (§9). To bring such an execution back, an operator
+moves its history back to `events/<name>.etf` and deletes the marker while the node is down.
 
-Once the marker is durable, the engine sends the close-policy messages to the execution's
-running children, which it finds by their `parentWorkflowId`. If the execution's own
-`parentWorkflowId` is known, it also sends the parent the closing message (§4.7). These
-messages can be lost, so recovery does not depend on them, and they are not sent again. A child
-checks its parent at every resume (§4.7) and sees a `#cancelled` record. A parent reads the
-child's record when it reconciles. An execution that learns of a close in both ways acts on it
-once: a closed child ignores a terminate message, a second cancel request is ignored, and a
-parent discards a second closing input. If `parentWorkflowId` is `nil`, the parent learns of
-the close only when it reconciles.
+Once the marker is durable, the engine sends the close-policy messages to the execution's running
+children, which it finds by their `parentWorkflowId`. If the execution's own `parentWorkflowId` is
+known, it also sends the parent the closing message (§4.7). These messages can be lost, so recovery
+does not depend on them, and they are not sent again. A child checks its parent at every resume
+(§4.7) and sees a `#cancelled` or `#terminated` record. A parent reads the child's record when it
+reconciles. An execution that learns of a close in both ways acts on it once: a closed child ignores
+a terminate message, a second cancel request is ignored, and a parent discards a second closing
+input. If `parentWorkflowId` is `nil`, the parent learns of the close only when it reconciles.
 
 ## 7. Runtime structure
 
@@ -834,7 +880,7 @@ the close only when it reconciles.
   as `fireAt` and `deadline` are wall-clock milliseconds. A delay longer than the runtime's
   limit for one scheduled message (2³²−1 ms, about 49.7 days) is scheduled in parts.
 - **A registry** maps workflow ids to execution processes. It starts executions, lists them
-  and routes signals, queries and cancel requests. It never waits on an execution.
+  and routes signals, queries, cancel requests and `terminate:`. It never waits on an execution.
 - **The event store** holds the functions that append and read histories and execution records
   (§9).
 
@@ -891,7 +937,7 @@ is suspended as after a restart.
 No two living processes run one execution: the registry admits a new process only when the last
 one is dead. There is one exception. If the registry and the supervisor of the executions are
 killed at almost the same moment, nobody stops the old processes. An old one finds at its next
-append that its history has a new file (§9), appends nothing, and dies. Only a `.cancelled`
+append that its history has a new file (§9), appends nothing, and dies. Only a
 marker that it writes still counts (§6.3). Its activity may have run at the same time as the
 new one's.
 
@@ -911,6 +957,7 @@ handle result: 30000     // the same, with a deadline in milliseconds
 client signal: "order-123" name: "approve" payload: #{#approver => "alice"}
 client query: "order-123" name: "getStatus"
 client cancel: "order-123"
+client terminate: "order-123" reason: "the cleanup hangs"   // at once, without cleanup (§4.8)
 client resume: "order-123"     // replay a suspended execution (§6.3)
 client list: #{#status => #running, #workflowType => "OrderWorkflow"}
 client statusCounts            // => #{#running => 3, #suspended => 1, #completed => 120, ...}
@@ -925,7 +972,8 @@ client destroy
   has an execution, running or closed, and for an id outside the allowed set (§4.7). An id is
   never reused, so every history is kept and a closed execution's file is never replaced. To
   run the same work again, choose a new id.
-- `handle result` answers the result, or raises if the workflow failed or was cancelled.
+- `handle result` answers the result, or raises if the workflow failed, was cancelled or was
+  terminated. For a terminated one the message is "Workflow terminated: " and the reason.
   After a continue-as-new it follows the workflow id to the new run and answers that run's
   outcome. A handle names only a workflow id, so it still works after a node restart.
   While the workflow is suspended (§6.3), it keeps waiting, because the workflow can still
@@ -933,6 +981,8 @@ client destroy
   with `suspended` set. If the workflow is suspended when the deadline passes, the
   `WaitTimeoutError` says why, and its `reason` is `{#suspended, workflowId, why}`. It is nil for a
   workflow that is only slow.
+- `terminate:reason:` answers `nil` once the workflow has closed `#terminated` (§4.8). The reason is
+  a String. Anything else raises an `Error`, and nothing is done.
 - `list:` filters on `#status` and `#workflowType`; both are optional. The records come in the
   order of their ids, compared without regard to case. `#limit` is the most records to answer,
   and `#after` is an id: the answer begins with the next one. Without `#limit` it answers all.
@@ -942,12 +992,12 @@ client destroy
   reads closed histories in the order of their ids until it has `#limit` records. With
   `#workflowType`, it also reads those of other types on the way, so a page of a rare type can
   read every closed history.
-- `statusCounts` answers a dictionary with the number of executions that are `#running`, `#suspended`
-  (which are also counted as `#running`), `#completed`, `#failed` and `#cancelled`. It counts
-  each id once. The registry answers the open executions, and the closed ones that have not
-  moved yet. The caller's process then lists the names in `closed/`, takes all files of one
-  `<key>` as one execution with that folder's status, and leaves out the ids that the registry
-  answered, compared in lower case. It reads no file.
+- `statusCounts` answers a dictionary with the number of executions that are `#running`,
+  `#suspended` (which are also counted as `#running`), `#completed`, `#failed`, `#cancelled` and
+  `#terminated`. It counts each id once. The registry answers the open executions, and the closed
+  ones that have not moved yet. The caller's process then lists the names in `closed/`, takes all
+  files of one `<key>` as one execution with that folder's status, and leaves out the ids that the
+  registry answered, compared in lower case. It reads no file.
 
 The HTTP API, when `#http` is given, exposes the same operations as JSON:
 
@@ -959,6 +1009,7 @@ GET    /api/v1/workflows/:id/history        event history
 POST   /api/v1/workflows/:id/signal/:name   signal; the body is the payload
 GET    /api/v1/workflows/:id/query/:name    query
 POST   /api/v1/workflows/:id/cancel         cancel
+POST   /api/v1/workflows/:id/terminate      terminate; the body is {"reason": "..."}
 POST   /api/v1/workflows/:id/resume         resume a suspended execution
 ```
 
@@ -966,7 +1017,7 @@ POST   /api/v1/workflows/:id/resume         resume a suspended execution
 start of a fragment, so it is sent as `%23`.
 
 `cancel` answers `{"status": "cancelRequested"}`, because the workflow's cleanup may still run
-(§4.8).
+(§4.8). `terminate` answers `{"status": "terminated"}`, because the workflow has closed.
 
 The list route answers at most 100 executions unless `?limit=`, from 1 to 1,000, says otherwise.
 If there are more, the answer has `next`, the value for `?after=` with the same filters. An answer
@@ -1005,20 +1056,20 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   header and then the ETF bytes. The frame's header holds a 4-byte length of the ETF bytes, a
   4-byte CRC32 of that length, and a 4-byte CRC32 of the ETF bytes. All three fields are
   big-endian. A file without the 21 bytes is damaged (see below).
-- `<name>` is the workflow id. Caller-chosen ids are at most 200 ASCII characters, and child
-  ids are at most about 45, so every name stays under the 255-byte file name limit, even with
-  the longest ending of a staging file added. The `.cancelled` marker (§6.3) is the only status
+- `<name>` is the workflow id. Caller-chosen ids are at most 200 ASCII characters, and child ids are
+  at most about 45, so every name stays under the 255-byte file name limit, even with the longest
+  ending of a staging file added. A `.cancelled` or `.terminated` marker (§6.3) is the only status
   that an execution keeps on disk outside its history.
 - **Closed executions** have a folder of their own. Their files are at
-  `<dataDir>/closed/<status>/<xx>/<key>.etf`, where `<status>` is `completed`, `failed` or
-  `cancelled`, `<key>` is the workflow id in lower case, and `<xx>` is the first two hexadecimal
+  `<dataDir>/closed/<status>/<xx>/<key>.etf`, where `<status>` is `completed`, `failed`, `cancelled`
+  or `terminated`, `<key>` is the workflow id in lower case, and `<xx>` is the first two hexadecimal
   digits of the SHA-256 of `<key>`, which spreads the files over 256 folders. The bytes of a file
   are those that it had in `events/`. The id as the caller wrote it is in the `WorkflowStarted`
-  event. A `.cancelled` marker and an `.etf.torn` file move with their history and keep their
-  endings. So the place of a file says that the execution is closed and how, nothing has to be read
-  to know it, and four lookups by name tell whether an id is taken, in any spelling.
+  event. A marker and an `.etf.torn` file move with their history and keep their endings. So the
+  place of a file says that the execution is closed and how, nothing has to be read to know it, and
+  a few lookups by name tell whether an id is taken, in any spelling.
 - **All folders under `closed/` exist before anything moves.** The engine creates `closed/`, the
-  three status folders and the 256 in each of them before it writes `FORMAT`, and fsyncs each folder
+  four status folders and the 256 in each of them before it writes `FORMAT`, and fsyncs each folder
   that got new entries, `<dataDir>` included. If that is cut short, there is no `FORMAT` yet, and the
   next start does all of it again. So a move never creates a folder. If one is missing later, the
   move fails. If `closed/` itself is missing, `connect:` raises `{#io, path, #enoent}`, because the ids
@@ -1029,7 +1080,7 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   1. Each file is linked into its new folder. If the name is there already, from a move that was cut
      short, it stays as it is, because the events of a closed history never change.
   2. The new folder is fsynced, also when every name was there already.
-  3. The names in `events/` are deleted: `.etf.torn` first, then `.etf`. If there is a `.cancelled`
+  3. The names in `events/` are deleted: `.etf.torn` first, then `.etf`. If there is a
      marker, `events/` is then fsynced, and the marker is deleted last.
 
   Until step 2 is done, everything is still in `events/`, so no crash and no power loss leaves an
@@ -1038,7 +1089,7 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   marker's deletion is needed, because a history that came back without its marker would look open.
   An `.etf.torn` that came back alone is deleted at node start, if `closed/` has it.
 - **Who moves.** The registry has a move made for every close that it learns of while the files are in
-  `events/`: from the execution's process, from a cancel of a suspended execution, or from the
+  `events/`: from the execution's process, from the close of a suspended execution, or from the
   histories read at node start. A part of the engine of its own does the moves (§7), up to 16
   executions at a time, so that their fsyncs share the disk. The registry drops a record from memory
   only after it has heard that the files have moved. If a move fails, as on a full disk, that is
@@ -1084,14 +1135,14 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   place meanwhile, the take-over starts again with that. One window is accepted: a file that
   appears between the last look and the rename, two system calls apart, is replaced with what
   it holds.
-- **Staging files.** A new file is written as `<name>.etf.<n>.new`, `<name>.cancelled.<n>.new`
-  or `<name>.etf.torn.<n>.new` in the directory `events/staging/`, and then renamed into
-  `events/`. `<n>` differs each time, so a late write of a dead process never touches the staging
-  file of another. Only `events/` is fsynced after the rename: a staging file that a power loss
-  brings back is one that a crash left. `events/staging/` is inside `events/` so that both are on
-  one file system, without which there is no atomic rename. A rename or delete that a dead process
-  asked for is waited for first. Node start deletes all staging files that are left. The
-  process that follows one that died deletes those of its own execution. Both list only
+- **Staging files.** A new file is written as `<name>.etf.<n>.new`, `<name>.cancelled.<n>.new`,
+  `<name>.terminated.<n>.new` or `<name>.etf.torn.<n>.new` in the directory `events/staging/`, and
+  then renamed into `events/`. `<n>` differs each time, so a late write of a dead process never
+  touches the staging file of another. Only `events/` is fsynced after the rename: a staging file
+  that a power loss brings back is one that a crash left. `events/staging/` is inside `events/` so
+  that both are on one file system, without which there is no atomic rename. A rename or delete that
+  a dead process asked for is waited for first. Node start deletes all staging files that are left.
+  The process that follows one that died deletes those of its own execution. Both list only
   `events/staging/`, so that takes no longer with many histories.
 - **Permissions.** New files can be read and written by their owner only (`0600`). A file that
   replaces another keeps the mode of the old one. If the file system refuses to set a mode, the
@@ -1108,17 +1159,16 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   `{#fileLimit, limit}`, and the id is free. After that it waits like the rest. The node logs that something waits, at most once a minute. At its start the engine loads
   the code it may use, because that needs files too. It also logs a warning if the limit is below
   the number of executions that it resumes, plus 100.
-- Any other write or fsync that fails without a crash, such as ENOSPC, EIO or a failed fsync, is fatal
-  for that execution. Its process stops without appending anything more, the caller gets an
-  error, and the execution is suspended (§6.3). A failed fsync is never retried, because a
-  retry can report success for data the kernel already dropped. An append that reported an
-  error may or may not be in the history. A complete frame can reach the disk before its fsync
-  fails, and resume or node start then reads it as part of the history. A torn tail it left is
-  removed when the history is taken over next. A `signal:` or `cancel:` whose append failed
-  raises the structured "outcome unknown" error (§4.5). A caller that retries after it may
-  record the input twice, so an input is delivered at least once across such a failure, not
-  exactly once. A signal handler that must not run twice should check the payload for a key it
-  has already seen.
+- Any other write or fsync that fails without a crash, such as ENOSPC, EIO or a failed fsync, is
+  fatal for that execution. Its process stops without appending anything more, the caller gets an
+  error, and the execution is suspended (§6.3). A failed fsync is never retried, because a retry can
+  report success for data the kernel already dropped. An append that reported an error may or may
+  not be in the history. A complete frame can reach the disk before its fsync fails, and resume or
+  node start then reads it as part of the history. A torn tail it left is removed when the history
+  is taken over next. A `signal:`, `cancel:` or `terminate:` whose append failed raises the
+  structured "outcome unknown" error (§4.5). A caller that retries after it may record the input
+  twice, so an input is delivered at least once across such a failure, not exactly once. A signal
+  handler that must not run twice should check the payload for a key it has already seen.
 - A full disk therefore suspends every execution that writes while the disk is full, and every
   one whose process starts then, because a take-over needs space. Each of them needs `resume:`
   once there is space again, or a node start.
@@ -1147,7 +1197,7 @@ An unexpected error is a 500 that says only "internal error". Its message is in 
   `WorkflowContinuedAsNew`, which node start (§6.2) or the execution's next process finishes,
   or the new run's file.
 
-The engine writes `<dataDir>/FORMAT` holding `exdura-4` when it first uses a data directory, and
+The engine writes `<dataDir>/FORMAT` holding `exdura-5` when it first uses a data directory, and
 before any event file exists. It is written to a temporary file, which is fsynced, renamed and
 followed by a directory fsync. If the file is empty or holds anything else, `connect:` raises
 `{#wrongFormat, dataDir, found}`, with the value it found, and touches nothing. Data of another
@@ -1195,7 +1245,7 @@ The lock does not protect:
 | `CancellationError` | in the body, at the step where a cancel request is delivered; in an activity with `#heartbeatTimeout` that heartbeats after cancellation |
 | `NonDeterminismError` | never raised in the body. The engine reports it when replay finds a command that does not match (§6.3), and it suspends the execution, never fails it |
 | `WaitTimeoutError` | in the body, when a wait's deadline passes; from `handle result: ms`, when its deadline passes |
-| `Error` with the reason in its message | in the body, when an activity or a child fails; from `handle result`, when the workflow failed or was cancelled |
+| `Error` with the reason in its message | in the body, when an activity or a child fails; from `handle result`, when the workflow failed, was cancelled or was terminated |
 | `EventStoreError` | from the client API, with one of the reasons below |
 
 Errors that cross the client API are structured errors, never `nil`. The `reason` of an
@@ -1204,23 +1254,23 @@ Errors that cross the client API are structured errors, never `nil`. The `reason
 | Reason | Raised |
 |---|---|
 | `{#engineNotRunning}` | by any request, when the engine has stopped or is starting again. The request did nothing |
-| `{#outcomeUnknown, workflowId}` | by `start:`, `signal:`, `cancel:` and `resume:`, when the append failed or a process died before it answered. The request may or may not have been recorded. Also by `query:`, when the process died, although a query records nothing |
+| `{#outcomeUnknown, workflowId}` | by `start:`, `signal:`, `cancel:`, `terminate:` and `resume:`, when the append failed or a process died before it answered. The request may or may not have been recorded. Also by `query:`, when the process died, although a query records nothing |
 | `{#processLimit, limit}` | by `start:`, when the node has as many processes as it may have (`limit`, set by `erl +P`), so the execution's process could not start. Nothing was recorded, and the id is free |
 | `{#fileLimit, limit}` | by `start:`, when the node could open no file for 30 seconds, because it has as many open as it may have (`limit`, set by `ulimit -n`), or the system has (§9). Nothing was recorded, and the id is free |
 | `{#unknownExecution, workflowId}` | by any request for an id that has no execution |
-| `{#notRunning, workflowId}` | by `signal:` and `cancel:` on a closed execution, by `signal:` and `query:` on a suspended one, and by `signal:` once the body has ended and no next run follows (§4.5). The request did nothing |
+| `{#notRunning, workflowId}` | by `signal:`, `cancel:` and `terminate:` on a closed execution, by `signal:` and `query:` on a suspended one, and by `signal:` once the body has ended and no next run follows (§4.5). The request did nothing |
 | `{#notSuspended, workflowId}` | by `resume:` on an execution that is running or closed |
 | `{#invalidWorkflowId, id}` | by `start:`, for an id outside the allowed set (§4.7), and by `list:`, for an `#after` that is neither such an id nor that of a child |
 | `{#invalidLimit, limit}` | by `list:`, for a `#limit` that is not an integer of 1 or more |
 | `{#executionExists, id}` | by `start:`, for an id that has an execution, or differs from that of one only in case |
-| `{#suspended, workflowId}` | by `start:`, when the execution was suspended before its start was acknowledged. It may or may not be in the history. By `cancel:` on a suspended execution, with the id of a child that it had recorded and that could not be started. Nothing was closed, and the execution is still suspended (§6.3) |
+| `{#suspended, workflowId}` | by `start:`, when the execution was suspended before its start was acknowledged. It may or may not be in the history. By `cancel:` on a suspended execution, and by `terminate:`, with the id of a child that it had recorded and that could not be started. Nothing was closed, and the execution is suspended (§4.8, §6.3) |
 | `{#unknownQuery, workflowId, name}` | by `query:`, when there is no handler of that name |
 | `{#queryFailed, workflowId, name}` | by `query:`, when the handler raises |
 | `{#queryStateNotAvailable, workflowId}` | by `query:`, when a closed execution has no query state any more (§4.6) |
 | `{#damaged, workflowId, offset}` | by a request for the record, result or history of a closed execution whose history cannot be read (§9) |
 | `{#wrongFormat, dataDir, found}` | by `connect:`, for a data directory of another format, or one that is not empty and has no `FORMAT` (§9) |
 | `{#directoryInUse, dataDir, holder}` | by `connect:`, when another engine uses the data directory (§9) |
-| `{#io, path, posix}` | by `connect:`, when a file operation fails. By `cancel:` on a suspended execution, when its history could not be taken over: nothing was recorded, and it is still suspended (§6.3). Any other failed file operation suspends its execution (§9) |
+| `{#io, path, posix}` | by `connect:`, when a file operation fails. By `cancel:` and `terminate:` on a suspended execution, when its history could not be taken over: nothing was recorded, and it is still suspended (§6.3). Any other failed file operation suspends its execution (§9) |
 
 A damaged or missing history of an open execution raises nothing at the client. It suspends
 the execution, and the record's `suspended` says why.
@@ -1288,10 +1338,10 @@ of the document states it. They are listed here with the alternative that was tu
 9. **Execution records** (§5.3). They are held in memory and built from the histories, at node
    start or on demand (decision 16). Turned down: a persisted record file. It gives a faster
    start-up, but it is a second store that can disagree with the histories after a crash.
-10. **Closing an unreadable history** (§6.3). A write-once `.cancelled` marker is the one status
-    kept on disk outside a history. It is accepted despite decision 9 for two reasons. Nothing
-    else can close an execution whose history cannot be appended to. And the marker is never
-    updated, so it cannot drift from the history the way a record file can. Turned down:
+10. **Closing an unreadable history** (§6.3). A write-once marker, `.cancelled` or `.terminated`, is
+    the one status kept on disk outside a history. It is accepted despite decision 9 for two
+    reasons. Nothing else can close an execution whose history cannot be appended to. And the marker
+    is never updated, so it cannot drift from the history the way a record file can. Turned down:
     leaving such executions suspended forever, which leaks their ids and their parents' waits.
 11. **Cancelling a running activity** (§4.3, §4.8). One with `#heartbeatTimeout` stops first,
     at its next heartbeat or killed within the timeout, and only then does the step raise
@@ -1330,6 +1380,13 @@ of the document states it. They are listed here with the alternative that was tu
 19. **A signal after the body has ended** (§4.5). It is refused at once, unless a next run follows.
     Turned down: letting the sender wait for the close, because an open activity
     can take hours, and the answer is known already.
+20. **Ending an execution without cleanup** (§4.8). `terminate:reason:` does it, with a status of
+    its own, so that nobody takes it for one that has cleaned up. Turned down: a second `cancel:`
+    that ends the cleanup, because a request can be sent twice without that being meant, as by an
+    HTTP client that retries or a caller that got `{#outcomeUnknown, …}`, and would cut off a
+    cleanup that is going well. Also turned down: a time limit for the cleanup, because the right
+    one is hard to know, and a slow cleanup would be cut off with nobody looking. It could still be
+    added as an option that terminates.
 
 Still open, not decided by this document:
 
@@ -1337,5 +1394,5 @@ Still open, not decided by this document:
   option to delete those that closed long ago, off by default, needs rules of its own: the id
   could be used again, and a parent that is still open must not lose its child's result,
   because it would run the child a second time.
-- **Operator controls.** `cancel:` ends a suspended execution (§6.3). There is no `terminate:`
-  for a running one that will not finish, and no way to delete an execution.
+- **Operator controls.** `cancel:` and `terminate:` end an execution (§4.8, §6.3). There is no way
+  to delete one.

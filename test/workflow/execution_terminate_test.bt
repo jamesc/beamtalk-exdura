@@ -1,0 +1,364 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// `terminate:reason:` of a running execution (SPEC.md §4.8).
+/// `TerminateSuspendedTest` has that of a suspended one.
+typed TestCase subclass: ExecutionTerminateTest
+  field: bench :: EngineBench | Nil = nil
+
+  setUp -> Self =>
+    self.bench := EngineBench start: "executionTerminateTest"
+    self
+
+  tearDown -> Nil =>
+    self engine stop
+    // One that a failed test left would be in the way of the next run.
+    (AppendGate named: #executionTerminateTestGate) match: [
+      Result ok: gate -> gate stop;
+      _ -> nil
+    ]
+    nil
+
+  engine -> EngineBench =>
+    bench :: EngineBench := self.bench
+    bench
+
+  table -> Ets => Ets named: self engine table
+
+  store -> HistoryStore => ScratchCore storeOf: "executionTerminateTest"
+
+  terminate: id :: String -> Nil =>
+    self engine core terminate: id reason: "stuck"
+
+  reasonOf: block :: Block(Object) -> Object | Nil =>
+    ScratchStore reasonFrom: block
+
+  /// Terminate an execution, and check that it has closed when that answers, and
+  /// has these events between the first one and the last.
+  terminate: id :: String after: types :: List(Symbol) -> Nil =>
+    self assert: (self terminate: id) isNil
+    self terminated: id because: "stuck"
+    all := (types addFirst: #WorkflowStarted) add: #WorkflowTerminated
+    self assert: (self engine typesOf: id) equals: all
+
+  terminated: id :: String because: reason :: String -> Nil =>
+    record := self engine core getExecution: id
+    self assert: record status equals: #terminated
+    self assert: record suspended isNil
+    self assert: record error equals: reason
+    self assert: (self engine history: id) last payload equals: #{#reason => reason}
+
+  tasksAreGone -> Nil =>
+    tasks := (ActivityTaskSupervisor named: #executionTerminateTestTasks) unwrap
+    ScratchCore waitFor: "the tasks to be gone" until: [tasks count =:= 0]
+
+  // === What it ends ===
+  testATerminateEndsACleanupThatWouldNeverEnd -> Nil =>
+    options := #{#heartbeatTimeout => 3600000}
+    self table at: {#command, "deaf", 1, 1} put: #ignoreCancel
+    #(
+      {"computes", {#hold, "cleanup"}, #()},
+      {"waits", {#signal, "never", 3600000}, #(#WaitStarted)},
+      {"works", {#activity, "slow"}, #(#ActivityScheduled)},
+      {"beats", {#drive, "deaf", options}, #(#ActivityScheduled)}
+    )
+      do: [:case |
+        {id :: String, cleanup, types :: List} := case
+        self engine run: id steps: #({#signal, "go", 3600000}, cleanup)
+        self engine await: id event: #WaitStarted
+        self engine core cancel: id
+        id match: [
+          "computes" -> self engine awaitHold: "cleanup";
+          "waits" ->
+            ScratchCore
+              waitFor: "the second wait"
+              until: [(self engine typesOf: id) last =:= #WaitStarted];
+          "works" -> self engine awaitActivity: "slow";
+          _ -> self engine awaitActivity: "deaf"
+        ]
+        // Another request changes nothing (SPEC.md §4.8).
+        self engine core cancel: id
+        self terminate: id after: #(#WaitStarted, #CancelRequested) ++ types
+      ]
+    self tasksAreGone
+
+  testATerminateNeedsNoCancel -> Nil =>
+    self engine run: "wf-1" steps: #({#activity, "a"}, {#activity, "b"})
+    self engine awaitActivity: "a"
+    core := self engine core
+    table := self table
+    (Erlang erlang) spawn: [
+      message := [core resultOf: "wf-1"] on: Error do: [:e | e message]
+      table at: #answer put: message
+    ]
+    self terminate: "wf-1" after: #(#ActivityScheduled)
+    self tasksAreGone
+    self engine open
+    ScratchCore waitFor: "the result" until: [table includesKey: #answer]
+    self assert: (table at: #answer) equals: "Workflow terminated: stuck"
+    self assert: (core query: "wf-1" name: "status") equals: "new"
+    self assert: (self engine attemptsOf: "a") equals: 1
+    self assert: (self engine attemptsOf: "b") equals: 0
+
+  // A cancel would ask this one to stop, and wait for it.
+  testAnActivityWithAHeartbeatTimeoutIsKilled -> Nil =>
+    self engine run: "wf-1" steps: #({#drive, "a", #{#heartbeatTimeout => 3600000}})
+    #(1, 2) do: [:n | self table at: {#command, "a", 1, n} put: {#beat, n}]
+    ScratchCore
+      waitFor: "two heartbeats"
+      until: [(self table at: {#done, "a", 1} ifAbsent: [0]) =:= 2]
+    // The second heartbeat is not due to be written yet.
+    self terminate: "wf-1" after: #(#ActivityScheduled, #ActivityHeartbeat, #ActivityHeartbeat)
+    self tasksAreGone
+    details := (self engine history: "wf-1")
+      select: [:event | event eventType =:= #ActivityHeartbeat]
+      |> collect: [:event | event payload at: #details]
+    self assert: details equals: #(1, 2)
+
+  // The execution does not know yet that its activity has started.
+  testItClosesOnlyOnceItsActivityIsDead -> Nil =>
+    self engine run: "wf-1" steps: #({#hold, "a"}, {#activity, "a"})
+    self engine awaitHold: "a"
+    core := self engine core
+    task := self engine
+      overtakeStartOf: "a"
+      in: "wf-1"
+      by: #terminateBecause:
+      request: [core terminate: "wf-1" reason: "stuck"]
+    [
+      self assert: task isAlive
+      self assert: (self engine typesOf: "wf-1") equals: #(#WorkflowStarted, #ActivityScheduled)
+    ] ensure: [self engine resumePool]
+    self engine await: "wf-1"
+    self terminated: "wf-1" because: "stuck"
+    self deny: task isAlive
+
+  // The body has returned, and a next run was to follow. Nothing takes the signal.
+  testATerminateWhileTheRunWaitsForItsActivities -> Nil =>
+    self engine run: "wf-1" steps: #({#start, #a, "a", #{}}, {#again, #({#activity, "b"})})
+    self engine awaitActivity: "a"
+    core := self engine core
+    table := self table
+    ScratchCore
+      waitFor: "the body to return"
+      until: [((self engine processOf: "wf-1") fieldAt: #closing) notNil]
+    sender := (Erlang erlang) spawn: [
+      table at: #refused put: (ScratchStore reasonFrom: [core signal: "wf-1" name: "x" payload: 1])
+    ]
+    ScratchCore waitFor: "the signal" until: [self engine isInCall: sender]
+    core query: "wf-1" name: "status"
+    self terminate: "wf-1" after: #(#ActivityScheduled)
+    ScratchCore waitFor: "the sender" until: [table includesKey: #refused]
+    self assert: (table at: #refused) equals: {#notRunning, "wf-1"}
+    self engine open
+    self assert: (self engine attemptsOf: "b") equals: 0
+
+  // The body computes before it gets to the recorded events.
+  testATerminateDuringAReplay -> Nil =>
+    timer := ScratchStore event: #TimerStarted payload: #{#duration => 5, #fireAt => 0}
+    self engine begin: "wf-1" steps: #({#hold, "h"}, {#sleep, 5}, {#activity, "a"}) after: #(timer)
+    self engine awaitHold: "h"
+    self terminate: "wf-1" after: #(#TimerStarted)
+    self engine open
+    self engine release: "h"
+    self assert: (self engine attemptsOf: "a") equals: 0
+
+  // === Requests that are refused ===
+  testATerminateOfAnExecutionThatDoesNotRun -> Nil =>
+    self engine run: "wf-1" steps: #()
+    self engine await: "wf-1"
+    self assert: (self reasonOf: [self terminate: "wf-1"]) equals: {#notRunning, "wf-1"}
+    self assert: (self engine core getExecution: "wf-1") status equals: #completed
+    self assert: (self reasonOf: [self terminate: "none"]) equals: {#unknownExecution, "none"}
+
+  testTheReasonMustBeAString -> Nil =>
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    wrong :: Dynamic := #stuck
+    self
+      assert: ([self engine core terminate: "wf-1" reason: wrong] on: Error do: [:e | e message])
+      equals: "The reason must be a String, not #stuck"
+    self engine core signal: "wf-1" name: "go" payload: 1
+    self assert: (self engine await: "wf-1") status equals: #completed
+
+  testOneOfManyCallersTerminates -> Nil =>
+    ids := (1 to: 10) asList collect: [:n | "wf-{n}"]
+    ids do: [:id | self engine run: id steps: #({#activity, id})]
+    core := self engine core
+    table := self table
+    callers :: List(Tuple) := ids flatMap: [:id | (1 to: 5) asList collect: [:n | {#caller, id, n}]]
+    callers do: [:caller |
+      {_, id, n} := caller
+      (Erlang erlang) spawn: [
+        reason := ScratchStore reasonFrom: [core terminate: id reason: "caller {n}"]
+        table at: caller put: {reason}
+      ]
+    ]
+    ScratchCore
+      waitFor: "all callers"
+      until: [callers allSatisfy: [:each | table includesKey: each]]
+    ids do: [:id |
+      first := (1 to: 5) asList select: [:n | (table at: {#caller, id, n}) =:= {nil}]
+      others := (1 to: 5) asList select: [:n | (table at: {#caller, id, n}) =:= {{#notRunning, id}}]
+      self assert: {first size, others size} equals: {1, 4}
+      self terminated: id because: "caller {first first}"
+      self
+        assert: ((self engine typesOf: id) select: [:type | type =:= #WorkflowTerminated]) size
+        equals: 1
+    ]
+
+  // Each request has closed the execution, or came after its end.
+  testATerminateThatRacesWithTheEnd -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    ids do: [:id | self engine run: id steps: #({#set, #x, 1})]
+    ids do: [:id |
+      reason := self reasonOf: [self terminate: id]
+      reason isNil ifFalse: [self assert: reason equals: {#notRunning, id}]
+      expected := reason isNil ifTrue: [#terminated] ifFalse: [#completed]
+      self assert: (self engine await: id) status equals: expected
+    ]
+
+  // The terminate hits the old run, the swap or the new one. None follows.
+  testATerminateThatRacesWithAContinueAsNew -> Nil =>
+    ids := (1 to: 20) asList collect: [:n | "wf-{n}"]
+    again := {#again, #({#signal, "never", #infinity})}
+    ids do: [:id | self engine run: id steps: #({#signal, "go", #infinity}, again)]
+    ids eachWithIndex: [:id :n |
+      self engine core signal: id name: "go" payload: 1
+      (1 to: n) do: [:_ | self engine core getExecution: id]
+      self terminate: id
+      self terminated: id because: "stuck"
+      self deny: ((self engine typesOf: id) includes: #WorkflowContinuedAsNew)
+      self assert: (self engine processOfOrNil: id) isNil
+    ]
+
+  // === Crashes and restarts ===
+
+  // The attempt is dead, and the closing event is about to be written. Its caller
+  // has no answer yet, so nothing that was promised is lost.
+  testACrashBeforeTheClosingEvent -> Nil =>
+    path := self store historyPath: "wf-1"
+    gate := (AppendGate spawnAs: #executionTerminateTestGate) unwrap
+    self engine run: "wf-1" steps: #({#signal, "go", #infinity})
+    self engine core query: "wf-1" name: "status"
+    process := self engine processOf: "wf-1"
+    BlockableStore hold: path at: #executionTerminateTestGate
+    core := self engine core
+    table := self table
+    (Erlang erlang) spawn: [
+      reason := ScratchStore reasonFrom: [core terminate: "wf-1" reason: "stuck"]
+      table at: #answer put: {reason}
+    ]
+    ScratchCore waitFor: "the closing event" until: [gate isHolding]
+    self deny: (table includesKey: #answer)
+    (File delete: "{path}.gate") unwrap
+    process kill
+    ScratchCore waitFor: "the answer" until: [table includesKey: #answer]
+    self assert: (table at: #answer) equals: {{#outcomeUnknown, "wf-1"}}
+    // It goes on, so the request is repeated.
+    ScratchCore
+      waitFor: "the execution to start again"
+      until: [(self engine processOf: "wf-1") =/= process]
+    self assert: (core getExecution: "wf-1") status equals: #running
+    self terminate: "wf-1" after: #()
+
+  testATerminateThatCannotBeStoredSuspends -> Nil =>
+    path := self store historyPath: "wf-1"
+    self engine run: "wf-1" steps: #({#activity, "a"})
+    self engine awaitActivity: "a"
+    BlockableStore fail: path with: #enospc
+    self assert: (self reasonOf: [self terminate: "wf-1"]) equals: {#outcomeUnknown, "wf-1"}
+    record := self engine core getExecution: "wf-1"
+    self assert: record status equals: #running
+    self assert: (record suspended includesSubstring: "enospc")
+    self tasksAreGone
+    (File delete: "{path}.fail") unwrap
+    self terminate: "wf-1" after: #(#ActivityScheduled)
+
+  testATerminatedExecutionStaysSoAfterARestart -> Nil =>
+    self engine run: "wf-1" steps: #({#activity, "a"})
+    self engine awaitActivity: "a"
+    self terminate: "wf-1"
+    record := self engine core getExecution: "wf-1"
+    core := self engine core
+    self assert: (core list: #{#status => #terminated}) equals: #(record)
+    self assert: (core statusCounts at: #terminated) equals: 1
+    self engine restart
+    again := self engine core
+    self assert: (again getExecution: "wf-1") equals: record
+    self assert: (again list: #{#status => #terminated}) equals: #(record)
+    self assert: (again statusCounts at: #terminated) equals: 1
+    self engine awaitMoved: "wf-1"
+    self assert: (self store closed statusOf: "wf-1") equals: #terminated
+    self assert: (self engine attemptsOf: "a") equals: 1
+
+  // === Parents and children ===
+
+  /// Run "wf-1" with a child for each policy, which has a `#terminate` child of its
+  /// own. Answers the ids of the children, once those have begun.
+  givenFamily -> List(String) =>
+    grandchild := {#child, #c, #({#signal, "never", #infinity}), #{}}
+    childSteps := #(grandchild, {#uncaught, {#signal, "never", #infinity}})
+    steps :: List := #(#terminate, #requestCancel, #abandon)
+      collect: [:policy | {#child, #c, childSteps, #{#parentClosePolicy => policy}}]
+    self engine run: "wf-1" steps: (steps add: {#signal, "never", #infinity})
+    childIds := self engine awaitChildren: 3 of: "wf-1"
+    childIds do: [:id | self engine awaitChildren: 1 of: id]
+    childIds
+
+  onlyChildOf: id :: String -> String => (self engine childIdsOf: id) first
+
+  /// Check what the close policies make of the family of a parent that was
+  /// terminated.
+  familyIsTold: childIds :: List(String) -> Nil =>
+    #[cut, asked, abandoned] := childIds asArray
+    #(cut, self onlyChildOf: cut) do: [:id |
+      self assert: (self engine await: id) status equals: #terminated
+      self terminated: id because: "Parent workflow terminated"
+    ]
+    #(asked, self onlyChildOf: asked)
+      do: [:id | self assert: (self engine await: id) status equals: #cancelled]
+    #(abandoned, self onlyChildOf: abandoned)
+      do: [:id | self assert: (self engine core getExecution: id) status equals: #running]
+
+  testTheChildrenDoWhatTheirPolicySays -> Nil =>
+    childIds := self givenFamily
+    self terminate: "wf-1"
+    self familyIsTold: childIds
+
+  // The crash came between the closing event of the parent and its messages.
+  testTheChildrenFindOutAfterACrash -> Nil =>
+    childIds := self givenFamily
+    history := self engine history: "wf-1"
+    closing := ScratchStore event: #WorkflowTerminated payload: #{#reason => "stuck"}
+    self store append: "wf-1" after: history size events: #(closing)
+    self engine restart
+    self familyIsTold: childIds
+
+  // Its history has a cancel request, but nothing of its cleanup was finished.
+  testAChildThatCleansUpIsTerminatedWithItsParent -> Nil =>
+    childSteps := #({#signal, "never", #infinity}, {#activity, "cleanup"})
+    self engine run: "wf-1" steps: #({#child, #c, childSteps, #{}}, {#signal, "never", #infinity})
+    childId := (self engine awaitChildren: 1 of: "wf-1") first
+    self engine core cancel: childId
+    self engine awaitActivity: "cleanup"
+    self terminate: "wf-1"
+    self engine await: childId
+    self terminated: childId because: "Parent workflow terminated"
+    self tasksAreGone
+
+  testAParentHearsThatItsChildWasTerminated -> Nil =>
+    self engine
+      run: "wf-1"
+      steps: #({#child, #c, #({#signal, "never", #infinity}), #{}}, {#result, #c, #infinity})
+    childId := (self engine awaitChildren: 1 of: "wf-1") first
+    self engine await: childId event: #WorkflowStarted
+    self terminate: childId
+    self
+      assert: (self engine await: "wf-1") result
+      equals: #(
+        childId,
+        {#raised, #Error, "Child workflow failed: Child workflow terminated: stuck"}
+      )
+    self
+      assert: (self engine replayedOutcomeOf: "wf-1")
+      equals: (self engine outcomeOf: "wf-1")

@@ -14,8 +14,8 @@
 /// every recorded attempt was made.
 ///
 /// Its answer is `#whole` if the body ran to its end and closed the execution, or
-/// `#cut` if something else closed it: its parent, or a cancel while it was
-/// suspended.
+/// `#cut` if something else closed it: its parent, a terminate, or a cancel while it
+/// was suspended.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -491,6 +491,14 @@ typed Actor subclass: HistoryAudit
         or: "{event} stopped before its body had failed"
     ]
     byParent := (self.startPayload at: #parentClosePolicy) =:= #terminate
+    // This too stops an execution wherever it is.
+    type =:= #WorkflowTerminated ifTrue: [
+      reason := closing payload at: #reason
+      self
+        require: (reason =:= "stuck" or: [byParent and: [reason =:= "Parent workflow terminated"]])
+        or: "it closes with {closing}, whose reason nobody gave"
+      ^#cut
+    ]
     // Its parent stops a child wherever it is.
     (byParent and: [type =:= #WorkflowCancelled]) ifTrue: [^#cut]
     (byParent and: [closing payload =:= #{#error => "Parent workflow closed"}]) ifTrue: [^#cut]

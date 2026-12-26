@@ -25,9 +25,12 @@ typed Object subclass: ExduraArbitrary
 
   /// The event types that end a run.
   ///
-  ///   ExduraArbitrary closingTypes size   // => 4
+  ///   ExduraArbitrary closingTypes size   // => 5
   class closingTypes -> List(Symbol) =>
-    #(#WorkflowCompleted, #WorkflowFailed, #WorkflowCancelled, #WorkflowContinuedAsNew)
+    #(
+      #WorkflowCompleted, #WorkflowFailed, #WorkflowCancelled, #WorkflowTerminated,
+      #WorkflowContinuedAsNew
+    )
 
   /// A value with no parts that survives `term_to_binary`.
   ///
