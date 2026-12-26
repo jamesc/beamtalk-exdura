@@ -668,18 +668,6 @@ typed Value subclass: HistoryStore
   markTerminated: record :: ExecutionRecord reason: reason :: String -> ExecutionRecord =>
     self mark: (record withStatus: #terminated |> withError: reason)
 
-  /// Write the marker that says the status of this record.
-  mark: record :: ExecutionRecord -> ExecutionRecord =>
-    workflowId := record workflowId
-    (self isMarked: workflowId) ifTrue: [^self readMarker: workflowId]
-    closed := record withSuspended: nil |> withClosedAt: Time nowMs
-    path := self markerPath: workflowId status: record status
-    DurableFile
-      replace: path
-      contents: (EventFrame encodeTerm: closed asMarker)
-      staging: (self stagingFor: path)
-    closed
-
   /// Whether an execution has a marker, `.cancelled` or `.terminated`.
   ///
   ///   store isMarked: "wf-1"   // => false
@@ -699,6 +687,18 @@ typed Value subclass: HistoryStore
       ifNone: [nil]
 
   // --- Private ---
+  /// Write the marker that says the status of this record.
+  mark: record :: ExecutionRecord -> ExecutionRecord =>
+    workflowId := record workflowId
+    (self isMarked: workflowId) ifTrue: [^self readMarker: workflowId]
+    closed := record withSuspended: nil |> withClosedAt: Time nowMs
+    path := self markerPath: workflowId status: record status
+    DurableFile
+      replace: path
+      contents: (EventFrame encodeTerm: closed asMarker)
+      staging: (self stagingFor: path)
+    closed
+
   eventsDir -> String => "{self.dataDir}/events"
 
   stagingDir -> String => "{self eventsDir}/staging"
