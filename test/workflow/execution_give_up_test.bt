@@ -53,9 +53,9 @@ typed TestCase subclass: ExecutionGiveUpTest
     table at: {#command, "a", 2, 1} put: {#finish, 1}
     self assert: (self engine await: "wf-1") result equals: #(1)
 
-  /// A body that ends while a process of its own still waits for an activity.
-  endWithOpenActivity: steps :: List -> Pid =>
-    self engine run: "wf-1" steps: (#({#aside, "a"}, {#hold, "end"}) ++ steps)
+  // What a body that returns leaves open is not given up (`ParallelActivitiesTest`).
+  testAWorkflowFailsOnlyOnceItsOpenActivityIsDead -> Nil =>
+    self engine run: "wf-1" steps: #({#start, #a, "a", #{}}, {#hold, "end"}, {#fail, "boom"})
     self engine awaitActivity: "a"
     task := self engine onlyTask
     process := (self engine processOf: "wf-1") pid
@@ -63,20 +63,8 @@ typed TestCase subclass: ExecutionGiveUpTest
     self engine release: "end"
     self engine awaitGivingUpIn: process
     self while: task runs: "wf-1" has: #(#WorkflowStarted, #ActivityScheduled)
-    task
-
-  testAWorkflowCompletesOnlyOnceItsOpenActivityIsDead -> Nil =>
-    task := self endWithOpenActivity: #()
-    self assert: (self engine await: "wf-1") status equals: #completed
+    self assert: (self engine await: "wf-1") status equals: #failed
     self deny: task isAlive
-
-  testTheNextRunStartsOnlyOnceTheOpenActivityIsDead -> Nil =>
-    task := self endWithOpenActivity: #({#again, #({#now})})
-    self assert: (self engine await: "wf-1") status equals: #completed
-    self deny: task isAlive
-    self
-      assert: (self engine typesOf: "wf-1")
-      equals: #(#WorkflowStarted, #ValueRecorded, #WorkflowCompleted)
 
   testAChildThatIsAskedToCancelClosesOnlyOnceItsActivityIsDead -> Nil =>
     childSteps := #({#hold, "a"}, {#uncaught, {#activity, "a"}})

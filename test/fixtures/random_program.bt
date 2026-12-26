@@ -46,9 +46,12 @@ typed Object subclass: RandomProgram
   class simpleStep -> Arbitrary(Object) =>
     kinds := Arbitrary elements: #(#plain, #plain, #flaky, #doomed, #beating, #stubborn)
     vars := Arbitrary elements: #(#x, #y)
+    handles := Arbitrary elements: #(#e, #f)
     constants := Arbitrary elements: #({#now}, {#random}, {#version, "v"}, {#version, "w"})
     Arbitrary frequency: {
       {6, Arbitrary tuple: {Arbitrary constant: #work, kinds, self milliseconds}},
+      {5, Arbitrary tuple: {Arbitrary constant: #start, handles, kinds, self milliseconds}},
+      {3, Arbitrary tuple: {Arbitrary constant: #result, handles, self timeout}},
       {2, constants},
       {2, Arbitrary tuple: {Arbitrary constant: #sleep, self milliseconds}},
       {2, Arbitrary tuple: {Arbitrary constant: #compute, self milliseconds}},

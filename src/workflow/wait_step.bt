@@ -2,16 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// What a `WaitStep` waits for.
-type WaitKind = #signal | #condition | #child
+type WaitKind = #signal | #condition | #child | #activity
 
 /// The `waitForSignal:timeout:` (`kind` is `#signal`),
-/// `waitForCondition:timeout:` (`#condition`) or `ChildWorkflowHandle
-/// result` (`#child`) an execution is parked in (SPEC.md §4.5, §4.7).
+/// `waitForCondition:timeout:` (`#condition`), `ChildWorkflowHandle result`
+/// (`#child`), or `ActivityHandle result` or `runActivity:` (`#activity`) an
+/// execution is parked in (SPEC.md §4.2, §4.5, §4.7).
 ///
 /// A wait without a deadline is not recorded, so its `commandId` and
-/// `deadline` are nil. `name` is the signal's name or the child's workflow
-/// id, and nil for a condition. `condition` is the block of a condition, and
-/// nil for the others.
+/// `deadline` are nil. `name` is the signal's name, the child's workflow id or
+/// the activity's command id, and nil for a condition. `condition` is the block of
+/// a condition, and nil for the others. `isLast` says that the body cannot ask for
+/// the activity again, as after a `runActivity:`, so its outcome need not be kept.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -20,9 +22,10 @@ type WaitKind = #signal | #condition | #child
 typed Value subclass: WaitStep
   field: commandId :: Integer | Nil = nil
   field: kind :: WaitKind
-  field: name :: String | Nil = nil
+  field: name :: String | Integer | Nil = nil
   field: condition :: Block(Dictionary(Symbol, Dynamic), Object) | Nil = nil
   field: deadline :: Integer | Nil = nil
+  field: isLast :: Boolean = false
   field: caller :: ReplyTo
   field: token :: Reference
 
@@ -39,5 +42,6 @@ typed Value subclass: WaitStep
     self.kind matchExhaustive: [
       #signal -> "signal {self.name printString}";
       #condition -> "a condition";
-      #child -> "child workflow {self.name}"
+      #child -> "child workflow {self.name}";
+      #activity -> "the outcome of activity {self.name}"
     ]

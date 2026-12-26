@@ -305,12 +305,13 @@ typed TestCase subclass: ExecutionSignalTest
     self engine run: "wf-1" steps: #({#on, "go", #x}, {#activity, "a"}, {#sleep, 1})
     self engine awaitActivity: "a"
     self signal: "go" payload: #bad
+    self engine await: "wf-1" event: #TimerFired
+    // The activity goes on, and the run waits for it (SPEC.md §4.2).
+    self assert: (self engine core getExecution: "wf-1") status equals: #running
+    self engine open
     self
       results: #(nil, {#raised, #Error, "bad payload"}, nil)
-      events: #(#ActivityScheduled, #SignalReceived, #TimerStarted, #TimerFired)
-    // The activity it was waiting for was stopped.
-    tasks := (ActivityTaskSupervisor named: #executionSignalTestTasks) unwrap
-    ScratchCore waitFor: "the task to be gone" until: [tasks count =:= 0]
+      events: #(#ActivityScheduled, #SignalReceived, #TimerStarted, #TimerFired, #ActivityCompleted)
 
   testAHandlerThatRaisesInterruptsTheNextStep -> Nil =>
     self engine

@@ -1,0 +1,79 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// An activity that an execution has scheduled and that has no final outcome yet
+/// (SPEC.md §4.2): the recorded command, and the attempt that is running or due.
+///
+/// `token` names the current attempt, or the wait before the next one. `task` is
+/// the attempt's process once it has started. `isPending` says that no attempt
+/// was dispatched since the history was read. `isStopping` says that the attempt
+/// was asked to stop. The activity ends with it then. `losses` are those of the
+/// current attempt. `delayed` is why that cannot start, if the node has no room.
+///
+/// The rest is about heartbeats. Times are milliseconds of the monotonic clock.
+/// `details` are those recorded last, by any attempt. `unwritten` holds the ones
+/// that are not recorded yet, in a List of one, because they can be nil.
+///
+/// ## Examples
+/// ```beamtalk
+/// activity := OpenActivity scheduledBy: anEvent
+/// activity attempt     // => 1
+/// activity isPending   // => true
+/// ```
+typed Value subclass: OpenActivity
+  field: commandId :: Integer
+  field: activityClass :: String
+  field: selector :: Symbol
+  field: args :: List
+  field: options :: ActivityOptions
+  field: attempt :: Integer = 1
+  field: token :: Reference
+  field: task :: Pid | Nil = nil
+  field: isPending :: Boolean = true
+  field: isStopping :: Boolean = false
+  field: losses :: AttemptLosses = AttemptLosses new
+  field: delayed :: String | Nil = nil
+  field: details :: Object | Nil = nil
+  field: lastBeat :: Integer = 0
+  field: unwritten :: List | Nil = nil
+  field: writtenAt :: Integer | Nil = nil
+  field: flushDue :: Boolean = false
+
+  /// The activity that an `ActivityScheduled` tells of, before its first attempt.
+  ///
+  ///   OpenActivity scheduledBy: anEvent
+  class scheduledBy: event :: ExduraEvent -> OpenActivity =>
+    recorded :: Dictionary(Dynamic, Dynamic) := event payload
+    self new: #{
+      #commandId => event eventId,
+      #activityClass => (recorded at: #activityClass),
+      #selector => (recorded at: #selector),
+      #args => (recorded at: #args),
+      #options => (ActivityOptions fromDictionary: (recorded at: #options)),
+      #token => Reference new
+    }
+
+  /// This activity, with a new token for its attempt number `attempt`.
+  ///
+  ///   activity forAttempt: 2
+  forAttempt: attempt :: Integer -> OpenActivity =>
+    self withAttempt: attempt
+      |> withToken: Reference new
+      |> withTask: nil
+      |> withLosses: AttemptLosses new
+      |> withDelayed: nil
+      |> withUnwritten: nil
+      |> withWrittenAt: nil
+      |> withFlushDue: false
+
+  /// Whether its attempt can be asked to stop, and need not be killed (SPEC.md
+  /// §4.8).
+  ///
+  ///   activity canStopGently   // => false
+  canStopGently -> Boolean =>
+    self.task notNil and: [self.options heartbeatTimeout notNil]
+
+  /// What it runs, for messages.
+  ///
+  ///   activity name   // => "OrderActivities>>chargePayment:"
+  name -> String => "{self.activityClass}>>{self.selector}"

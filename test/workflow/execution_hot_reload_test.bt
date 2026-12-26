@@ -155,13 +155,13 @@ typed TestCase subclass: ExecutionHotReloadTest
         LoadedCode,
         ReloadLosses,
         AttemptLosses,
-        KeptActivity,
         QueryProgress,
         QueryState,
         SignalInbox,
         WaitStep,
         TimerStep,
-        ActivityStep,
+        StopStep,
+        ActivityHandle,
         ExecutionRecord
       )
       loads: 2
@@ -190,6 +190,8 @@ typed TestCase subclass: ExecutionHotReloadTest
         ActivityDispatch,
         ActivityOptions,
         ActivityOutcome,
+        OpenActivities,
+        OpenActivity,
         RunningActivity,
         Activity,
         Workflow

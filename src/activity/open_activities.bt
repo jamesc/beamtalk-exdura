@@ -1,0 +1,67 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// The open activities of one execution. Each is found by its command id, by the
+/// token of its attempt, and by the process of its attempt.
+///
+/// A token or a process of an attempt that is over finds nothing. So whatever a
+/// stale attempt still reports is ignored (SPEC.md §7).
+///
+/// ## Examples
+/// ```beamtalk
+/// open := OpenActivities new put: anActivity
+/// open named: anActivity token         // => anActivity
+/// (open remove: anActivity) isEmpty    // => true
+/// ```
+typed Value subclass: OpenActivities
+  field: byId :: Dictionary(Integer, OpenActivity) = #{}
+  // The command id for each token, and for each process that is known.
+  field: ids :: Dictionary(Object, Integer) = #{}
+
+  /// Whether no activity is open.
+  ///
+  ///   OpenActivities new isEmpty   // => true
+  isEmpty -> Boolean => self.byId isEmpty
+
+  /// The open activities, in the order in which they were scheduled.
+  ///
+  ///   open all
+  all -> List(OpenActivity) =>
+    self.byId values sort: [:a :b | a commandId <= b commandId]
+
+  /// The activity with this command id, or nil if it is not open.
+  ///
+  ///   open at: 2
+  at: commandId :: Integer -> OpenActivity | Nil =>
+    self.byId at: commandId ifAbsent: [nil]
+
+  /// The activity whose current attempt has this token or this process, or nil.
+  ///
+  ///   open named: aToken
+  named: tokenOrTask :: Object -> OpenActivity | Nil =>
+    commandId := self.ids at: tokenOrTask ifAbsent: [^nil]
+    self at: commandId
+
+  /// These with `activity`, in place of what was known of it before.
+  ///
+  ///   open put: (activity withTask: aPid)
+  put: activity :: OpenActivity -> OpenActivities =>
+    commandId := activity commandId
+    ids := self idsWithout: commandId |> at: activity token put: commandId
+    task := activity task
+    self withById: (self.byId at: commandId put: activity)
+      |> withIds: (task isNil ifTrue: [ids] ifFalse: [ids at: task put: commandId])
+
+  /// These without `activity`.
+  ///
+  ///   open remove: activity
+  remove: activity :: OpenActivity -> OpenActivities =>
+    commandId := activity commandId
+    self withById: (self.byId removeKey: commandId) |> withIds: (self idsWithout: commandId)
+
+  idsWithout: commandId :: Integer -> Dictionary(Object, Integer) =>
+    known := self at: commandId
+    known isNil ifTrue: [^self.ids]
+    ids := self.ids removeKey: known token
+    task := known task
+    task isNil ifTrue: [ids] ifFalse: [ids removeKey: task]

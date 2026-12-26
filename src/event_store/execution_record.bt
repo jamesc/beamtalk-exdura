@@ -16,7 +16,7 @@ type ExecutionStatus = #running | #completed | #failed | #cancelled
 ///
 /// `suspended` is the reason the execution is suspended (§6.3), or nil. No
 /// history says it, so the engine sets it. The same holds for `delayed`: why
-/// the activity that the execution waits for cannot start (§4.2), or nil. Times
+/// the oldest activity that has a place cannot start (§4.2), or nil. Times
 /// are milliseconds since the epoch.
 ///
 /// ## Examples

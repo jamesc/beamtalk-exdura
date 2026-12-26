@@ -25,8 +25,8 @@
 /// - `{#fileLimit, limit}`: the node could open no more files for a while, so
 ///   the execution was not started. Nothing was recorded.
 /// - `{#unknownExecution, workflowId}`: there is no execution with that id.
-/// - `{#notRunning, workflowId}`: the execution is closed or suspended, so
-///   the request was not recorded.
+/// - `{#notRunning, workflowId}`: the execution is closed or suspended, or a
+///   signal came when its workflow had returned, so the request was not recorded.
 /// - `{#notSuspended, workflowId}`: the execution cannot be resumed, because
 ///   it is running or closed.
 /// - `{#outcomeUnknown, workflowId}`: the execution failed while it handled

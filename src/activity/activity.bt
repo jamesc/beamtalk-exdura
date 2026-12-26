@@ -70,7 +70,7 @@ typed Object subclass: Activity
   /// Say that this attempt is alive, which starts its `#heartbeatTimeout`
   /// again. It does not wait for the engine.
   ///
-  /// Raises a `CancellationError` if the workflow was cancelled and this
+  /// Raises a `CancellationError` if the workflow was cancelled or has failed, and this
   /// attempt has a `#heartbeatTimeout`.
   ///
   ///   Activity heartbeat
@@ -102,5 +102,5 @@ typed Object subclass: Activity
 
   // --- Private ---
   class raiseIfCancelled: attempt :: RunningActivity -> Nil =>
-    attempt isCancelled ifTrue: [CancellationError signal: "Workflow cancelled"]
+    attempt isCancelled ifTrue: [CancellationError signal: "The activity was asked to stop"]
     nil

@@ -239,7 +239,9 @@ typed Value subclass: ProgramRun
       {_, {#engineNotRunning}} -> self has: #engineFault;
       {_, {#outcomeUnknown, wanted}} ->
         wanted =:= id and: [(self has: #engineFault) or: [self has: #processFault]];
-      {_, {#notRunning, wanted}} -> wanted =:= id and: [self isStill: id kind: kind];
+      {_, {#notRunning, wanted}} ->
+        wanted =:= id
+          and: [(self isStill: id kind: kind) or: [kind =:= #signal and: [self noteEnded: id]]];
       // A child has a history before the registry knows of it.
       {_, {#unknownExecution, wanted}} -> wanted =:= id and: [id =/= ProgramRun rootId];
       {_, {#queryStateNotAvailable, wanted}} -> wanted =:= id and: [kind =:= #query];
@@ -258,6 +260,27 @@ typed Value subclass: ProgramRun
       // The engine died since.
       Result error: _ -> self has: #engineFault
     ]
+
+  /// A running execution refuses a signal only if its body has ended and no other run
+  /// follows (SPEC.md §4.5). Note how long its history is then. `checkEnded:in:`
+  /// checks that.
+  noteEnded: id :: String -> Boolean =>
+    known := self notes includesKey: {#ended, id}
+    known ifFalse: [self notes at: {#ended, id} put: (self sizeOf: id)]
+    true
+
+  checkEnded: id :: String in: events :: List(ExduraEvent) -> Boolean =>
+    size :: Integer := self notes at: {#ended, id} ifAbsent: [events size]
+    after := (events drop: size) select: [:event |
+      #(
+        #ActivityScheduled, #TimerStarted, #WaitStarted, #ValueRecorded, #VersionMarker,
+        #ChildWorkflowStarted, #WorkflowContinuedAsNew
+      ) includes: event eventType
+    ]
+    after isEmpty ifFalse: [
+      self wrong: "{id} refused a signal after event {size}, and went on: {self shown: events}"
+    ]
+    true
 
   signal: id :: String name: name :: String -> Boolean =>
     payload := self nextPayload
@@ -444,6 +467,7 @@ typed Value subclass: ProgramRun
     whole := records select: [:record |
       events :: List(ExduraEvent) := histories at: record workflowId
       self checkRequestsOf: record in: events
+      self checkEnded: record workflowId in: events
       (self audit: record of: events) =:= #whole
     ]
     self core stop

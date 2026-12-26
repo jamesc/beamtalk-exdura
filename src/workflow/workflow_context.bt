@@ -43,17 +43,53 @@ typed Value subclass: WorkflowContext
       with: args :: List
       options: options :: Dictionary -> Dynamic =>
     ActivityOptions fromDictionary: options
-    outcome :: ActivityOutcome := self
+    self resultFrom: (self
       call: #runActivity:selector:args:options:
       with: #(activityClass name asString, selector, args, options)
-    outcome isCompleted ifTrue: [^outcome result]
-    outcome isTimedOut ifTrue: [
-      outcome error match: [
-        nil -> self error: "Activity timed out";
-        reason -> self error: "Activity timed out: {reason}"
-      ]
-    ]
-    self error: "Activity failed: {outcome error}"
+    )
+
+  /// Start an activity, and answer its handle without waiting for it. See
+  /// `startActivity:method:with:options:`.
+  ///
+  ///   price := ctx startActivity: Orders method: #price: with: #(order)
+  ///   stock := ctx startActivity: Orders method: #stock: with: #(order)
+  ///   #{#price => price result, #stock => stock result}
+  startActivity: activityClass :: Class
+      method: selector :: Symbol
+      with: args :: List -> ActivityHandle =>
+    self startActivity: activityClass method: selector with: args options: #{}
+
+  /// Start an activity with the options of `runActivity:method:with:options:`,
+  /// and answer its handle (SPEC.md §4.2). Raises, before anything is recorded,
+  /// if an option is not valid.
+  ///
+  /// If it fails for good, only `result` of its handle raises that. If the body
+  /// returns while it is open, the run closes once it has ended. If the body
+  /// fails, or the execution is asked to cancel, it is stopped.
+  ///
+  ///   ctx
+  ///     startActivity: Orders
+  ///     method: #price:
+  ///     with: #(order)
+  ///     options: #{#startToCloseTimeout => 60000}
+  startActivity: activityClass :: Class
+      method: selector :: Symbol
+      with: args :: List
+      options: options :: Dictionary -> ActivityHandle =>
+    ActivityOptions fromDictionary: options
+    commandId :: Integer := self
+      call: #startActivity:selector:args:options:
+      with: #(activityClass name asString, selector, args, options)
+    ActivityHandle commandId: commandId ctx: self
+
+  /// Wait for the outcome of an activity, for `ActivityHandle result:`.
+  ///
+  ///   ctx resultOfActivity: handle commandId timeout: 30000
+  resultOfActivity: commandId :: Integer timeout: timeout :: Timeout -> Dynamic =>
+    self resultFrom: (self
+      call: #waitForActivity:timeout:
+      with: #(commandId, (self checkTimeout: timeout))
+    )
 
   // === Timers ===
 
@@ -226,6 +262,11 @@ typed Value subclass: WorkflowContext
     self call: #onQuery:do: with: #(name, block)
 
   // --- Private ---
+  resultFrom: outcome :: ActivityOutcome -> Dynamic =>
+    outcome isCompleted ifTrue: [^outcome result]
+    outcome isCancelled ifTrue: [CancellationError signal: "Workflow cancelled"]
+    self error: outcome problem
+
   call: selector :: Symbol with: args :: List -> Dynamic =>
     self.execution perform: selector withArguments: args timeout: #infinity
 

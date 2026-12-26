@@ -109,6 +109,7 @@ A replay runs the workflow's code again, so that code must take the same steps e
 
 - **Durable execution** — workflows survive crashes via event-sourced replay
 - **Activity retry** — exponential backoff with configurable retry policies
+- **Several activities at once** — `startActivity:` answers a handle, and workflows take turns for free places
 - **Activity pool** — activities run in processes of their own, 10 at once unless you set
   `#maxConcurrentActivities`; the others wait for a place. If the node has as many processes as it
   may have (`erl +P`), an activity waits until it can start, which does not count as an attempt. The
@@ -160,6 +161,25 @@ A copy must keep empty folders, as `tar` does. The engine makes the folders in `
 If `closed/` is missing, `connect:` refuses the directory, and if a folder in it is missing, finished
 workflows that belong there can't move. Git leaves empty folders out. `tar` says that it ignores the
 sockets in `lock/`, which are not needed.
+
+## Several activities at once
+
+`startActivity:` starts an activity and answers a handle without waiting. `result` waits for it:
+
+```beamtalk
+price := ctx startActivity: Orders method: #price: with: #(order)
+stock := ctx startActivity: Orders method: #stock: with: #(order)
+#{#price => price result, #stock => stock result}
+```
+
+- **Failure.** `result` raises if the activity has failed for good. The others go on.
+- **Deadline.** `result: 5000` raises a `WaitTimeoutError` after 5 seconds. The activity runs on, and
+  can be asked again.
+- **The end.** If the workflow returns while activities are open, it closes once they have ended. An
+  activity that is retried without limit can keep it open until it is cancelled. If the workflow
+  fails, or is cancelled, they are stopped.
+- **Stopping one.** There is no message for that yet. Give an activity that may be given up a
+  `#startToCloseTimeout`.
 
 ## Activity heartbeats
 
@@ -285,7 +305,7 @@ oldest one, and takes the code of its blocks. The engine notices that and goes o
   signal that comes meanwhile is recorded as ever, and a query waits until the replay is as far
   as the workflow was. If the new code does not fit the history, the execution is suspended, as
   after a restart.
-- **The activity that a workflow waits for** goes on running when only the workflow is reloaded.
+- **The open activities of a workflow** go on running when only the workflow is reloaded.
 - **A running activity** goes on through the first reload of its class, or of a helper that it is
   in. The second one kills it. The attempt is then lost, as when the node dies, and has not
   failed: it runs again from the start with the new code, under the same number, and uses no

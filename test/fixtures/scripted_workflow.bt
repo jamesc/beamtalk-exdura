@@ -18,16 +18,17 @@
 /// - `{#query, name, field}`: register a query that answers the field.
 /// - `{#activity, key}`: run `GateActivity pass:`.
 /// - `{#stay, key}`: run `GateActivity stay:`.
-/// - `{#aside, key}`: run `GateActivity pass:` from a process of its own, and go on
-///   at once. The next step must be no `ctx` call, such as `{#hold, key}`.
 /// - `{#drive, key, options}`: run `HeartbeatActivity drive:`.
+/// - `{#start, var, key, options}`: start `GateActivity pass:`, put its handle in
+///   `var`, and answer the command id.
+/// - `{#startDrive, var, key, options}`: the same for `HeartbeatActivity drive:`.
 /// - `{#onHold, name, key}`: handle a signal by holding, inside the execution
 ///   process, until the test releases `key`.
 /// - `{#now}`, `{#random}`, `{#version, name, default, max}`: the `ctx` call.
 /// - `{#child, var, steps, options}`: start a child `ScriptedWorkflow` with
 ///   these steps, put its handle in `var`, and answer its workflow id.
 /// - `{#childOf, class, method, args}`: start a child of any class.
-/// - `{#result, var, timeout}`: wait for the result of that child.
+/// - `{#result, var, timeout}`: wait for the result of that child or activity.
 /// - `{#again, steps}`: continue as new with these steps. It must be the last
 ///   step, and the body answers it instead of the list.
 /// - `{#hold, key}`: compute, outside any step, until the test releases it.
@@ -89,13 +90,24 @@ Workflow subclass: ScriptedWorkflow
       {#query, name, field} -> ctx onQuery: name do: [:snap | snap perform: field];
       {#activity, key} -> ctx runActivity: GateActivity method: #pass: with: #(table, key);
       {#stay, key} -> ctx runActivity: GateActivity method: #stay: with: #(table, key);
-      {#aside, key} -> [
-        (Erlang erlang)
-          spawn: [Result tryDo: [ctx runActivity: GateActivity method: #pass: with: #(table, key)]]
-        #aside
-      ] value;
       {#drive, key, options} ->
         ctx runActivity: HeartbeatActivity method: #drive: with: #(table, key) options: options;
+      {#start, var, key, options} ->
+        self
+          keep: (ctx startActivity: GateActivity method: #pass: with: #(table, key) options: options
+          )
+          in: var
+          ctx: ctx;
+      {#startDrive, var, key, options} ->
+        self
+          keep: (ctx
+            startActivity: HeartbeatActivity
+            method: #drive:
+            with: #(table, key)
+            options: options
+          )
+          in: var
+          ctx: ctx;
       {#onHold, name, key} -> ctx
         onSignal: name
         do: [:_payload :vars |
@@ -130,6 +142,10 @@ Workflow subclass: ScriptedWorkflow
         #linked
       ] value
     ]
+
+  class keep: handle :: ActivityHandle in: var :: Symbol ctx: ctx :: Dynamic -> Integer =>
+    ctx setVar: var to: handle
+    handle commandId
 
   class holds: value :: Object -> Boolean =>
     value =:= #bad ifTrue: [self error: "bad condition"]

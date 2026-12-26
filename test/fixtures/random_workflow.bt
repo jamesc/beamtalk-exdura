@@ -11,6 +11,10 @@
 /// The steps:
 ///
 /// - `{#work, kind, ms}`: run `RandomActivity work:`.
+/// - `{#start, var, kind, ms}`: start the same without waiting, keep its handle in
+///   `var`, and answer its command id.
+/// - `{#result, var, timeout}`: wait for the outcome of that activity, or answer
+///   `#noActivity` if none was started.
 /// - `{#sleep, ms}`, `{#now}`, `{#random}`, `{#version, name}`: the `ctx` call.
 /// - `{#compute, ms}`: take that long without a step.
 /// - `{#take, signal, timeout}`: wait for a signal, and answer its payload.
@@ -70,6 +74,19 @@ typed Workflow subclass: RandomWorkflow
           method: #work:
           with: #(script at: #table, script at: #name, kind, ms)
           options: (self optionsOf: kind);
+      {#start, var, kind, ms} -> [
+        handle := ctx
+          startActivity: RandomActivity
+          method: #work:
+          with: #(script at: #table, script at: #name, kind, ms)
+          options: (self optionsOf: kind)
+        ctx setVar: var to: handle
+        handle commandId
+      ] value;
+      {#result, var, timeout} -> (ctx getVar: var) match: [
+        handle :: ActivityHandle -> handle result: timeout;
+        _ -> #noActivity
+      ];
       {#sleep, ms} -> ctx sleep: ms;
       {#now} -> ctx now;
       {#random} -> ctx random;

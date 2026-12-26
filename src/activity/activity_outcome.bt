@@ -41,6 +41,27 @@ typed Value subclass: ActivityOutcome
   class heartbeatTimedOut -> ActivityOutcome =>
     self new: #{#status => #timedOut, #error => "no heartbeat"}
 
+  /// Create the outcome, for the body, of an activity that a cancel request
+  /// stopped, whatever its last attempt did (SPEC.md §4.8).
+  ///
+  ///   ActivityOutcome cancelled isCancelled   // => true
+  class cancelled -> ActivityOutcome => self new: #{#status => #cancelled}
+
+  /// The outcome that an `ActivityCompleted`, `ActivityFailed` or
+  /// `ActivityTimedOut` tells of.
+  ///
+  ///   ActivityOutcome recordedBy: anEvent
+  class recordedBy: event :: ExduraEvent -> ActivityOutcome =>
+    payload :: Dictionary(Dynamic, Dynamic) := event payload
+    event eventType match: [
+      #ActivityCompleted -> self completed: (payload at: #result);
+      #ActivityFailed -> self failed: (payload at: #error);
+      _ ->
+        (payload at: #reason) =:= #heartbeatTimeout
+          ifTrue: [self heartbeatTimedOut]
+          ifFalse: [self timedOut]
+    ]
+
   /// True if the activity completed successfully.
   ///
   /// ## Examples
@@ -64,3 +85,18 @@ typed Value subclass: ActivityOutcome
   /// outcome isTimedOut   // => true
   /// ```
   isTimedOut -> Boolean => self.status =:= #timedOut
+
+  /// True if a cancel request stopped the activity.
+  ///
+  /// ## Examples
+  /// ```beamtalk
+  /// outcome isCancelled   // => true
+  /// ```
+  isCancelled -> Boolean => self.status =:= #cancelled
+
+  /// What a body is told of an activity that has no result.
+  ///
+  ///   ActivityOutcome timedOut problem   // => "Activity timed out"
+  problem -> String =>
+    self isTimedOut ifFalse: [^"Activity failed: {self.error}"]
+    self.error isNil ifTrue: ["Activity timed out"] ifFalse: ["Activity timed out: {self.error}"]

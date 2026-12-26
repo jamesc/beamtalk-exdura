@@ -1,0 +1,32 @@
+// Copyright 2026 James Casey
+// SPDX-License-Identifier: Apache-2.0
+
+/// An activity that runs while the workflow goes on (SPEC.md §4.2).
+///
+/// `ctx startActivity:method:with:` answers one. It belongs to the body that got
+/// it, and must not be put in a history.
+///
+/// ## Examples
+/// ```beamtalk
+/// price := ctx startActivity: Orders method: #price: with: #(order)
+/// stock := ctx startActivity: Orders method: #stock: with: #(order)
+/// #{#price => price result, #stock => stock result}
+/// ```
+typed Value subclass: ActivityHandle
+  field: commandId :: Integer
+  field: ctx :: WorkflowContext
+
+  /// Wait until the activity has its final outcome, and answer its result. Raises
+  /// an `Error` with the reason if its last attempt failed or timed out, and a
+  /// `CancellationError` if a cancel request stopped it. A second call answers or
+  /// raises the same.
+  ///
+  ///   handle result
+  result -> Dynamic => self result: #infinity
+
+  /// Like `result`, but raises a `WaitTimeoutError` if `timeout`, milliseconds or
+  /// `#infinity`, passes first. The activity runs on then.
+  ///
+  ///   handle result: 30000
+  result: timeout :: Timeout -> Dynamic =>
+    self.ctx resultOfActivity: self.commandId timeout: timeout

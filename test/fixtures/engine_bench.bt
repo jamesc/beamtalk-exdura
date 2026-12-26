@@ -192,7 +192,7 @@ typed Value subclass: EngineBench
   /// Wait until an execution's process has asked the pool, which is held, to give
   /// an attempt up.
   awaitGivingUpIn: process :: Pid -> Boolean =>
-    ScratchCore waitFor: #withdraw: inMailboxOf: self poolPid
+    ScratchCore waitFor: #withdrawAll: inMailboxOf: self poolPid
     // It goes on now, or waits for the answer.
     ScratchCore
       waitFor: "the execution to end, or to wait for the pool"
@@ -233,6 +233,21 @@ typed Value subclass: EngineBench
       {_, {#gen, #do_call, _}} -> true;
       _ -> false
     ]
+
+  /// The only activity that an execution has open, or nil if there is none.
+  ///
+  ///   (bench activityOf: aProcess) task
+  activityOf: process :: ExecutionProcess -> OpenActivity | Nil =>
+    open :: OpenActivities := process fieldAt: #activities
+    open isEmpty ifTrue: [nil] ifFalse: [open all first]
+
+  /// The process of that activity's attempt.
+  ///
+  ///   bench taskOf: aProcess
+  taskOf: process :: ExecutionProcess -> Pid =>
+    activity := self activityOf: process
+    task := activity isNil ifTrue: [nil] ifFalse: [activity task]
+    task ifNil: [self error: "The activity has no process"]
 
   /// The process of a running execution.
   ///

@@ -19,7 +19,8 @@
 /// the query state before the wait for "end"; `#inner`, wait for a condition of `GatedBlocks`,
 /// until `n` is 2, and catch any error; `#late`, hold in this class, and then run `work:`;
 /// `#caught`, run `work:` whatever becomes of it, and then an activity that dies; `#again`, run
-/// `work:` whatever becomes of it, and continue as new with another `work:`.
+/// `work:` whatever becomes of it, and continue as new with another `work:`; `#several`, start
+/// `work:` twice at once, and wait for both.
 ///
 /// The signal "refuse" raises an error in the step the body is in.
 ///
@@ -87,6 +88,11 @@ Workflow subclass: ReloadedWorkflow
         ctx continueAsNew: #(
           #{#table => table, #mode => {#activity, #work:, #{}}, #key => "{key} next"}
         )
+      ] value;
+      #several -> [
+        handles := #("{key} one", "{key} two")
+          collect: [:each | ctx startActivity: ReloadedActivity method: #work: with: #(table, each)]
+        handles collect: [:handle | handle result]
       ] value;
       #sleep -> ctx sleep: 400;
       #block -> [
