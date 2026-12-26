@@ -134,7 +134,7 @@ each step slower.
 - **Waiting:** 100,000 workflows that wait for a signal took about 1.8 GiB of memory, and one was
   answered about 1 ms after its signal.
 - **Recovery:** after `kill -9` with 10,000 unfinished workflows, the engine answered again after
-  3.5 seconds, and all of them went on within 10 seconds. No recorded step was lost or ran again.
+  about 3 seconds, and all of them went on within 10 seconds. No recorded step was lost or ran again.
 
 [docs/load-test.md](docs/load-test.md) has all results, and `bench/run.sh` measures your machine.
 

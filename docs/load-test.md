@@ -146,12 +146,14 @@ That last cost is why the time is 5 seconds and not 1: both free the same memory
 
 The node is killed while workflows sleep. When the next one starts, all their timers are due.
 
-| unfinished | listed after ms | first goes on ms | last goes on ms | all done ms | steps lost | steps repeated |
+| unfinished | answers after ms | first goes on ms | last goes on ms | all done ms | steps lost | steps repeated |
 |---|---|---|---|---|---|---|
-| 1000 | 295 | 614 | 983 | 1297 | 0 | 0 |
-| 10000 | 3522 | 4045 | 9956 | 13239 | 0 | 0 |
+| 1000 | 380 | 679 | 1012 | 1286 | 0 | 0 |
+| 10000 | 2792 | 3678 | 8084 | 12200 | 0 | 0 |
 
-"Listed" is when the engine answers requests again.
+"Answers" is when the engine answers a request about one workflow. In two other runs that was after
+3.5 seconds for 10,000. A `list:` of all took 11 seconds then: it also reads the histories of the
+workflows that finish meanwhile, while the CPUs are busy with the timers.
 
 ## One part of the engine crashes
 
