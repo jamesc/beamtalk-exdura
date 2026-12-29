@@ -11,7 +11,7 @@
 /// queue := TurnQueue new add: a1 |> add: a2 |> add: b1
 /// {job, rest} := queue next   // job is a1, and then come b1 and a2
 /// ```
-typed Value subclass: TurnQueue
+internal typed Value subclass: TurnQueue
   // The attempts of each execution, by its process. None of the queues is empty.
   field: byOwner :: Dictionary(Pid, Queue(ActivityDispatch)) = #{}
   // The processes in the order of their turns, each once.

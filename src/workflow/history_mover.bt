@@ -12,7 +12,7 @@
 /// ```beamtalk
 /// (HistoryMover named: #exduraCoreMover) unwrap move: #({"wf-1", #completed})!
 /// ```
-typed Server subclass: HistoryMover
+internal typed Server subclass: HistoryMover
   state: store :: HistoryStore
   // The registered name of the ExecutionRegistry.
   state: registry :: Symbol

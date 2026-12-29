@@ -23,7 +23,7 @@
 /// mark := LoadedCode mark
 /// LoadedCode movedSince: mark   // => false
 /// ```
-typed Object subclass: LoadedCode
+internal typed Object subclass: LoadedCode
 
   /// A mark of the code that is loaded now, for `movedSince:`.
   ///

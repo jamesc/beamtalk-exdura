@@ -11,7 +11,7 @@
 /// JsonText from: #{"result" => #(1, {#ok, 2})}
 /// // => {"result":[1,"{#ok, 2}"]}
 /// ```
-typed Object subclass: JsonText
+internal typed Object subclass: JsonText
 
   /// The JSON text of a value. It does not raise.
   ///

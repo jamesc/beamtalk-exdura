@@ -17,7 +17,7 @@
 /// ```beamtalk
 /// tasks startChild: #{#dispatch => aDispatch, #cancellations => #aTable}
 /// ```
-typed Actor subclass: ActivityTask
+internal typed Actor subclass: ActivityTask
   state: dispatch :: ActivityDispatch
   // The name of the pool's table of attempts that are asked to stop, and of tasks.
   state: cancellations :: Symbol

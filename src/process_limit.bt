@@ -14,7 +14,7 @@
 /// ProcessLimit causeOf: problem
 /// // => "the node has reached its limit of 1048576 processes (erl +P)"
 /// ```
-typed Object subclass: ProcessLimit
+internal typed Object subclass: ProcessLimit
 
   /// The most processes that this node can have. The standard library has
   /// nothing for this.

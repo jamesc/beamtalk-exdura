@@ -12,7 +12,7 @@
 /// ```beamtalk
 /// WorkflowBody run: OrderWorkflow input: order for: execution
 /// ```
-typed Object subclass: WorkflowBody
+internal typed Object subclass: WorkflowBody
 
   /// Run a body in the calling process, then send `execution` its result,
   /// or the message of the error that left it.

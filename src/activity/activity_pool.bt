@@ -18,7 +18,7 @@
 /// ```beamtalk
 /// pool dispatch: aDispatch!
 /// ```
-typed Server subclass: ActivityPool
+internal typed Server subclass: ActivityPool
   state: limit :: Integer = 10
   // The registered name of the ActivityTaskSupervisor.
   state: tasks :: Symbol

@@ -11,7 +11,7 @@
 /// ```beamtalk
 /// PredecessorWatch await: aPid within: 10000   // => true
 /// ```
-typed Server subclass: PredecessorWatch
+internal typed Server subclass: PredecessorWatch
   late state: caller :: ReplyTo
   late state: waiting :: Pid
 

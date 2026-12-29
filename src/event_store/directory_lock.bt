@@ -86,7 +86,7 @@ type LockProbe = Tuple | #dead | #gone
 /// lock := DirectoryLock spawnWith: #{#dataDir => "data", #holder => "engine a"}
 /// DirectoryLock holderOf: "data"   // => {#held, "engine a"}
 /// ```
-typed Server subclass: DirectoryLock
+internal typed Server subclass: DirectoryLock
   state: dataDir :: String
   // What other engines are told about this one.
   state: holder :: String

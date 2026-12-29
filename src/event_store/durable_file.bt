@@ -30,7 +30,7 @@
 /// DurableFile append: "data/events/wf-1.etf" contents: frames
 /// DurableFile contentsOf: "data/events/wf-1.etf"
 /// ```
-typed Object subclass: DurableFile
+internal typed Object subclass: DurableFile
 
   /// Add `contents` to the end of `path`. Creates the file if it is
   /// missing, without syncing its directory; a caller that may be creating

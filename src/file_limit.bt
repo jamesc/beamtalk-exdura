@@ -13,7 +13,7 @@
 /// ```beamtalk
 /// FileLimit size   // => 1024
 /// ```
-typed Object subclass: FileLimit
+internal typed Object subclass: FileLimit
 
   /// The most files that this node can have open, or nil if Erlang does not say.
   /// The standard library has nothing for this.

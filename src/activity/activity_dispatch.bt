@@ -19,7 +19,7 @@
 ///   args: #(order)
 ///   lastDetails: nil
 /// ```
-typed Value subclass: ActivityDispatch
+internal typed Value subclass: ActivityDispatch
   field: token :: Reference
   field: owner :: ExecutionProcess
   field: activityClass :: String

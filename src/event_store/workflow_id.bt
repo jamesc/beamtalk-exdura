@@ -13,7 +13,7 @@
 /// WorkflowId isCallerId: "order-123"     // => true
 /// WorkflowId isCallerId: "../secrets"    // => false
 /// ```
-typed Object subclass: WorkflowId
+internal typed Object subclass: WorkflowId
 
   /// True when a caller may choose `id`.
   ///

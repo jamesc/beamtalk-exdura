@@ -27,7 +27,7 @@
 /// api := ExduraHttpApi engine: #exduraCore workflows: #(#OrderWorkflow)
 /// HTTPServer start: 4100 handler: api
 /// ```
-typed Value subclass: ExduraHttpApi
+internal typed Value subclass: ExduraHttpApi
   // The registered name of the ExduraCore.
   field: engine :: Symbol
   // The names of the classes a request may start. The class is looked up at

@@ -22,6 +22,11 @@ one.
   activities is killed at the moment it starts the activity.
 - **An activity that is asked to stop** now gets a `CancellationError` with the text "The activity was
   asked to stop", instead of "Workflow cancelled". It may also be stopped because its workflow failed.
+- **Helper classes are `internal` now.** The compiler refuses their names in another package (E0401), so
+  this release needs a new series, 0.4.0 (BT-7390). They are `ActivityDispatch`, `ActivityPool`,
+  `ActivityTask`, `DirectoryLock`, `DurableFile`, `EventFrame`, `ExduraHttpApi`, `ExecutionStopper`,
+  `FileLimit`, `HistoryMover`, `JsonText`, `LoadedCode`, `PredecessorWatch`, `ProcessLimit`,
+  `TurnQueue`, `WorkflowBody` and `WorkflowId`. Nothing in the README or the SPEC asks you to use them.
 
 ## 0.3.0
 

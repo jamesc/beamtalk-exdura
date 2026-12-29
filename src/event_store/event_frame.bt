@@ -17,7 +17,7 @@
 /// bytes := EventFrame encode: #(ExduraEvent new: #{#eventId => 1})
 /// (EventFrame decode: bytes) events size   // => 1
 /// ```
-typed Object subclass: EventFrame
+internal typed Object subclass: EventFrame
 
   /// The bytes in a frame's header.
   ///
