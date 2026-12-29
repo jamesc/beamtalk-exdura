@@ -262,15 +262,17 @@ typed Server subclass: ExecutionProcess
     isNew := self.workflowType notNil
       and: [self.parentWorkflowId isNil and: [(self.store hasFile: self.workflowId) not]]
     isNew ifFalse: [^true]
-    (Result tryDo: [self.store requireRoomFor: self.workflowId]) match: [
-      Result ok: _ -> true;
-      Result error: e -> [
+    [
+      self.store requireRoomFor: self.workflowId
+      true
+    ]
+      on: Error
+      do: [:e |
         self.ended := true
         self registryProcess notStarted: self.workflowId because: e process: self!
         self stopWith: #normal
         false
-      ] value
-    ]
+      ]
 
   // === From the body ===
 
