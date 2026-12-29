@@ -90,7 +90,7 @@ typed Value subclass: ExecutionRecord
   ///   ExecutionRecord fromFirstEvent: "wf-1" event: events first
   class fromFirstEvent: workflowId :: String event: event :: ExduraEvent -> ExecutionRecord | Nil =>
     event eventType =:= #WorkflowStarted ifFalse: [^nil]
-    payload := event payload
+    payload :: Dictionary(Symbol, Dynamic) := event payload
     self new: #{
       #workflowId => workflowId,
       #workflowType => (payload at: #workflowType ifAbsent: [nil]),
