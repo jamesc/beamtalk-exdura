@@ -221,6 +221,15 @@ typed TestCase subclass: ActivityPoolTest
   testWithdrawAnswersForAnAttemptThatIsNotThere -> Nil =>
     self assert: (self pool withdraw: Reference new) equals: nil
 
+  /// What Beamtalk itself says when `doubleIt:` gets a String. The words are Beamtalk's and
+  /// differ between its versions. The record has to have the same ones.
+  messageOfWrongArgument -> String =>
+    activity :: Class := TestActivities
+    outcome := Result tryDo: [activity perform: #doubleIt: withArguments: #(#("x"))]
+    said := outcome error message
+    self assert: (said includesSubstring: "*")
+    said
+
   // Only a node without room lets an attempt wait.
   testAnActivityThatCannotRunFailsAtOnce -> Nil =>
     #(
@@ -231,7 +240,7 @@ typed TestCase subclass: ActivityPoolTest
         "Activity class NoSuchActivity not found"
       },
       {"method", TestActivities, #noSuchMethod:, "noSuchMethod:"},
-      {"argument", TestActivities, #doubleIt:, "'*'"}
+      {"argument", TestActivities, #doubleIt:, self messageOfWrongArgument}
     )
       do: [:each |
         {id, class, selector, expected :: String} := each
