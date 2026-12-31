@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-A data directory of 0.3.0 cannot be opened, because there is a new folder in it. Start with an empty
-one.
+A data directory of 0.3.0 or 0.3.1 cannot be opened, because there is a new folder in it. Start with
+an empty one.
 
 - **`client terminate: id reason: text`** ends a workflow at once. Its code and all its activities are
   killed, and no cleanup runs. It is for a workflow whose cleanup does not end, and also ends a
@@ -22,6 +22,13 @@ one.
   activities is killed at the moment it starts the activity.
 - **An activity that is asked to stop** now gets a `CancellationError` with the text "The activity was
   asked to stop", instead of "Workflow cancelled". It may also be stopped because its workflow failed.
+
+## 0.3.1
+
+Only a test has changed. The engine is that of 0.3.0, and it opens a data directory of 0.3.0.
+
+- **The tests pass with Beamtalk 0.12 too.** One of them looked for the words of an error message of
+  Beamtalk, which are different there.
 
 ## 0.3.0
 
