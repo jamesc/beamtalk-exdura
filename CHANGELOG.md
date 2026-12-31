@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+
+Only a test has changed. The engine is that of 0.3.0, and it opens a data directory of 0.3.0.
+
+- **The tests pass with Beamtalk 0.12 too.** One of them looked for the words of an error message of
+  Beamtalk, which are different there.
+
 ## 0.3.0
 
 The engine is new. It starts with an empty store: it does not read data of 0.2.0, and nothing
